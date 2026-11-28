@@ -71,7 +71,10 @@ extension ProviderAuthManager {
             return nil
         }
         let lower = trimmed.lowercased()
-        return lower == "unknown" ? nil : lower
+        if lower == "unknown" || lower == "aicode-consumers" {
+            return nil
+        }
+        return lower
     }
 
     internal static func antigravityCandidates(
@@ -87,6 +90,7 @@ extension ProviderAuthManager {
         let sourceId = "antigravity-ide:\(normalizedHandle(email) ?? "default")"
         let rawProject = payload.projectId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
         let workspaceId = normalizedAntigravityWorkspaceId(rawProject)
+        let displayProject = workspaceId != nil ? rawProject : nil
         let candidateId = workspaceId.map { "antigravity:\(sourceId)#\($0)" } ?? "antigravity:\(sourceId)"
         let dbURL = URL(fileURLWithPath: payload.databasePath)
         let modifiedAt = modificationDate(for: dbURL)
@@ -99,7 +103,7 @@ extension ProviderAuthManager {
                 sessionFingerprint: normalizedHandle(email),
                 title: title,
                 subtitle: L("Signed in to the Antigravity app", "Antigravity 应用当前登录的账号"),
-                detail: compactDetail(parts: [email, rawProject, formattedDate(modifiedAt)].compactMap { $0 }),
+                detail: compactDetail(parts: [email, displayProject, formattedDate(modifiedAt)].compactMap { $0 }),
                 modifiedAt: modifiedAt,
                 authMethod: .authFile,
                 credentialValue: "",
@@ -129,9 +133,9 @@ extension ProviderAuthManager {
         guard activeSourceId == expectedSourceIdentifier else {
             throw ProviderError("candidate_changed", "The active Antigravity IDE session changed before import.")
         }
-        guard let expectedWorkspace = normalizedAntigravityWorkspaceId(expectedWorkspaceId),
-              let activeWorkspace = normalizedAntigravityWorkspaceId(payload.projectId),
-              activeWorkspace == expectedWorkspace else {
+        let expectedWorkspace = normalizedAntigravityWorkspaceId(expectedWorkspaceId)
+        let activeWorkspace = normalizedAntigravityWorkspaceId(payload.projectId)
+        guard activeWorkspace == expectedWorkspace else {
             throw ProviderError(
                 "candidate_changed",
                 "The active Antigravity workspace changed or could not be verified before import. Refresh and select the workspace again."
@@ -186,7 +190,8 @@ extension ProviderAuthManager {
             if let idToken = payload.idToken, !idToken.isEmpty {
                 authJSON["id_token"] = idToken
             }
-            if let projectId = payload.projectId, !projectId.isEmpty {
+            if let projectId = payload.projectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               normalizedAntigravityWorkspaceId(projectId) != nil {
                 authJSON["project_id"] = projectId
             }
 

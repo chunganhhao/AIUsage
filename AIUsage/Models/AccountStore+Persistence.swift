@@ -41,6 +41,65 @@ nonisolated enum AccountIdentityPolicy {
             ?? normalizedLookupValue(credential.metadata["accountId"]).flatMap { $0.contains("@") ? nil : $0 }
     }
 
+    /// Canonical Antigravity project scope for identity matching:
+    /// treats blank values, email strings, `"unknown"`, and legacy `"aicode-consumers"` as `nil` (project-less consumer).
+    static func normalizedAntigravityProjectId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains("@") else {
+            return nil
+        }
+        return AntigravityProvider.normalizedProjectId(trimmed)?.lowercased()
+    }
+
+    static func antigravityNormalizedProjectId(for credential: AccountCredential) -> String? {
+        if let explicitProject = normalizedLookupValue(
+            credential.metadata["projectId"] ?? credential.metadata["project_id"]
+        ) {
+            return normalizedAntigravityProjectId(explicitProject)
+        }
+        return normalizedAntigravityProjectId(credential.metadata["accountId"])
+    }
+
+    static func antigravityEmail(for credential: AccountCredential) -> String? {
+        [
+            credential.metadata["accountEmail"],
+            credential.metadata["accountHandle"],
+            credential.accountLabel
+        ]
+        .compactMap(normalizedLookupValue)
+        .first(where: { $0.contains("@") })
+    }
+
+    /// Disjoint structural identity for Antigravity matching across discovery and registration.
+    /// Keeping `projectId` as a separate `Optional<String>` ensures no concrete project ID
+    /// (including `"consumer"`) can ever collide with a project-less consumer (`projectId == nil`,
+    /// which normalizes blank, email, `"unknown"`, and legacy `"aicode-consumers"`).
+    struct AntigravitySessionIdentity: Hashable, Sendable {
+        let email: String
+        let projectId: String?
+    }
+
+    static func antigravitySessionIdentity(
+        email rawEmail: String?,
+        projectId rawProjectId: String?
+    ) -> AntigravitySessionIdentity? {
+        guard let email = normalizedLookupValue(rawEmail), email.contains("@") else {
+            return nil
+        }
+        return AntigravitySessionIdentity(
+            email: email,
+            projectId: normalizedAntigravityProjectId(rawProjectId)
+        )
+    }
+
+    static func antigravitySessionIdentity(for credential: AccountCredential) -> AntigravitySessionIdentity? {
+        antigravitySessionIdentity(
+            email: antigravityEmail(for: credential),
+            projectId: antigravityNormalizedProjectId(for: credential)
+        )
+    }
+
     static func preferredAccountId(for credential: AccountCredential) -> String? {
         if credential.providerId.lowercased() == "antigravity" {
             return (credential.metadata["projectId"]?.nilIfBlank
@@ -1118,26 +1177,14 @@ extension AccountStore {
         let normalizedSourceIdentifier = normalizedAccountLookupValue(sourceIdentifier)
         let providerCredentials = AccountCredentialStore.shared.loadCredentials(for: providerId)
         let isAntigravity = providerId.lowercased() == "antigravity"
-        let incomingProjectId = isAntigravity
-            ? AccountIdentityPolicy.antigravityProjectId(for: incomingCredential)
-            : nil
-        let allowAntigravityEmailFallback: Bool = {
-            guard isAntigravity,
-                  let normalizedHandle,
-                  normalizedHandle.contains("@") else {
-                return false
-            }
-            guard incomingProjectId == nil else { return true }
-            let matchingEmailProjects = Set(providerCredentials.compactMap { credential -> String? in
-                let existingEmail = normalizedAccountLookupValue(
-                    credential.metadata["accountEmail"]
-                        ?? credential.metadata["accountHandle"]
-                        ?? credential.accountLabel
-                )
-                guard existingEmail == normalizedHandle else { return nil }
-                return AccountIdentityPolicy.antigravityProjectId(for: credential)
-            })
-            return matchingEmailProjects.count <= 1
+        let incomingAntigravityIdentity: AccountIdentityPolicy.AntigravitySessionIdentity? = {
+            guard isAntigravity else { return nil }
+            let incomingProject = AccountIdentityPolicy.antigravityNormalizedProjectId(for: incomingCredential)
+                ?? AccountIdentityPolicy.normalizedAntigravityProjectId(accountId)
+            return AccountIdentityPolicy.antigravitySessionIdentity(
+                email: normalizedHandle ?? AccountIdentityPolicy.antigravityEmail(for: incomingCredential),
+                projectId: incomingProject
+            )
         }()
 
         return providerCredentials.first { credential in
@@ -1147,20 +1194,12 @@ extension AccountStore {
             ) {
                 return true
             }
-            if allowAntigravityEmailFallback,
-               let normalizedHandle {
-                let existingProjectId = AccountIdentityPolicy.antigravityProjectId(for: credential)
-                let projectsDoNotConflict = existingProjectId == nil
-                    || incomingProjectId == nil
-                    || existingProjectId == incomingProjectId
-                let existingEmail = normalizedAccountLookupValue(
-                    credential.metadata["accountEmail"]
-                        ?? credential.metadata["accountHandle"]
-                        ?? credential.accountLabel
-                )
-                if projectsDoNotConflict, existingEmail == normalizedHandle {
-                    return true
+            if isAntigravity {
+                guard let incomingAntigravityIdentity,
+                      let existingIdentity = AccountIdentityPolicy.antigravitySessionIdentity(for: credential) else {
+                    return false
                 }
+                return existingIdentity == incomingAntigravityIdentity
             }
             let isMultiWs = AccountIdentityPolicy.isMultiWorkspace(providerId)
 

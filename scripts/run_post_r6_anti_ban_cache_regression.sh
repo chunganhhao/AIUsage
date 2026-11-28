@@ -298,6 +298,9 @@ enum ProviderAuthManager {{
     nonisolated(unsafe) static var onCopyAuthFile: (() -> Void)?
 {function(auth, '    static func authenticateCandidate(')}
 {function(discovery, '    static func normalizedAntigravityWorkspaceId(')}
+{function(auth, '    static func resolvedAntigravityWorkspaceId(')}
+    static func isCandidateManaged(_ candidate: ProviderAuthCandidate, resolvedWorkspaceId: String?, includeHidden: Bool = true) -> Bool {{ false }}
+    static func isCredentialAlreadyManaged(_ credential: AccountCredential, includeHidden: Bool = true) -> Bool {{ false }}
     private static func stageDeferredAuthFileIfNeeded(
         for candidate: ProviderAuthCandidate
     ) throws -> (directoryURL: URL, fileURL: URL)? {{ nil }}
@@ -330,7 +333,7 @@ struct Settings {{ var backendMode = "local" }}
     var registered = 0
     var suppressCandidateHook: ((ProviderAuthCandidate, String) -> Bool)?
     func discoveryBackoffKey(for candidate: ProviderAuthCandidate) -> String {{ candidate.id }}
-    func shouldSuppressAutoManagedCandidate(_ candidate: ProviderAuthCandidate, providerId: String) -> Bool {{
+    func shouldSuppressAutoManagedCandidate(_ candidate: ProviderAuthCandidate, providerId: String, resolvedWorkspaceId: String? = nil) -> Bool {{
         suppressCandidateHook?(candidate, providerId) ?? false
     }}
     func shouldSuppressAutoManagedAccount(providerId: String, usage: ProviderUsage, credential: AccountCredential) -> Bool {{ false }}
@@ -525,6 +528,8 @@ conv_src = (root / 'AIUsage/ViewModels/ProviderRefreshCoordinator+Conversion.swi
 parsing_src = (root / 'AIUsage/Services/ProviderAuth/ProviderAuthParsing.swift').read_text()
 discovery_src = (root / 'AIUsage/Services/ProviderAuth/ProviderAuthCandidateDiscovery.swift').read_text()
 auth_src = (root / 'AIUsage/Services/ProviderAuthManager.swift').read_text()
+types_src = (root / 'AIUsage/Services/ProviderAuth/ProviderAuthTypes.swift').read_text()
+persistence_src = (root / 'AIUsage/Models/AccountStore+Persistence.swift').read_text()
 store_src = (root / 'AIUsage/Services/ProviderAuth/ProviderManagedImportStore.swift').read_text()
 row_src = (root / 'AIUsage/Views/MenuBarAccountRow.swift').read_text()
 menu_view_src = (root / 'AIUsage/Views/MenuBarView.swift').read_text()
@@ -603,20 +608,49 @@ norm_handle_fn = function(parsing_src, '    static func normalizedHandle(')
 expand_fn = function(parsing_src, '    static func expand(')
 display_path_fn = function(parsing_src, '    static func displayPath(')
 
-# Extract Staging §6.7 / §9.1 pieces
+# Extract Staging §6.7 / §9.1 + §8 #1/#2 pieces
 norm_agy_ws_fn = function(discovery_src, '    static func normalizedAntigravityWorkspaceId(')
 agy_candidates_fn = function(discovery_src, '    internal static func antigravityCandidates(')
 agy_stage_fn = function(discovery_src, '    static func stageAntigravityIDECandidate(')
+auth_unmanaged_fn = function(auth_src, '    static func unmanagedCandidates(')
+auth_resolved_ws_fn = function(auth_src, '    static func resolvedAntigravityWorkspaceId(')
+auth_managed_async_fn = function(auth_src, '    static func isCandidateManagedAsync(')
 auth_cand_fn = function(auth_src, '    static func authenticateCandidate(')
 auth_stage_helper = function(auth_src, '    private static func stageDeferredAuthFileIfNeeded(').replace(
     'expectedWorkspaceId: expectedWorkspace\n        )',
     'expectedWorkspaceId: expectedWorkspace,\n            homeDirectory: homeOverride\n        )',
 )
+assert 'homeDirectory: homeOverride' in auth_stage_helper, 'stageDeferredAuthFileIfNeeded homeDirectory injection failed'
 auth_copy_fn = function(auth_src, '    private static func copyImportedAuthFile(')
 auth_dir_fn = function(auth_src, '    private static func managedImportDirectory(')
 auth_validate_fn = function(auth_src, '    private static func validate(')
 auth_validate_meta_fn = function(auth_src, '    private static func validateLocalAuthFileMetadata(')
 sanitized_stem_fn = function(parsing_src, '    static func sanitizedFilenameStem(')
+monitored_index_struct = function(types_src, 'struct ProviderMonitoredSessionIndex')
+canonical_path_fn = function(parsing_src, '    static func canonicalPath(')
+auth_file_source_fn = function(parsing_src, '    static func authFileSourceIdentifier(')
+stable_cred_fn = function(parsing_src, '    static func sourceIdentifierIsStableIdentity(for credential:')
+stable_cand_fn = function(parsing_src, '    private static func sourceIdentifierIsStableIdentity(for candidate:')
+monitored_sessions_fn = function(parsing_src, '    static func monitoredSessions(')
+is_cand_managed_fn = function(parsing_src, '    static func isCandidateManaged(\n        _ candidate: ProviderAuthCandidate,\n        monitored:')
+is_cand_managed_ws_fn = function(parsing_src, '    static func isCandidateManaged(\n        _ candidate: ProviderAuthCandidate,\n        resolvedWorkspaceId:')
+is_cred_managed_fn = function(parsing_src, '    static func isCredentialAlreadyManaged(')
+policy_norm_lookup_fn = function(persistence_src, '    static func normalizedLookupValue(')
+policy_norm_agy_fn = function(persistence_src, '    static func normalizedAntigravityProjectId(')
+policy_cred_proj_fn = function(persistence_src, '    static func antigravityNormalizedProjectId(')
+policy_agy_email_fn = function(persistence_src, '    static func antigravityEmail(')
+policy_session_struct = function(persistence_src, '    struct AntigravitySessionIdentity:')
+policy_session_fn1 = function(persistence_src, '    static func antigravitySessionIdentity(\n        email')
+policy_session_fn2 = function(persistence_src, '    static func antigravitySessionIdentity(for credential:')
+policy_pref_acct_fn = function(persistence_src, '    static func preferredAccountId(')
+policy_norm_path_fn = function(persistence_src, '    static func normalizedSourceFilePath(')
+policy_paths_match_fn = function(persistence_src, '    static func sourceFilePathsMatch(')
+policy_cred_path_fn = function(persistence_src, '    static func credentialAuthFilePath(')
+pipe_sync_fn = function(pipe_src, '    @MainActor\n    func syncUnifiedManagedAccounts(')
+pipe_suppress_cand_fn = function(pipe_src, '    func shouldSuppressAutoManagedCandidate(')
+pipe_suppress_acct_fn = function(pipe_src, '    func shouldSuppressAutoManagedAccount(')
+pipe_backoff_key_fn = function(pipe_src, '    func discoveryBackoffKey(')
+pipe_norm_lookup_fn = function(pipe_src, '    func normalizedAccountLookupValue(')
 
 # Extract MenuBar §9.5 pieces
 row_perform_activation = function(row_src, '    private func performActivation()').replace('private func performActivation()', 'func performActivation()', 1)
@@ -929,6 +963,60 @@ struct ProviderAuthCandidate {{
     var capturesWorkspaceIdentity: Bool = false
 }}
 
+{monitored_index_struct}
+
+nonisolated enum AccountIdentityPolicy {{
+{policy_norm_lookup_fn}
+{policy_norm_agy_fn}
+{policy_cred_proj_fn}
+{policy_agy_email_fn}
+{policy_session_struct}
+{policy_session_fn1}
+{policy_session_fn2}
+{policy_pref_acct_fn}
+{policy_norm_path_fn}
+{policy_paths_match_fn}
+{policy_cred_path_fn}
+}}
+
+final class AccountCredentialStore {{
+    static let shared = AccountCredentialStore()
+    static func normalizedAuthFilePath(_ path: String) -> String {{
+        QuotaBackend.AccountCredentialStore.normalizedAuthFilePath(path)
+    }}
+    static func persistentSourcePath(from path: String?) -> String? {{
+        QuotaBackend.AccountCredentialStore.persistentSourcePath(from: path)
+    }}
+    var credentials: [AccountCredential] = []
+    func loadCredentials(for providerId: String) -> [AccountCredential] {{
+        credentials.filter {{ $0.providerId == providerId }}
+    }}
+}}
+
+final class AccountStore {{
+    static let shared = AccountStore()
+    var excludedCredentialIDs: Set<String> = []
+    var hiddenEntries: [(providerId: String, email: String, projectId: String?, sourcePath: String?)] = []
+    func excludedEngineAccountFilters() -> (credentialIDs: Set<String>, codexNativeKeys: Set<String>) {{
+        (excludedCredentialIDs, [])
+    }}
+    func hasHiddenRegistryMatch(
+        providerId: String,
+        normalizedEmail: String?,
+        normalizedAccountId: String?,
+        sourceFilePath: String? = nil,
+        workspaceUserId _: String? = nil
+    ) -> Bool {{
+        hiddenEntries.contains {{ entry in
+            guard entry.providerId == providerId else {{ return false }}
+            if AccountIdentityPolicy.sourceFilePathsMatch(entry.sourcePath, sourceFilePath) {{ return true }}
+            guard let normalizedEmail, entry.email == normalizedEmail else {{ return false }}
+            return AccountIdentityPolicy.normalizedAntigravityProjectId(entry.projectId)
+                == AccountIdentityPolicy.normalizedAntigravityProjectId(normalizedAccountId)
+        }}
+    }}
+}}
+
 struct AntigravityIDECandidatePayload {{
     let email: String?
     let name: String?
@@ -960,6 +1048,7 @@ enum ProviderRegistry {{
 enum ProviderAuthManager {{
     static var homeOverride: String = FileManager.default.homeDirectoryForCurrentUser.path
     static var onBeforeValidate: (@Sendable () async throws -> Void)?
+    static var onCopyAuthFile: (() -> Void)?
 
 {expand_fn}
 {display_path_fn}
@@ -967,17 +1056,31 @@ enum ProviderAuthManager {{
 {norm_agy_ws_fn}
 {token_fp_fn}
 {sanitized_stem_fn}
+{canonical_path_fn}
+{auth_file_source_fn}
+{stable_cred_fn}
+{stable_cand_fn}
+{monitored_sessions_fn}
+{is_cand_managed_fn}
+{is_cand_managed_ws_fn}
+{is_cred_managed_fn}
     static func modificationDate(for url: URL) -> Date? {{ try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }}
     static func formattedDate(_ _: Date?) -> String? {{ nil }}
     static func compactDetail(parts: [String?]) -> String {{ parts.compactMap {{ $0 }}.joined(separator: " · ") }}
     static func runCommand(path _: String, arguments _: [String], environment _: [String: String]? = nil) -> String? {{ nil }}
+    static func discoverCandidates(for providerId: String) -> [ProviderAuthCandidate] {{
+        providerId == "antigravity" ? antigravityCandidates(homeDirectory: homeOverride) : []
+    }}
 {gh_hosts_fn}
 {gh_session_fn}
 {agy_candidates_fn}
 {agy_stage_fn}
+{auth_unmanaged_fn}
+{auth_resolved_ws_fn}
+{auth_managed_async_fn}
 {auth_cand_fn}
 {auth_stage_helper}
-{auth_copy_fn}
+{auth_copy_fn.replace('let sourceURL = URL(fileURLWithPath: sourcePath)', 'onCopyAuthFile?()\n        let sourceURL = URL(fileURLWithPath: sourcePath)')}
 {auth_dir_fn}
 {auth_validate_fn.replace('private static func validate(', 'private static func originalValidate(')}
     private static func validate(
@@ -993,6 +1096,59 @@ enum ProviderAuthManager {{
         )
     }}
 {auth_validate_meta_fn}
+}}
+
+@MainActor final class AntigravitySyncCoordinator {{
+    let settings = AppSettings.shared
+    let accountStore = AccountStore.shared
+    var discoveryFailureBackoff: [String: Date] = [:]
+    var discoveryFailureCooldown: TimeInterval = 300
+    var registeredCredentials: [(credential: AccountCredential, usage: ProviderUsage)] = []
+    var forceSuppressPrecheckBypass = false
+    func providerTitleForId(_ id: String) -> String {{ id }}
+    func registerAuthenticatedCredential(
+        _ credential: AccountCredential,
+        usage: ProviderUsage,
+        note _: String?,
+        providerDisplayTitle _: String
+    ) throws {{
+        registeredCredentials.append((credential, usage))
+        var enriched = credential
+        if let projectId = (usage.extra["projectId"]?.value as? String)?.nilIfBlank {{
+            enriched.metadata["projectId"] = projectId
+            enriched.metadata["project_id"] = projectId
+            enriched.metadata["accountId"] = projectId
+        }}
+        if let email = usage.accountEmail?.nilIfBlank ?? credential.accountLabel?.nilIfBlank {{
+            enriched.metadata["accountEmail"] = email
+            enriched.metadata["accountHandle"] = email
+        }}
+        AccountCredentialStore.shared.credentials.removeAll {{ $0.id == enriched.id }}
+        AccountCredentialStore.shared.credentials.append(enriched)
+    }}
+{pipe_sync_fn}
+{pipe_backoff_key_fn}
+{pipe_norm_lookup_fn}
+    func shouldSuppressAutoManagedCandidate(
+        _ candidate: ProviderAuthCandidate,
+        providerId: String,
+        resolvedWorkspaceId: String? = nil
+    ) -> Bool {{
+        if forceSuppressPrecheckBypass {{ return false }}
+        let normalizedEmail = normalizedAccountLookupValue(candidate.title)
+        var normalizedAccountId: String?
+        if providerId == "antigravity" {{
+            normalizedAccountId = normalizedAccountLookupValue(candidate.workspaceId)
+                ?? normalizedAccountLookupValue(resolvedWorkspaceId)
+        }}
+        return accountStore.hasHiddenRegistryMatch(
+            providerId: providerId,
+            normalizedEmail: normalizedEmail,
+            normalizedAccountId: normalizedAccountId,
+            sourceFilePath: nil
+        )
+    }}
+{pipe_suppress_acct_fn}
 }}
 
 // --- §9.5 MenuBarAccountRow performActivation + MenuBarActivationFeedback fixture ---
@@ -1486,7 +1642,560 @@ enum ProviderAuthManager {{
                         && allFiles(under: stagingRoot).isEmpty,
                      "[§9.1] token rotation within verified workspace succeeds cleanly")
         ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [rotatedCred], referencedBy: [])
-        print("PASS: [§6.7 + §9.1] Antigravity staging, same-email/different-workspace rejection & rotation verified")
+
+        // Consumer (nil projectId) Connect with absent/mismatched IDE falls back to pending metadata cleanly without writing project_id
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: absentReader)
+        AntigravityAccountSwitcher.injectedPayload = AntigravityIDECandidatePayload(
+            email: "agy-consumer@example.invalid",
+            name: "Agy Consumer",
+            accessToken: "ya29.consumer",
+            refreshToken: "1//refresh-consumer",
+            databasePath: ideDB.path,
+            expiryDate: Date().addingTimeInterval(3600),
+            idToken: "id-consumer",
+            projectId: nil
+        )
+        let consumerCandidates = ProviderAuthManager.antigravityCandidates(homeDirectory: agyHome.path)
+        precondition(consumerCandidates.count == 1
+                        && consumerCandidates[0].workspaceId == nil
+                        && consumerCandidates[0].capturesWorkspaceIdentity
+                        && consumerCandidates[0].id == "antigravity:antigravity-ide:agy-consumer@example.invalid",
+                     "Consumer candidate without project_id preserves nil workspaceId and distinct candidate id")
+        let (consumerPendingCred, consumerPendingUsage) = try await ProviderAuthManager.authenticateCandidate(
+            consumerCandidates[0],
+            localOnly: true,
+            allowLocalMetadataFallback: true
+        )
+        let consumerPendingData = try Data(contentsOf: URL(fileURLWithPath: consumerPendingCred.credential))
+        let consumerPendingJSON = try JSONSerialization.jsonObject(with: consumerPendingData) as? [String: Any]
+        precondition((consumerPendingUsage.extra["snapshotState"]?.value as? String) == "pending"
+                        && consumerPendingCred.metadata["projectId"] == nil
+                        && consumerPendingCred.metadata["project_id"] == nil
+                        && consumerPendingJSON?["project_id"] == nil
+                        && allFiles(under: stagingRoot).isEmpty
+                        && allFiles(under: importsRoot).count == 1,
+                     "Consumer nil-project pending metadata fallback succeeds with 0600 file and omits project_id")
+        ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [consumerPendingCred], referencedBy: [])
+
+        // Consumer (nil projectId) Connect with live IDE RPC returning no projectId succeeds cleanly (manual & auto-discovery parity)
+        let consumerLiveReader = AntigravityLocalQuotaReader(
+            listProcesses: {{ [.init(pid: 89, csrfToken: "tok-c", preferredPorts: [19089])] }},
+            listPorts: {{ _ in [] }},
+            callRPC: {{ _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {{
+                    return ["userStatus": ["email": "agy-consumer@example.invalid", "userTier": ["id": "g1-pro-tier", "name": "Google AI Pro"]]]
+                }}
+                return ["response": ["groups": [["displayName": "Gemini", "buckets": [["bucketId": "g-5h", "remainingFraction": 0.95, "resetTime": "2027-01-01T00:00:00Z"]]]]]]
+            }}
+        )
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerLiveReader)
+        let (consumerLiveCred, consumerLiveUsage) = try await ProviderAuthManager.authenticateCandidate(
+            consumerCandidates[0],
+            localOnly: true,
+            allowLocalMetadataFallback: false
+        )
+        precondition(consumerLiveUsage.extra["snapshotState"] == nil
+                        && consumerLiveCred.metadata["projectId"] == nil
+                        && allFiles(under: stagingRoot).isEmpty
+                        && allFiles(under: importsRoot).count == 1,
+                     "Consumer nil-project live RPC without projectId succeeds cleanly")
+        ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [consumerLiveCred], referencedBy: [])
+
+        // Consumer (nil projectId) Connect when live IDE RPC resolves a concrete projectId binds it into credential metadata
+        let consumerResolvingReader = AntigravityLocalQuotaReader(
+            listProcesses: {{ [.init(pid: 90, csrfToken: "tok-r", preferredPorts: [19090])] }},
+            listPorts: {{ _ in [] }},
+            callRPC: {{ _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {{
+                    return ["userStatus": ["email": "agy-consumer@example.invalid", "cloudaicompanionProject": "Live-Proj-42"]]
+                }}
+                return ["response": ["groups": [["displayName": "Gemini", "buckets": [["bucketId": "g-5h", "remainingFraction": 0.85, "resetTime": "2027-01-01T00:00:00Z"]]]]]]
+            }}
+        )
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerResolvingReader)
+        let (resolvedLiveCred, resolvedLiveUsage) = try await ProviderAuthManager.authenticateCandidate(
+            consumerCandidates[0],
+            localOnly: true,
+            allowLocalMetadataFallback: false
+        )
+        precondition(resolvedLiveCred.metadata["projectId"] == "Live-Proj-42"
+                        && resolvedLiveCred.metadata["project_id"] == "Live-Proj-42"
+                        && (resolvedLiveUsage.extra["projectId"]?.value as? String) == "Live-Proj-42"
+                        && allFiles(under: stagingRoot).isEmpty,
+                     "Consumer nil-project live RPC binds resolved projectId into credential metadata")
+        ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [resolvedLiveCred], referencedBy: [])
+
+        // Same-email drift nil -> project-b before staging rejects with candidate_changed and 0 files
+        AntigravityAccountSwitcher.injectedPayload = AntigravityIDECandidatePayload(
+            email: "agy-consumer@example.invalid",
+            name: "Agy Consumer",
+            accessToken: "ya29.consumer-b",
+            refreshToken: "1//refresh-consumer-b",
+            databasePath: ideDB.path,
+            expiryDate: Date().addingTimeInterval(3600),
+            idToken: "id-consumer-b",
+            projectId: "project-b"
+        )
+        var nilToProjectErrorCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                consumerCandidates[0],
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        }} catch let error as ProviderError {{
+            nilToProjectErrorCode = error.code
+        }}
+        let refreshedProjectBCandidates = ProviderAuthManager.antigravityCandidates(homeDirectory: agyHome.path)
+        precondition(nilToProjectErrorCode == "candidate_changed"
+                        && allFiles(under: stagingRoot).isEmpty
+                        && allFiles(under: importsRoot).isEmpty
+                        && refreshedProjectBCandidates.count == 1
+                        && refreshedProjectBCandidates[0].workspaceId == "project-b"
+                        && refreshedProjectBCandidates[0].id != consumerCandidates[0].id,
+                     "Same-email drift nil -> project-b rejects before staging and refreshes to #project-b candidate")
+
+        // Sentinel normalization ("aicode-consumers" and "unknown") hides sentinel from detail/JSON and preserves A -> sentinel drift check
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: absentReader)
+        for sentinel in ["aicode-consumers", "unknown"] {{
+            AntigravityAccountSwitcher.injectedPayload = AntigravityIDECandidatePayload(
+                email: "agy-sentinel@example.invalid",
+                name: "Agy Sentinel",
+                accessToken: "ya29.sentinel",
+                refreshToken: "1//refresh-sentinel",
+                databasePath: ideDB.path,
+                expiryDate: Date().addingTimeInterval(3600),
+                idToken: "id-sentinel",
+                projectId: sentinel
+            )
+            let sentinelCandidates = ProviderAuthManager.antigravityCandidates(homeDirectory: agyHome.path)
+            precondition(sentinelCandidates.count == 1
+                            && sentinelCandidates[0].workspaceId == nil
+                            && !sentinelCandidates[0].detail.contains(sentinel),
+                         "Sentinel workspace value is normalized to nil and omitted from detail")
+            let (sentinelCred, _) = try await ProviderAuthManager.authenticateCandidate(
+                sentinelCandidates[0],
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+            let sentinelData = try Data(contentsOf: URL(fileURLWithPath: sentinelCred.credential))
+            let sentinelJSON = try JSONSerialization.jsonObject(with: sentinelData) as? [String: Any]
+            precondition(sentinelCred.metadata["projectId"] == nil && sentinelJSON?["project_id"] == nil,
+                         "Sentinel workspace is omitted from staged JSON and credential metadata")
+            ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [sentinelCred], referencedBy: [])
+        }}
+        AntigravityAccountSwitcher.injectedPayload = AntigravityIDECandidatePayload(
+            email: "agy-stage@example.invalid",
+            name: "Agy Stage",
+            accessToken: "ya29.sentinel-drift",
+            refreshToken: "1//refresh-sentinel-drift",
+            databasePath: ideDB.path,
+            expiryDate: Date().addingTimeInterval(3600),
+            idToken: "id-sentinel-drift",
+            projectId: "aicode-consumers"
+        )
+        var projectToSentinelErrorCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                candidatesA[0],
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        }} catch let error as ProviderError {{
+            projectToSentinelErrorCode = error.code
+        }}
+        precondition(projectToSentinelErrorCode == "candidate_changed"
+                        && allFiles(under: stagingRoot).isEmpty
+                        && allFiles(under: importsRoot).isEmpty,
+                     "Concrete project -> aicode-consumers drift rejects with candidate_changed and 0 files")
+
+        // Malformed deferred candidate with capturesWorkspaceIdentity == false still rejects fail-closed
+        let malformedDeferred = ProviderAuthCandidate(
+            id: "antigravity:antigravity-ide:agy-consumer@example.invalid",
+            providerId: "antigravity",
+            sourceIdentifier: "antigravity-ide:agy-consumer@example.invalid",
+            sessionFingerprint: "agy-consumer@example.invalid",
+            title: "agy-consumer@example.invalid",
+            subtitle: nil,
+            detail: "",
+            modifiedAt: nil,
+            authMethod: .authFile,
+            credentialValue: "",
+            sourcePath: nil,
+            shouldCopyFile: true,
+            identityScope: .sharedSource,
+            workspaceId: nil,
+            capturesWorkspaceIdentity: false
+        )
+        var malformedErrorCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                malformedDeferred,
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        }} catch let error as ProviderError {{
+            malformedErrorCode = error.code
+        }}
+        precondition(malformedErrorCode == "candidate_changed"
+                        && allFiles(under: stagingRoot).isEmpty
+                        && allFiles(under: importsRoot).isEmpty,
+                     "Malformed deferred candidate without capturesWorkspaceIdentity rejects with 0 files")
+
+        // Post-validate workspace mismatch cleans up copied managed file (concrete expected vs mismatched live RPC, and nil expected vs pending metadata project_id)
+        AntigravityAccountSwitcher.injectedPayload = AntigravityIDECandidatePayload(
+            email: "agy-stage@example.invalid",
+            name: "Agy Stage",
+            accessToken: "ya29.secret",
+            refreshToken: "1//refresh-secret",
+            databasePath: ideDB.path,
+            expiryDate: Date().addingTimeInterval(3600),
+            idToken: "id-secret",
+            projectId: "proj-secret"
+        )
+        let mismatchRPCReader = AntigravityLocalQuotaReader(
+            listProcesses: {{ [.init(pid: 91, csrfToken: "tok-m", preferredPorts: [19091])] }},
+            listPorts: {{ _ in [] }},
+            callRPC: {{ _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {{
+                    return ["userStatus": ["email": "agy-stage@example.invalid", "cloudaicompanionProject": "project-b"]]
+                }}
+                return ["response": ["groups": [["displayName": "Gemini", "buckets": [["bucketId": "g-5h", "remainingFraction": 0.9, "resetTime": "2027-01-01T00:00:00Z"]]]]]]
+            }}
+        )
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: mismatchRPCReader)
+        var postValidateConcreteMismatchCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                candidatesA[0],
+                localOnly: true,
+                allowLocalMetadataFallback: false
+            )
+        }} catch let error as ProviderError {{
+            postValidateConcreteMismatchCode = error.code
+        }}
+        precondition(postValidateConcreteMismatchCode == "local_only_unavailable"
+                        && allFiles(under: stagingRoot).isEmpty
+                        && allFiles(under: importsRoot).isEmpty,
+                     "Concrete workspace mismatch against live RPC fails and deletes copied managed file")
+
+        let nonDeferredProjectFile = agyHome.appendingPathComponent("non-deferred-proj-b.json")
+        try Data(#"{{"email":"agy-consumer@example.invalid","access_token":"ya29.nd","refresh_token":"1//nd","project_id":"project-b"}}"#.utf8)
+            .write(to: nonDeferredProjectFile)
+        let nonDeferredNilCandidate = ProviderAuthCandidate(
+            id: "antigravity:file:non-deferred",
+            providerId: "antigravity",
+            sourceIdentifier: "file:\(nonDeferredProjectFile.path)",
+            sessionFingerprint: "agy-consumer@example.invalid",
+            title: "agy-consumer@example.invalid",
+            subtitle: nil,
+            detail: "",
+            modifiedAt: nil,
+            authMethod: .authFile,
+            credentialValue: nonDeferredProjectFile.path,
+            sourcePath: nonDeferredProjectFile.path,
+            shouldCopyFile: true,
+            identityScope: .sharedSource,
+            workspaceId: nil,
+            capturesWorkspaceIdentity: true
+        )
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: absentReader)
+        var postValidatePendingMismatchCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                nonDeferredNilCandidate,
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        }} catch let error as ProviderError {{
+            postValidatePendingMismatchCode = error.code
+        }}
+        precondition(postValidatePendingMismatchCode == "candidate_changed"
+                        && allFiles(under: stagingRoot).isEmpty
+                        && allFiles(under: importsRoot).isEmpty,
+                     "Pending metadata fallback carrying unexpected project_id under nil candidate rejects and cleans up copied file")
+
+        print("PASS: [§6.7 + §9.1] Antigravity staging, consumer nil-project connect, drift rejection & rotation verified")
+
+        // 4b. [§8 #2] End-to-end two-pass discovery/Connect UI convergence for Matrix §2 #7 (nil local storage + live RPC project resolution)
+        func resetSyncFixtures() {{
+            AccountCredentialStore.shared.credentials.removeAll()
+            AccountStore.shared.excludedCredentialIDs.removeAll()
+            AccountStore.shared.hiddenEntries.removeAll()
+            if let existingImports = try? fm.contentsOfDirectory(atPath: importsRoot.path) {{
+                for item in existingImports {{
+                    try? fm.removeItem(atPath: importsRoot.appendingPathComponent(item).path)
+                }}
+            }}
+        }}
+        resetSyncFixtures()
+        var copyCount = 0
+        ProviderAuthManager.onCopyAuthFile = {{ copyCount += 1 }}
+        defer {{ ProviderAuthManager.onCopyAuthFile = nil }}
+
+        AntigravityAccountSwitcher.injectedPayload = AntigravityIDECandidatePayload(
+            email: "agy-consumer@example.invalid",
+            name: "Agy Consumer",
+            accessToken: "ya29.consumer-live",
+            refreshToken: "1//refresh-consumer-live",
+            databasePath: ideDB.path,
+            expiryDate: Date().addingTimeInterval(3600),
+            idToken: "id-consumer-live",
+            projectId: nil
+        )
+        let syncCoord = AntigravitySyncCoordinator()
+        syncCoord.settings.backendMode = "local"
+
+        // Pass 1 & Pass 2 via GetUserStatus project resolution ("Live-Proj-42")
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerResolvingReader)
+        let uiMonitoredBefore = ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+        let initialUiConnected = await ProviderAuthManager.isCandidateManagedAsync(consumerCandidates[0], monitored: uiMonitoredBefore)
+        precondition(!initialUiConnected, "[§8 #2] Unregistered nil-storage candidate starts connectable in UI")
+
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        let countAfterPass1 = syncCoord.registeredCredentials.count
+        let copiesAfterPass1 = copyCount
+        let filesAfterPass1 = allFiles(under: importsRoot).count
+        precondition(countAfterPass1 == 1
+                        && copiesAfterPass1 == 1
+                        && filesAfterPass1 == 1
+                        && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == "Live-Proj-42"
+                        && syncCoord.discoveryFailureBackoff.isEmpty,
+                     "[§8 #2] Pass 1 registers Live-Proj-42 once from nil-project local storage")
+
+        let uiMonitoredAfterPass1 = ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+        let connectedAfterPass1 = await ProviderAuthManager.isCandidateManagedAsync(consumerCandidates[0], monitored: uiMonitoredAfterPass1)
+        precondition(connectedAfterPass1, "[§8 #2] Connect UI shows Already syncing immediately after Live-Proj-42 resolution")
+
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        precondition(syncCoord.registeredCredentials.count == 1
+                        && copyCount == 1
+                        && allFiles(under: importsRoot).count == 1
+                        && allFiles(under: stagingRoot).isEmpty,
+                     "[§8 #2] Pass 2 with unchanged nil local storage triggers zero second writes or auth file copies")
+
+        // Post-validation defense-in-depth inside syncUnifiedManagedAccounts when IDE resolves Live-Proj-42 only after precheck
+        let filesBeforeRace = Set(allFiles(under: importsRoot).map(\\.path))
+        let copiesBeforeRace = copyCount
+        let raceCallLock = NSLock()
+        nonisolated(unsafe) var raceStatusCalls = 0
+        let transitioningReader = AntigravityLocalQuotaReader(
+            listProcesses: {{ [.init(pid: 94, csrfToken: "tok-race", preferredPorts: [19094])] }},
+            listPorts: {{ _ in [] }},
+            callRPC: {{ _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {{
+                    let count = raceCallLock.withLock {{
+                        raceStatusCalls += 1
+                        return raceStatusCalls
+                    }}
+                    // Calls 1..2 happen inside resolveLocalActiveProjectId (precheck sees consumer nil);
+                    // Calls 3+ happen inside authenticateCandidate -> IDE now reports Live-Proj-42 (already saved).
+                    if count >= 3 {{
+                        return ["userStatus": ["email": "agy-consumer@example.invalid", "cloudaicompanionProject": "Live-Proj-42"]]
+                    }}
+                    return ["userStatus": ["email": "agy-consumer@example.invalid", "userTier": ["id": "g1-pro-tier", "name": "Google AI Pro"]]]
+                }}
+                return ["response": ["groups": [["displayName": "Gemini", "buckets": [["bucketId": "g-5h", "remainingFraction": 0.9, "resetTime": "2027-01-01T00:00:00Z"]]]]]]
+            }}
+        )
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: transitioningReader)
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        let filesAfterRaceCleanup = Set(allFiles(under: importsRoot).map(\\.path))
+        precondition(copyCount == copiesBeforeRace + 1
+                        && syncCoord.registeredCredentials.count == 1
+                        && filesAfterRaceCleanup == filesBeforeRace,
+                     "[§8 #2] Post-validation already-managed guard inside syncUnifiedManagedAccounts skips duplicate write and deletes copied file")
+
+        // Genuine nil-project consumer beside saved Live-Proj-42 stays connectable & registers separately once
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerLiveReader)
+        let genuineConsumerMonitored = ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+        let genuineConsumerUiManaged = await ProviderAuthManager.isCandidateManagedAsync(consumerCandidates[0], monitored: genuineConsumerMonitored)
+        precondition(!genuineConsumerUiManaged,
+                     "[§8 #2] Genuine project-less consumer remains connectable beside saved Live-Proj-42")
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        precondition(syncCoord.registeredCredentials.count == 2
+                        && allFiles(under: importsRoot).count == 2
+                        && syncCoord.registeredCredentials[1].credential.metadata["projectId"] == nil,
+                     "[§8 #2] Genuine consumer registers separately alongside Live-Proj-42")
+        let copiesAfterGenuine = copyCount
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        precondition(syncCoord.registeredCredentials.count == 2 && copyCount == copiesAfterGenuine,
+                     "[§8 #2] Second pass for genuine consumer performs zero duplicate writes")
+
+        // RetrieveUserQuotaSummary-only project resolution ("Summary-Proj-99") also converges across 2 passes
+        resetSyncFixtures()
+        syncCoord.registeredCredentials.removeAll()
+        syncCoord.discoveryFailureBackoff.removeAll()
+        copyCount = 0
+        let summaryOnlyReader = AntigravityLocalQuotaReader(
+            listProcesses: {{ [.init(pid: 92, csrfToken: "tok-s", preferredPorts: [19092])] }},
+            listPorts: {{ _ in [] }},
+            callRPC: {{ _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {{
+                    return ["userStatus": ["email": "agy-consumer@example.invalid", "userTier": ["id": "g1-pro-tier", "name": "Google AI Pro"]]]
+                }}
+                return ["response": [
+                    "cloudaicompanionProject": "Summary-Proj-99",
+                    "groups": [["displayName": "Gemini", "buckets": [["bucketId": "g-5h", "remainingFraction": 0.85, "resetTime": "2027-01-01T00:00:00Z"]]]]
+                ]]
+            }}
+        )
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: summaryOnlyReader)
+        let summaryBeforeUI = await ProviderAuthManager.isCandidateManagedAsync(
+            consumerCandidates[0],
+            monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+        )
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        let summaryAfterUI = await ProviderAuthManager.isCandidateManagedAsync(
+            consumerCandidates[0],
+            monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+        )
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        precondition(!summaryBeforeUI && summaryAfterUI
+                        && syncCoord.registeredCredentials.count == 1
+                        && copyCount == 1
+                        && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == "Summary-Proj-99",
+                     "[§8 #2] RetrieveUserQuotaSummary-only project resolution converges in 1 write")
+
+        // Tombstoned Live-Proj-42 suppresses Live-Proj-42 before copying, and workspace-scoped backoff does NOT block genuine nil consumer
+        resetSyncFixtures()
+        syncCoord.registeredCredentials.removeAll()
+        syncCoord.discoveryFailureBackoff.removeAll()
+        copyCount = 0
+        AccountStore.shared.hiddenEntries = [("antigravity", "agy-consumer@example.invalid", "Live-Proj-42", nil)]
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerResolvingReader)
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        precondition(copyCount == 0
+                        && allFiles(under: importsRoot).isEmpty
+                        && syncCoord.registeredCredentials.isEmpty
+                        && !syncCoord.discoveryFailureBackoff.isEmpty,
+                     "[§8 #2] Tombstoned/hidden Live-Proj-42 is suppressed before staging/copying")
+
+        // Immediate switch to genuine project-less consumer must NOT be poisoned by Live-Proj-42 backoff
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerLiveReader)
+        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        precondition(copyCount == 1
+                        && syncCoord.registeredCredentials.count == 1
+                        && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == nil,
+                     "[§8 #2] Workspace-scoped discovery backoff does not block same-email genuine nil consumer")
+
+        // Mismatched live IDE email must not resolve cross-account project
+        let mismatchedEmailReader = AntigravityLocalQuotaReader(
+            listProcesses: {{ [.init(pid: 93, csrfToken: "tok-x", preferredPorts: [19093])] }},
+            listPorts: {{ _ in [] }},
+            callRPC: {{ _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {{
+                    return ["userStatus": ["email": "other@example.invalid", "cloudaicompanionProject": "Live-Proj-42"]]
+                }}
+                return nil
+            }}
+        )
+        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: mismatchedEmailReader)
+        let crossEmailResolved = await ProviderAuthManager.resolvedAntigravityWorkspaceId(for: consumerCandidates[0])
+        precondition(crossEmailResolved == nil, "[§8 #2] Cross-email live session never resolves projectId for another account")
+        print("PASS: [§8 #2] Live-resolved Antigravity identity convergence, tombstone isolation & repeat-write prevention verified")
+
+        // 4c. [§10 #1] Consumer-first reverse order: saved nil/sentinel consumer must NOT suppress newly live-RPC-resolved same-email workspace
+        for savedSentinel in [nil as String?, "aicode-consumers"] {{
+            resetSyncFixtures()
+            syncCoord.registeredCredentials.removeAll()
+            syncCoord.discoveryFailureBackoff.removeAll()
+            copyCount = 0
+
+            let savedConsumerPath = importsRoot.appendingPathComponent("saved-consumer-first-\\(savedSentinel ?? "nil").json")
+            try Data("saved-consumer-first-secret".utf8).write(to: savedConsumerPath)
+            var savedMeta: [String: String] = [
+                "sourceIdentifier": "antigravity-ide:agy-consumer@example.invalid",
+                "sourcePath": "",
+                "sessionFingerprint": "agy-consumer@example.invalid",
+                "accountEmail": "agy-consumer@example.invalid",
+                "accountHandle": "agy-consumer@example.invalid"
+            ]
+            if let savedSentinel {{
+                savedMeta["projectId"] = savedSentinel
+                savedMeta["project_id"] = savedSentinel
+                savedMeta["accountId"] = savedSentinel
+            }}
+            let savedConsumerCred = AccountCredential(
+                id: "agy-saved-consumer-first",
+                providerId: "antigravity",
+                accountLabel: "agy-consumer@example.invalid",
+                authMethod: .authFile,
+                credential: savedConsumerPath.path,
+                metadata: savedMeta
+            )
+            AccountCredentialStore.shared.credentials = [savedConsumerCred]
+
+            let precheckUnmanaged = ProviderAuthManager.unmanagedCandidates(for: "antigravity")
+            precondition(precheckUnmanaged.count == 1
+                            && precheckUnmanaged[0].workspaceId == nil,
+                         "[§10 #1] Unresolved nil-storage AGY candidate is deferred from synchronous unmanaged filter despite saved consumer (\\(savedSentinel ?? "nil"))")
+
+            // Genuine consumer & offline IDE still avoid unnecessary staging/copies when already covered by saved consumer
+            ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerLiveReader)
+            await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+            precondition(copyCount == 0
+                            && syncCoord.registeredCredentials.isEmpty
+                            && allFiles(under: stagingRoot).isEmpty
+                            && syncCoord.discoveryFailureBackoff.isEmpty,
+                         "[§10 #1] Recheck at final nil scope skips genuine consumer without copying when consumer already saved (\\(savedSentinel ?? "nil"))")
+
+            ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: absentReader)
+            await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+            precondition(copyCount == 0
+                            && syncCoord.registeredCredentials.isEmpty
+                            && allFiles(under: stagingRoot).isEmpty
+                            && syncCoord.discoveryFailureBackoff.isEmpty,
+                         "[§10 #1] Recheck at nil scope skips offline IDE without copying or poisoning backoff (\\(savedSentinel ?? "nil"))")
+
+            // Live RPC now reports concrete Live-Proj-42 for the same email: Pass 1 registers once, Pass 2 does 0 writes
+            ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerResolvingReader)
+            let uiBeforeConcrete = await ProviderAuthManager.isCandidateManagedAsync(
+                consumerCandidates[0],
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            )
+            precondition(!uiBeforeConcrete,
+                         "[§10 #1] UI remains connectable when saved consumer (\\(savedSentinel ?? "nil")) coexists with live Live-Proj-42")
+
+            await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+            precondition(syncCoord.registeredCredentials.count == 1
+                            && copyCount == 1
+                            && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == "Live-Proj-42"
+                            && AccountCredentialStore.shared.credentials.count == 2
+                            && AccountCredentialStore.shared.credentials[0].id == "agy-saved-consumer-first"
+                            && (try? String(contentsOf: savedConsumerPath, encoding: .utf8)) == "saved-consumer-first-secret"
+                            && allFiles(under: importsRoot).count == 2,
+                         "[§10 #1] Pass 1 registers Live-Proj-42 alongside saved consumer (\\(savedSentinel ?? "nil")) without mutating consumer file")
+
+            let uiAfterConcrete = await ProviderAuthManager.isCandidateManagedAsync(
+                consumerCandidates[0],
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            )
+            precondition(uiAfterConcrete,
+                         "[§10 #1] Connect UI switches to Already syncing after consumer-first Live-Proj-42 registration")
+
+            await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+            precondition(syncCoord.registeredCredentials.count == 1
+                            && copyCount == 1
+                            && allFiles(under: stagingRoot).isEmpty
+                            && (try? String(contentsOf: savedConsumerPath, encoding: .utf8)) == "saved-consumer-first-secret",
+                         "[§10 #1] Pass 2 performs 0 duplicate copies or writes after consumer-first resolution")
+
+            // Saved consumer + tombstoned Live-Proj-42 suppresses Live-Proj-42 before copying and leaves saved consumer intact
+            AccountCredentialStore.shared.credentials = [savedConsumerCred]
+            try? fm.removeItem(atPath: syncCoord.registeredCredentials[0].credential.credential)
+            syncCoord.registeredCredentials.removeAll()
+            syncCoord.discoveryFailureBackoff.removeAll()
+            copyCount = 0
+            AccountStore.shared.hiddenEntries = [("antigravity", "agy-consumer@example.invalid", "Live-Proj-42", nil)]
+            await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+            precondition(copyCount == 0
+                            && syncCoord.registeredCredentials.isEmpty
+                            && allFiles(under: importsRoot).count == 1
+                            && (try? String(contentsOf: savedConsumerPath, encoding: .utf8)) == "saved-consumer-first-secret",
+                         "[§10 #1] Tombstoned Live-Proj-42 beside saved consumer (\\(savedSentinel ?? "nil")) suppresses before copying")
+        }}
+        print("PASS: [§10 #1] Consumer-first reverse-order Antigravity discovery & nil-scope recheck verified")
 
         // 5. [§6.8] Visibility catch-up debounced by attempt time even when lastRefreshTime stays stale
         let debCoord = CoordinatorUnderTest()

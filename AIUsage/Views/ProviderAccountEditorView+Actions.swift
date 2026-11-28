@@ -19,19 +19,22 @@ extension ProviderAccountEditorView {
         } else {
             await Task.yield()
         }
-        detected = discoverSessions()
+        detected = await discoverSessions()
         step = .ready
     }
 
     /// 本机已有的登录，未连接的排在前面；已在同步的也列出来，而不是悄悄隐藏。
-    func discoverSessions() -> [DetectedSession] {
+    func discoverSessions() async -> [DetectedSession] {
         let monitored = ProviderAuthManager.monitoredSessions(for: providerId, includeHidden: false)
         let candidates = ProviderAuthManager.deduplicated(
             ProviderAuthManager.discoverCandidates(for: providerId)
                 + ProviderAuthManager.savedAPIKeyCandidates(for: providerId)
         )
-        let sessions = candidates.map {
-            DetectedSession(candidate: $0, isConnected: ProviderAuthManager.isCandidateManaged($0, monitored: monitored))
+        var sessions: [DetectedSession] = []
+        sessions.reserveCapacity(candidates.count)
+        for candidate in candidates {
+            let isConnected = await ProviderAuthManager.isCandidateManagedAsync(candidate, monitored: monitored)
+            sessions.append(DetectedSession(candidate: candidate, isConnected: isConnected))
         }
         return sessions.filter { !$0.isConnected } + sessions.filter(\.isConnected)
     }
@@ -104,8 +107,8 @@ extension ProviderAccountEditorView {
         appWatchTask?.cancel()
         appWatchTask = nil
         errorMessage = nil
-        detected = discoverSessions()
         step = .ready
+        Task { detected = await discoverSessions() }
     }
 
     func openDownloadPage() {
@@ -150,7 +153,7 @@ extension ProviderAccountEditorView {
             for _ in 0..<90 {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { return }
-                let fresh = discoverSessions().first {
+                let fresh = await discoverSessions().first {
                     !$0.isConnected && !baseline.contains(candidateSignature($0.candidate))
                 }
                 if let fresh {
@@ -164,7 +167,7 @@ extension ProviderAccountEditorView {
             appWatchTask = nil
             errorMessage = L("No new sign-in detected yet. Finish signing in, then try again.",
                              "还没有检测到新的登录。完成登录后再试一次。")
-            detected = discoverSessions()
+            detected = await discoverSessions()
             step = .ready
         }
     }
@@ -211,7 +214,7 @@ extension ProviderAccountEditorView {
             if candidate.id == "cursor:desktop-app" {
                 message += " " + L("You can sign in to Cursor inside AIUsage instead.", "可以改为在 AIUsage 中登录 Cursor。")
             }
-            fail(message)
+            await fail(message)
         }
     }
 
@@ -236,7 +239,7 @@ extension ProviderAccountEditorView {
                 finishConnection(resultId: resultId, usage: usage, fallbackTitle: providerTitle)
             } catch {
                 showKeyEntry = true
-                fail(localizedErrorMessage(error))
+                await fail(localizedErrorMessage(error))
             }
         }
     }
@@ -255,7 +258,7 @@ extension ProviderAccountEditorView {
             let resultId = try appState.registerAuthenticatedCredential(credential, usage: usage, note: nil)
             finishConnection(resultId: resultId, usage: usage, fallbackTitle: providerTitle)
         } catch {
-            fail(localizedErrorMessage(error))
+            await fail(localizedErrorMessage(error))
         }
     }
 
@@ -279,12 +282,12 @@ extension ProviderAccountEditorView {
         refreshCoordinator.localizedDynamicText(SensitiveDataRedactor.redactedMessage(for: error), appState.language)
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String) async {
         cancelLogins()
         appWatchTask?.cancel()
         appWatchTask = nil
         errorMessage = message
-        detected = discoverSessions()
+        detected = await discoverSessions()
         step = .ready
     }
 
@@ -324,8 +327,8 @@ extension ProviderAccountEditorView {
             preferredPath: NSString(string: "~/.codex/auth.json").expandingTildeInPath,
             startedAt: codexLogin.startedAt
         ) else {
-            fail(L("Login succeeded in the browser, but AIUsage could not find the new Codex session yet.",
-                   "网页登录已经成功，但 AIUsage 暂时还没有找到新的 Codex 会话。"))
+            await fail(L("Login succeeded in the browser, but AIUsage could not find the new Codex session yet.",
+                         "网页登录已经成功，但 AIUsage 暂时还没有找到新的 Codex 会话。"))
             return
         }
         await importCandidate(candidate)
@@ -333,8 +336,8 @@ extension ProviderAccountEditorView {
 
     private func handleGeminiLoginSuccess() async {
         guard let authFileURL = geminiLogin.importedAuthFileURL else {
-            fail(L("Google sign-in succeeded, but AIUsage could not find the Gemini auth file.",
-                   "Google 登录已经成功，但 AIUsage 没有找到 Gemini 的认证文件。"))
+            await fail(L("Google sign-in succeeded, but AIUsage could not find the Gemini auth file.",
+                         "Google 登录已经成功，但 AIUsage 没有找到 Gemini 的认证文件。"))
             return
         }
 
@@ -360,8 +363,8 @@ extension ProviderAccountEditorView {
 
     private func handleKiroLoginSuccess() async {
         guard let authFileURL = kiroLogin.importedAuthFileURL else {
-            fail(L("Kiro sign-in succeeded, but AIUsage could not find the auth file.",
-                   "Kiro 登录已成功，但 AIUsage 没有找到认证文件。"))
+            await fail(L("Kiro sign-in succeeded, but AIUsage could not find the auth file.",
+                         "Kiro 登录已成功，但 AIUsage 没有找到认证文件。"))
             return
         }
 
@@ -389,8 +392,8 @@ extension ProviderAccountEditorView {
 
     private func handleCopilotLoginSuccess() async {
         guard let token = copilotLogin.githubToken, !token.isEmpty else {
-            fail(L("GitHub sign-in succeeded, but AIUsage did not receive a token.",
-                   "GitHub 登录已成功，但 AIUsage 未收到 token。"))
+            await fail(L("GitHub sign-in succeeded, but AIUsage did not receive a token.",
+                         "GitHub 登录已成功，但 AIUsage 未收到 token。"))
             return
         }
 

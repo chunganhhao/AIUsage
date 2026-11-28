@@ -201,7 +201,12 @@ final class SecureAccountVault: @unchecked Sendable {
 enum ProviderManagedImportStore {
     static var cleanupInvocations = 0
     static var deletedCleanupCredentialIDs: [String] = []
-    static func reuseManagedImportIfPossible(existingCredential: AccountCredential, incomingCredential: inout AccountCredential) {}
+    static var reusedPairs: [(existingId: String, existingPath: String, incomingPath: String)] = []
+    static var onReuseManagedImport: ((AccountCredential, inout AccountCredential) -> Void)?
+    static func reuseManagedImportIfPossible(existingCredential: AccountCredential, incomingCredential: inout AccountCredential) {
+        reusedPairs.append((existingCredential.id, existingCredential.credential, incomingCredential.credential))
+        onReuseManagedImport?(existingCredential, &incomingCredential)
+    }
     static func cleanupOrphanedManagedImports(referencedBy credentials: [AccountCredential]) {
         cleanupInvocations += 1
     }

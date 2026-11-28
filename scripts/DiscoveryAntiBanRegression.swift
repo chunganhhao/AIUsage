@@ -33,6 +33,9 @@ enum ProviderAuthManager {
     static func unmanagedCandidates(for _: String) -> [ProviderAuthCandidate] { [injected] }
     // PRODUCTION_AUTHENTICATE_CANDIDATE
     // PRODUCTION_NORMALIZED_AGY_WORKSPACE
+    // PRODUCTION_RESOLVED_AGY_WORKSPACE
+    static func isCandidateManaged(_ candidate: ProviderAuthCandidate, resolvedWorkspaceId: String?, includeHidden: Bool = true) -> Bool { false }
+    static func isCredentialAlreadyManaged(_ credential: AccountCredential, includeHidden: Bool = true) -> Bool { false }
     private static func stageDeferredAuthFileIfNeeded(
         for candidate: ProviderAuthCandidate
     ) throws -> (directoryURL: URL, fileURL: URL)? { nil }
@@ -51,7 +54,7 @@ struct Settings { var backendMode = "local" }
     var discoveryFailureCooldown: TimeInterval = 300
     var registered = 0
     func discoveryBackoffKey(for candidate: ProviderAuthCandidate) -> String { candidate.id }
-    func shouldSuppressAutoManagedCandidate(_ candidate: ProviderAuthCandidate, providerId: String) -> Bool { false }
+    func shouldSuppressAutoManagedCandidate(_ candidate: ProviderAuthCandidate, providerId: String, resolvedWorkspaceId: String? = nil) -> Bool { false }
     func shouldSuppressAutoManagedAccount(providerId: String, usage: ProviderUsage, credential: AccountCredential) -> Bool { false }
     func registerAuthenticatedCredential(_ credential: AccountCredential, usage: ProviderUsage, note: String?, providerDisplayTitle: String) throws { registered += 1 }
     func providerTitleForId(_ id: String) -> String { id }
