@@ -15,7 +15,17 @@ src = (root / "AIUsage/ViewModels/ProviderActivationManager.swift").read_text()
 
 def function_slice(signature: str) -> str:
     start = src.index(signature)
-    opening = src.index("{", start)
+    paren = src.find("(", start)
+    brace = src.index("{", start)
+    if paren != -1 and paren < brace:
+        pdepth = 1
+        pos = paren + 1
+        while pdepth:
+            pdepth += (src[pos] == "(") - (src[pos] == ")")
+            pos += 1
+        opening = src.index("{", pos)
+    else:
+        opening = brace
     depth = 1
     pos = opening + 1
     while depth:
@@ -23,23 +33,37 @@ def function_slice(signature: str) -> str:
         pos += 1
     return src[start:pos]
 
-start = src.index("            let sourceData = try Data(contentsOf: selected.authFileURL)", src.index("func reapplyCodexAccountForRestart"))
+start = src.index("            let codexDir = NSString(string: \"~/.codex\").expandingTildeInPath", src.index("func reapplyCodexAccountForRestart"))
 end = src.index("            let genAfter", start)
 reapply_slice = src[start:end].replace('NSString(string: "~/.codex").expandingTildeInPath', "testCodexDir")
 
-act_start = src.index("        let reconciled = CodexCredentialPolicy.reconcileSameIdentityAuthData(", src.index("func activateCodexAccount"))
+act_start = src.index("        guard !isCodexSwitching else {", src.index("func activateCodexAccount"))
 act_end = src.index("        codexSwitchGeneration &+= 1", act_start)
-act_slice = (
-    src[act_start:act_end]
-    .replace("let effectiveIdentity = reconciled.identity", "_ = reconciled.identity")
-    .replace('let isCodexRunning = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")\n            .contains { !$0.isTerminated }', "let isCodexRunning = false")
-    .replace("let syncOutcome = CodexGlobalStateSync.syncWorkspaceProjects(", "_ = CodexGlobalStateSync.syncWorkspaceProjects(")
+act_slice = src[act_start:act_end]
+
+detect_slice = function_slice("    func detectActiveCodexAccount").replace(
+    'NSString(string: "~/.codex/auth.json").expandingTildeInPath',
+    "testAuthPath"
 )
 
-helpers = function_slice("    private func convertToCodexNativeFormat") + "\n" + function_slice("    private func writeAuthFileWithBackup")
+helpers = "\n".join([
+    function_slice("    struct CodexRestartTargetCandidate"),
+    function_slice("    func markCodexSubscriptionInactiveForProxy"),
+    function_slice("    static func selectCodexRestartTarget"),
+    function_slice("    private static func codexSwitchLockKeys"),
+    function_slice("    private static func loadJSON"),
+    function_slice("    static func validateNativeCodexWriteTargets"),
+    function_slice("    private func convertToCodexNativeFormat"),
+    function_slice("    func writeAuthFileWithBackup"),
+    function_slice("    private func applyDetectedActiveId"),
+    detect_slice,
+])
 
 generated = """import Foundation
+import os.log
 import QuotaBackend
+
+private let providerActivationLog = Logger(subsystem: "local.aiusage.codex-switch-loss", category: "fixture")
 
 extension Notification.Name {
     static let codexSubscriptionAccountActivating = Notification.Name("codexSubscriptionAccountActivating")
@@ -55,37 +79,55 @@ enum ActivationStateResult {
 
 final class CodexConfigManager {
     static let shared = CodexConfigManager()
-    func restore() throws {}
+    var restoreCount = 0
+    func restore() throws { restoreCount += 1 }
 }
 
-struct ActivationTarget {
+struct ActivationTarget: Sendable {
     let authFileURL: URL
     let expectedIdentity: CodexAccountIdentity
 }
 
 final class ActivationHarness {
+    let accountStore = AccountStore.shared
     let settings = ActivationSettings()
     var activationResult: ActivationStateResult?
-    var codexActivationResult: ActivationStateResult?
-    let codexSwitchGeneration: UInt64 = 0
-    func allKnownCodexOwnerHashes(excluding: String?) -> Set<String> { [] }
+    var activeProviderAccountIds: [String: String] = [:]
+    var persistedActiveIds: [String: String] = [:]
+    var lastActivatedCodexTarget: CodexRestartTargetCandidate?
+    var codexSwitchGeneration: UInt64 = 0
+    var isCodexSwitching = false
+    var simulateCodexDesktopRunning = false
+    var testAuthPath = ""
+    var deactivateCodexProxyBeforeSwitch: (@MainActor () async -> Void)? = nil
+    var isCodexProxyActive: (() -> Bool)? = nil
+    var isCodexProxyBusy: (() -> Bool)? = nil
+    private var isCodexProxyBlockingSwitch: Bool {
+        isCodexProxyActive?() == true || isCodexProxyBusy?() == true
+    }
+    func persistActiveIds() { persistedActiveIds = activeProviderAccountIds }
+    func isCodexDesktopRunning() -> Bool { simulateCodexDesktopRunning }
+    func allKnownCodexOwnerHashes(excluding: String? = nil) -> Set<String> { [] }
 
-    func activateSlice(selected: ActivationTarget, testCodexDir: String) throws {
-        let fm = FileManager.default
+    func resolvedSwitchLockKeys(expectedIdentity: CodexAccountIdentity, sourcePath: String, liveAuthPath: String) -> [String] {
+        Self.codexSwitchLockKeys(expectedIdentity: expectedIdentity, sourcePath: sourcePath, liveAuthPath: liveAuthPath)
+    }
+
+    @MainActor
+    func activateSlice(selected: ActivationTarget, testCodexDir: String) async throws {
         let resolved = selected.authFileURL.path
         let codexDir = testCodexDir
         let targetPath = "\\(codexDir)/auth.json"
-        let sourceData = try Data(contentsOf: selected.authFileURL)
-        let nativeData = try convertToCodexNativeFormat(sourceData)
         let expectedIdentity = selected.expectedIdentity
 """ + act_slice + """
+        _ = effectiveIdentity
     }
 
     func reapplySlice(selected: ActivationTarget, testCodexDir: String) async throws {
-        let fm = FileManager.default
         let genBefore: UInt64 = 0
         for _ in 0..<1 {
 """ + reapply_slice + """
+            _ = effectiveIdentity
         }
     }
 

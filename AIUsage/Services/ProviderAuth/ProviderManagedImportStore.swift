@@ -170,7 +170,7 @@ enum ProviderManagedImportStore {
         let targetURL = URL(fileURLWithPath: targetPath)
         let sourceURL = URL(fileURLWithPath: sourcePath)
         let data = try Data(contentsOf: sourceURL)
-        try data.write(to: targetURL, options: .atomic)
+        try CodexCredentialPolicy.writePrivateAuthData(data, to: targetURL)
     }
 
     private static func removeManagedImport(at path: String) {

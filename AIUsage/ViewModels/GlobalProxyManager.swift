@@ -582,6 +582,13 @@ final class GlobalProxyManager: ObservableObject {
 
     func enable(activeNodeId nodeId: String) async {
         guard !isBusy else { return }
+        if track == .codex, ProviderActivationManager.shared.isCodexSwitchInProgress {
+            operationError = AppSettings.shared.t(
+                "A Codex account switch is in progress. Wait for it to finish before enabling the proxy.",
+                "正在切换 Codex 账号，请等待完成后再启用代理。"
+            )
+            return
+        }
         isBusy = true
         operationError = nil
         defer { isBusy = false }
@@ -617,6 +624,7 @@ final class GlobalProxyManager: ObservableObject {
         let previousNodeId = config.activeNodeId
         let previousLease = leasedNodeId
         var acquiredLease = false
+        var didActivateCLIConfig = false
         do {
             if let consumer = nodeRuntimeConsumer, previousLease != nodeId {
                 try await ProxyViewModel.shared.acquireNodeRuntime(nodeId, consumer: consumer)
@@ -644,12 +652,24 @@ final class GlobalProxyManager: ObservableObject {
                     tlsIdentityPath: track == .desktop ? TLSCertificateManager.shared.identityFilePath : nil
                 )
             }
+            if track == .codex, ProviderActivationManager.shared.isCodexSwitchInProgress {
+                throw GlobalProxyRuntimeError.startFailed(
+                    AppSettings.shared.t(
+                        "A Codex account switch is in progress. Proxy activation was cancelled.",
+                        "正在切换 Codex 账号，已取消启用代理。"
+                    )
+                )
+            }
             config.activeNodeId = nodeId
             if track == .claude { config.claudeCodeEnabled = true }
             config.isEnabled = true
+            didActivateCLIConfig = true
             try adapter.activateCLIConfig(config)
             guard persist() else {
                 throw GlobalProxyRuntimeError.startFailed("failed to save Gateway state")
+            }
+            if track == .codex {
+                ProviderActivationManager.shared.markCodexSubscriptionInactiveForProxy()
             }
             if let consumer = nodeRuntimeConsumer,
                let previousLease, previousLease != nodeId {
@@ -679,7 +699,7 @@ final class GlobalProxyManager: ObservableObject {
                 ProxyViewModel.shared.releaseNodeRuntime(nodeId, consumer: consumer, promptWhenUnused: false)
             }
             if !wasCancelled, previousConfig.isEnabled == false { runtime.stop() }
-            try? adapter.restoreCLIConfig()
+            if didActivateCLIConfig { try? adapter.restoreCLIConfig() }
             if !activePerNodeIds.isEmpty {
                 let restored = await adapter.activatePerNode(activePerNodeIds)
                 if !restored {
@@ -697,6 +717,7 @@ final class GlobalProxyManager: ObservableObject {
     @discardableResult
     func switchActiveNode(to nodeId: String) async -> Bool {
         guard !isBusy else { return false }
+        if track == .codex, ProviderActivationManager.shared.isCodexSwitchInProgress { return false }
         guard isRuntimeEnabled, runtime.isProcessRunning else {
             await enable(activeNodeId: nodeId)
             return isRuntimeEnabled && runtime.isProcessRunning && config.activeNodeId == nodeId && operationError == nil
@@ -893,6 +914,11 @@ final class GlobalProxyManager: ObservableObject {
             return
         }
 
+        guard !isBusy else { return }
+        if track == .codex, ProviderActivationManager.shared.isCodexSwitchInProgress { return }
+        isBusy = true
+        defer { isBusy = false }
+
         var acquiredLease = false
         do {
             if track == .desktop { try await TLSCertificateManager.shared.ensureCertificate() }
@@ -909,7 +935,14 @@ final class GlobalProxyManager: ObservableObject {
                 httpsPort: track == .desktop ? config.effectiveClaudeDesktopHTTPSPort : nil,
                 tlsIdentityPath: track == .desktop ? TLSCertificateManager.shared.identityFilePath : nil
             )
+            if track == .codex, ProviderActivationManager.shared.isCodexSwitchInProgress {
+                runtime.stop()
+                throw CancellationError()
+            }
             try adapter.activateCLIConfig(config)
+            if track == .codex {
+                ProviderActivationManager.shared.markCodexSubscriptionInactiveForProxy()
+            }
             leasedNodeId = nodeRuntimeConsumer == nil ? nil : node.id
             globalProxyManagerLog.info("Global proxy (\(self.track.rawValue, privacy: .public)) restored on launch with node \(node.id, privacy: .public)")
         } catch is CancellationError {

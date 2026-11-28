@@ -314,6 +314,9 @@ struct CodexLocalManagementView: View {
         if tokenSaver.harness != .codex {
             tokenSaver.selectHarness(.codex)
         }
+        if !isProxyActive {
+            activation.detectActiveCodexAccount()
+        }
         refreshEnvironment()
     }
 

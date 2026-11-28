@@ -77,7 +77,7 @@ final class AppSettings: ObservableObject {
     func isCredentialStillRegistered(providerId: String, credentialId: String) -> Bool { true }
     func resolvedFetchedDate(for provider: ProviderData) -> Date? { provider.fetchedAt.flatMap { SharedFormatters.parseISO8601($0) } }
     func isLastKnownErrorPreservable(_ provider: ProviderData) -> Bool { provider.status != .error && !provider.windows.isEmpty }
-    func isTerminalStopFailure(_ provider: ProviderData) -> Bool { provider.status == .error && ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in"].contains(provider.errorCode ?? "") }
+    func isTerminalStopFailure(_ provider: ProviderData) -> Bool { provider.status == .error && ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in", "auth_persist_failed"].contains(provider.errorCode ?? "") }
     func recordAccountCheckError(for provider: ProviderData, credentialId: String? = nil, message: String, errorCode: String?) {}
     func clearAccountCheckError(for provider: ProviderData, credentialId: String? = nil) {}
 }

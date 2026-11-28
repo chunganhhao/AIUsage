@@ -53,10 +53,14 @@ final class ProviderActivationManager: ObservableObject {
     }()
 
     @Published var activationResult: ActivationResult?
-    @Published var codexActivationResult: CodexActivationResult?
     @Published var isAntigravityRestarting = false
     @Published var isAntigravitySwitching = false
     @Published var isCodexRestarting = false
+    @Published private(set) var isCodexSwitching = false
+
+    var isCodexSwitchInProgress: Bool {
+        isCodexSwitching || isCodexRestarting
+    }
 
     struct CodexRestartTargetCandidate: Equatable, Sendable {
         let activeKey: String?
@@ -68,27 +72,27 @@ final class ProviderActivationManager: ObservableObject {
 
     private var confirmingSwitchProviderId: String?
     private var antigravityDetectionTask: Task<Void, Never>?
-    private var codexGlobalStateReconcileTask: Task<Void, Never>?
     private var lastActivatedAntigravityTarget: AntigravityAccountSwitcher.RestartTargetCandidate?
     private var antigravitySwitchGeneration: UInt64 = 0
     private var lastActivatedCodexTarget: CodexRestartTargetCandidate?
     private var codexSwitchGeneration: UInt64 = 0
 
+    /// Optional async hook registered by ProxyViewModel so Codex proxy tracks stop
+    /// and finish restoring config.toml before ~/.codex/auth.json is overwritten.
+    var deactivateCodexProxyBeforeSwitch: (@MainActor () async -> Void)?
+    /// Optional probe registered by ProxyViewModel returning true only when a Codex
+    /// proxy track currently owns ~/.codex/config.toml (never while merely starting/busy).
+    var isCodexProxyActive: (() -> Bool)?
+    /// Optional probe registered by ProxyViewModel returning true while a Codex proxy
+    /// track is mid-transition (starting, stopping, or restoring) and writes must fail closed.
+    var isCodexProxyBusy: (() -> Bool)?
+
+    private var isCodexProxyBlockingSwitch: Bool {
+        isCodexProxyActive?() == true || isCodexProxyBusy?() == true
+    }
+
     let accountStore = AccountStore.shared
     let settings = AppSettings.shared
-
-    var activeCodexAccountId: String? {
-        get { activeProviderAccountIds["codex"] }
-        set {
-            activeProviderAccountIds["codex"] = newValue
-            persistActiveIds()
-        }
-    }
-
-    enum CodexActivationResult: Equatable {
-        case success(String)
-        case failure(String)
-    }
 
     enum ActivationResult: Equatable {
         case success(String)
@@ -140,7 +144,7 @@ final class ProviderActivationManager: ObservableObject {
         case "antigravity":
             return isAntigravityRestarting || isAntigravitySwitching
         case "codex":
-            return isCodexRestarting
+            return isCodexRestarting || isCodexSwitching
         default:
             return false
         }
@@ -181,7 +185,6 @@ final class ProviderActivationManager: ObservableObject {
                 "该账号来自远程，只能查看额度，不能在本机切换。"
             )
             activationResult = .failure(msg)
-            if entry.providerId == "codex" { codexActivationResult = .failure(msg) }
             throw ProviderError("remote_view_only", msg)
         }
         if isSwitchingDisabled(for: entry.providerId) {
@@ -189,9 +192,6 @@ final class ProviderActivationManager: ObservableObject {
                 "Codex is currently restarting. Please wait for it to finish.",
                 "Codex 正在重启，请等待完成后再切换。"
             )
-            if entry.providerId == "codex" {
-                codexActivationResult = .failure(msg)
-            }
             activationResult = .failure(msg)
             throw ProviderError("restart_in_progress", msg)
         }
@@ -202,17 +202,20 @@ final class ProviderActivationManager: ObservableObject {
             NSRunningApplication.runningApplications(withBundleIdentifier: $0).contains { !$0.isTerminated }
         } ?? false
         if entry.providerId == "codex", Self.codexUsesKeyring() {
-            throw ProviderError("codex_keyring_storage", L(
+            let msg = L(
                 "Codex uses keychain/auto credential storage. Set cli_auth_credentials_store = \"file\" and sign in again before switching files.",
                 "Codex 当前使用钥匙串/自动凭据存储。请先设置 cli_auth_credentials_store = \"file\" 并重新登录。",
                 "Codex đang dùng lưu trữ Keychain hoặc auto. Đặt cli_auth_credentials_store = \"file\" rồi đăng nhập lại trước khi chuyển bằng tệp."
-            ))
+            )
+            activationResult = .failure(msg)
+            throw ProviderError("codex_keyring_storage", msg)
         }
         let verifiedBundles: Set<String> = entry.providerId == "codex" ? Self.verifiedCodexAppBundlePaths() : []
         let externalCLI = entry.providerId == "codex" ? await Task.detached {
             Self.hasExternalCodexProcess(verifiedBundlePaths: verifiedBundles)
         }.value : false
         if isRunning || externalCLI {
+            NSApp?.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = isRunning
                 ? L("Switch & Restart?", "切换并重启？", "Chuyển và khởi động lại?")
@@ -235,11 +238,10 @@ final class ProviderActivationManager: ObservableObject {
                 } catch {
                     let msg = SensitiveDataRedactor.redactedMessage(for: error)
                     activationResult = .failure(msg)
-                    codexActivationResult = .failure(msg)
                     throw error
                 }
             } else {
-                try activateCodexAccount(entry: entry)
+                try await activateCodexAccount(entry: entry)
             }
         case "gemini":
             try activateGeminiAccount(entry: entry)
@@ -248,7 +250,6 @@ final class ProviderActivationManager: ObservableObject {
         }
         if externalCLI {
             activationResult = .success(Self.externalCodexWarning)
-            codexActivationResult = .success(Self.externalCodexWarning)
         }
         return true
     }
@@ -501,17 +502,58 @@ final class ProviderActivationManager: ObservableObject {
         return email != nil && email == activeId
     }
 
-    func isActiveCodexAccount(_ entry: ProviderAccountEntry) -> Bool {
-        isActiveAccount(entry)
-    }
-
     // MARK: Codex activation
 
-    func activateCodexAccount(entry: ProviderAccountEntry) throws {
-        guard !Self.codexUsesKeyring() else {
-            throw ProviderError("codex_keyring_storage", "Codex uses keyring storage. File-only switching is disabled.")
+    private static func codexSwitchLockKeys(
+        expectedIdentity: CodexAccountIdentity,
+        sourcePath: String,
+        liveAuthPath: String
+    ) -> [String] {
+        let sourceFileIdentity = loadJSON(atPath: sourcePath).map { CodexAccountIdentity(authJSON: $0) }
+        var keys = [
+            CodexOAuthRefreshSerializer.lockKey(
+                accountId: expectedIdentity.accountId ?? sourceFileIdentity?.accountId,
+                userId: expectedIdentity.userId ?? sourceFileIdentity?.userId,
+                refreshToken: nil,
+                path: sourcePath
+            )
+        ]
+        if let sourceFileIdentity,
+           sourceFileIdentity.accountId != nil || sourceFileIdentity.userId != nil {
+            keys.append(CodexOAuthRefreshSerializer.lockKey(
+                accountId: sourceFileIdentity.accountId,
+                userId: sourceFileIdentity.userId,
+                refreshToken: nil,
+                path: sourcePath
+            ))
         }
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: Self.codexBundleIdentifier).contains(where: { !$0.isTerminated }) else {
+        if let liveJSON = loadJSON(atPath: liveAuthPath) {
+            let liveIdentity = CodexAccountIdentity(authJSON: liveJSON)
+            if liveIdentity.accountId != nil || liveIdentity.userId != nil {
+                keys.append(CodexOAuthRefreshSerializer.lockKey(
+                    accountId: liveIdentity.accountId,
+                    userId: liveIdentity.userId,
+                    refreshToken: nil,
+                    path: liveAuthPath
+                ))
+            }
+        }
+        return keys
+    }
+
+    private func isCodexDesktopRunning() -> Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: Self.codexBundleIdentifier)
+            .contains { !$0.isTerminated }
+    }
+
+    @MainActor
+    func activateCodexAccount(entry: ProviderAccountEntry) async throws {
+        guard !Self.codexUsesKeyring() else {
+            let msg = "Codex uses keyring storage. File-only switching is disabled."
+            activationResult = .failure(msg)
+            throw ProviderError("codex_keyring_storage", msg)
+        }
+        guard !isCodexDesktopRunning() else {
             throw ProviderError("codex_still_running", "Quit Codex before changing its credentials.")
         }
         let fm = FileManager.default
@@ -529,77 +571,134 @@ final class ProviderActivationManager: ObservableObject {
         guard let resolved, fm.fileExists(atPath: resolved) else {
             let msg = settings.t("Auth file not found for this account.", "找不到该账号的认证文件")
             activationResult = .failure(msg)
-            codexActivationResult = .failure(msg)
             throw ProviderError("source_not_found", msg)
         }
 
-        let sourceData = try Data(contentsOf: URL(fileURLWithPath: resolved))
-        let nativeData = try convertToCodexNativeFormat(sourceData)
-        let nativeJSON = try JSONSerialization.jsonObject(with: nativeData) as? [String: Any] ?? [:]
-        let nativeIdentity = CodexAccountIdentity(authJSON: nativeJSON)
+        let initialSourceData = try Data(contentsOf: URL(fileURLWithPath: resolved))
+        let initialNativeData = try convertToCodexNativeFormat(initialSourceData)
+        let initialNativeJSON = try JSONSerialization.jsonObject(with: initialNativeData) as? [String: Any] ?? [:]
+        let initialNativeIdentity = CodexAccountIdentity(authJSON: initialNativeJSON)
         let expectedIdentity = entry.liveProvider.map { AccountIdentityPolicy.codexIdentity(for: $0) }
             ?? entry.storedAccount.map { AccountIdentityPolicy.codexIdentity(for: $0) }
-        guard let expectedIdentity, expectedIdentity.matches(nativeIdentity) else {
-            throw ProviderError("account_mismatch", settings.t(
-                "The auth file no longer belongs to this account. Reconnect it before switching.",
-                "认证文件已不属于此账号，请重新连接后再切换。"
-            ))
-        }
-
-        let reconciled = CodexCredentialPolicy.reconcileSameIdentityAuthData(
-            managedNativeData: nativeData,
-            managedSourceData: sourceData,
-            expectedIdentity: expectedIdentity,
-            candidatePaths: [targetPath, "\(targetPath).bak"],
-            fm: fm
-        )
-        guard reconciled.isValidBaseline,
-              expectedIdentity.matches(reconciled.identity) else {
+        guard let expectedIdentity, expectedIdentity.matches(initialNativeIdentity) else {
             let msg = settings.t(
                 "The auth file no longer belongs to this account. Reconnect it before switching.",
                 "认证文件已不属于此账号，请重新连接后再切换。"
             )
             activationResult = .failure(msg)
-            codexActivationResult = .failure(msg)
             throw ProviderError("account_mismatch", msg)
         }
-        let effectiveData = reconciled.nativeData
-        let effectiveJSON = reconciled.nativeJSON
-        let effectiveIdentity = reconciled.identity
 
-        let targetOwnerHash = CodexAccountIdentity.rendererOwnerHash(fromAuthJSON: effectiveJSON)
-        let knownOwnerHashes = allKnownCodexOwnerHashes(excluding: targetOwnerHash)
+        guard !isCodexSwitching else {
+            let msg = settings.t(
+                "A Codex account switch is already in progress. Please wait for it to finish.",
+                "正在切换 Codex 账号，请等待完成。"
+            )
+            activationResult = .failure(msg)
+            throw ProviderError("codex_switch_busy", msg)
+        }
+        isCodexSwitching = true
+        defer { isCodexSwitching = false }
 
-        // 目标账号验证完成后再解除代理接管，避免坏文件让当前可用路由先被停掉。
-        // 停进程走通知（异步），但文件必须在写账号之前同步归位，否则异步 restore 会覆盖新账号。
-        // 先完成 config.toml 与 auth.json 写入，成功后才更新 .codex-global-state.json，避免切换失败时污染 renderer 状态。
-        try Self.validateNativeCodexWriteTargets(targetDir: codexDir, targetPath: targetPath)
-        NotificationCenter.default.post(name: .codexSubscriptionAccountActivating, object: nil)
-        try CodexConfigManager.shared.restore()
-        CodexCredentialPolicy.flushLiveAuthToManagedCopies(
-            candidatePaths: [targetPath, "\(targetPath).bak"],
-            excludingIdentity: reconciled.identity,
-            loadCredentials: { AccountCredentialStore.shared.loadCredentials(for: "codex") },
-            fm: fm
+        let proxyBusyMessage = settings.t(
+            "Could not disable the active Codex proxy before switching accounts. Stop the proxy and try again.",
+            "切换账号前无法停用当前 Codex 代理，请先停止代理后重试。"
         )
-        try writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: fm)
-        let managedURL = URL(fileURLWithPath: resolved)
-        if reconciled.adoptedLiveCandidate,
-           let healedManagedData = reconciled.healedManagedData,
-           !CodexCredentialPolicy.isLegacyCPAArchivePath(managedURL.path),
-           managedURL.standardizedFileURL.path != URL(fileURLWithPath: targetPath).standardizedFileURL.path,
-           fm.contents(atPath: resolved) == sourceData {
-            try? healedManagedData.write(to: managedURL, options: .atomic)
+        // 目标账号验证完成后再解除代理接管，避免坏文件让当前可用路由先被停掉。
+        // 先等待代理停用与还原完成，再进入锁内切换，杜绝异步 restore 在新账号写入后覆盖 config.toml。
+        if let deactivateProxy = deactivateCodexProxyBeforeSwitch {
+            await deactivateProxy()
+            if isCodexProxyBlockingSwitch {
+                activationResult = .failure(proxyBusyMessage)
+                throw ProviderError("proxy_deactivation_failed", proxyBusyMessage)
+            }
+        } else {
+            NotificationCenter.default.post(name: .codexSubscriptionAccountActivating, object: nil)
         }
 
-        let isCodexRunning = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
-            .contains { !$0.isTerminated }
-        let syncOutcome = CodexGlobalStateSync.syncWorkspaceProjects(
-            codexDir: codexDir,
-            targetOwnerHash: targetOwnerHash,
-            additionalOwnerHashes: knownOwnerHashes,
-            transitionOwner: !isCodexRunning
+        let knownOwnerHashes = allKnownCodexOwnerHashes()
+        let lockKeys = Self.codexSwitchLockKeys(
+            expectedIdentity: expectedIdentity,
+            sourcePath: resolved,
+            liveAuthPath: targetPath
         )
+        let mismatchMessage = settings.t(
+            "The auth file no longer belongs to this account. Reconnect it before switching.",
+            "认证文件已不属于此账号，请重新连接后再切换。"
+        )
+        let managedURL = URL(fileURLWithPath: resolved)
+        let effectiveIdentity: CodexAccountIdentity
+        do {
+            effectiveIdentity = try await CodexCredentialPolicy.withSerializedAuthSwitch(
+                codexDir: codexDir,
+                identityLockKeys: lockKeys
+            ) {
+                try await MainActor.run {
+                    guard !self.isCodexDesktopRunning() else {
+                        throw ProviderError("codex_still_running", "Quit Codex before changing its credentials.")
+                    }
+                    guard !self.isCodexProxyBlockingSwitch else {
+                        throw ProviderError("proxy_deactivation_failed", proxyBusyMessage)
+                    }
+                    let lockedFM = FileManager.default
+                    let sourceData = try Data(contentsOf: managedURL)
+                    let nativeData = try self.convertToCodexNativeFormat(sourceData)
+                    let nativeJSON = try JSONSerialization.jsonObject(with: nativeData) as? [String: Any] ?? [:]
+                    let nativeIdentity = CodexAccountIdentity(authJSON: nativeJSON)
+                    guard expectedIdentity.matches(nativeIdentity) else {
+                        throw ProviderError("account_mismatch", mismatchMessage)
+                    }
+
+                    let reconciled = CodexCredentialPolicy.reconcileSameIdentityAuthData(
+                        managedNativeData: nativeData,
+                        managedSourceData: sourceData,
+                        expectedIdentity: expectedIdentity,
+                        candidatePaths: [targetPath, "\(targetPath).bak"],
+                        fm: lockedFM
+                    )
+                    guard reconciled.isValidBaseline,
+                          expectedIdentity.matches(reconciled.identity) else {
+                        throw ProviderError("account_mismatch", mismatchMessage)
+                    }
+                    let effectiveData = reconciled.nativeData
+                    let effectiveJSON = reconciled.nativeJSON
+                    let targetOwnerHash = CodexAccountIdentity.rendererOwnerHash(fromAuthJSON: effectiveJSON)
+                    var additionalHashes = knownOwnerHashes
+                    if let targetOwnerHash {
+                        additionalHashes.remove(targetOwnerHash)
+                    }
+
+                    try Self.validateNativeCodexWriteTargets(targetDir: codexDir, targetPath: targetPath)
+                    try CodexConfigManager.shared.restore()
+                    CodexCredentialPolicy.flushLiveAuthToManagedCopies(
+                        candidatePaths: [targetPath, "\(targetPath).bak"],
+                        excludingIdentity: reconciled.identity,
+                        loadCredentials: { AccountCredentialStore.shared.loadCredentials(for: "codex") },
+                        fm: lockedFM
+                    )
+                    try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
+                    if reconciled.adoptedLiveCandidate,
+                       let healedManagedData = reconciled.healedManagedData,
+                       !CodexCredentialPolicy.isLegacyCPAArchivePath(managedURL.path),
+                       managedURL.standardizedFileURL.path != URL(fileURLWithPath: targetPath).standardizedFileURL.path,
+                       lockedFM.contents(atPath: resolved) == sourceData {
+                        try? CodexCredentialPolicy.writePrivateAuthData(healedManagedData, to: managedURL, fm: lockedFM)
+                    }
+
+                    // Codex Desktop is guaranteed stopped here, so apply the owner transition once before relaunch.
+                    _ = CodexGlobalStateSync.syncWorkspaceProjects(
+                        codexDir: codexDir,
+                        targetOwnerHash: targetOwnerHash,
+                        additionalOwnerHashes: additionalHashes,
+                        transitionOwner: true
+                    )
+                    return reconciled.identity
+                }
+            }
+        } catch {
+            activationResult = .failure(SensitiveDataRedactor.redactedMessage(for: error))
+            throw error
+        }
 
         codexSwitchGeneration &+= 1
         lastActivatedCodexTarget = CodexRestartTargetCandidate(
@@ -608,13 +707,6 @@ final class ProviderActivationManager: ObservableObject {
             expectedIdentity: expectedIdentity,
             email: email ?? effectiveIdentity.email,
             accountId: accountId ?? effectiveIdentity.accountId
-        )
-
-        scheduleCodexGlobalStateReconciliation(
-            codexDir: codexDir,
-            targetOwnerHash: targetOwnerHash,
-            additionalOwnerHashes: knownOwnerHashes,
-            syncOutcome: syncOutcome
         )
 
         activeProviderAccountIds["codex"] = effectiveIdentity.key
@@ -626,7 +718,6 @@ final class ProviderActivationManager: ObservableObject {
             "已切换到 \(label)"
         )
         activationResult = .success(msg)
-        codexActivationResult = .success(msg)
     }
 
     nonisolated static let codexBundleIdentifier = "com.openai.codex"
@@ -758,63 +849,93 @@ final class ProviderActivationManager: ObservableObject {
             }
             guard let selected else { return }
 
-            let sourceData = try Data(contentsOf: selected.authFileURL)
-            let nativeData = try convertToCodexNativeFormat(sourceData)
-            let nativeJSON = try JSONSerialization.jsonObject(with: nativeData) as? [String: Any] ?? [:]
-            let nativeIdentity = CodexAccountIdentity(authJSON: nativeJSON)
-            guard selected.expectedIdentity.matches(nativeIdentity) else {
-                throw ProviderError("account_mismatch", settings.t(
-                    "The auth file no longer belongs to this account. Reconnect it before switching.",
-                    "认证文件已不属于此账号，请重新连接后再切换。"
-                ))
-            }
-
             let codexDir = NSString(string: "~/.codex").expandingTildeInPath
             let targetPath = "\(codexDir)/auth.json"
-            try Self.validateNativeCodexWriteTargets(targetDir: codexDir, targetPath: targetPath)
-            let reconciled = CodexCredentialPolicy.reconcileSameIdentityAuthData(
-                managedNativeData: nativeData,
-                managedSourceData: sourceData,
-                expectedIdentity: selected.expectedIdentity,
-                candidatePaths: [targetPath, "\(targetPath).bak"],
-                fm: fm
-            )
-            guard reconciled.isValidBaseline,
-                  selected.expectedIdentity.matches(reconciled.identity) else {
-                throw ProviderError("account_mismatch", settings.t(
-                    "The auth file no longer belongs to this account. Reconnect it before switching.",
-                    "认证文件已不属于此账号，请重新连接后再切换。"
-                ))
-            }
-            let effectiveData = reconciled.nativeData
-            let effectiveJSON = reconciled.nativeJSON
-
-            let targetOwnerHash = CodexAccountIdentity.rendererOwnerHash(fromAuthJSON: effectiveJSON)
-            let knownOwnerHashes = await MainActor.run { self.allKnownCodexOwnerHashes(excluding: targetOwnerHash) }
-
+            let knownOwnerHashes = await MainActor.run { self.allKnownCodexOwnerHashes() }
             let genMid = await MainActor.run { self.codexSwitchGeneration }
             if genMid != genBefore { continue }
 
-            try Self.validateNativeCodexWriteTargets(targetDir: codexDir, targetPath: targetPath)
-            try CodexConfigManager.shared.restore()
-            try writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: fm)
-            if reconciled.adoptedLiveCandidate,
-               let healedManagedData = reconciled.healedManagedData,
-               !CodexCredentialPolicy.isLegacyCPAArchivePath(selected.authFileURL.path),
-               selected.authFileURL.standardizedFileURL.path != URL(fileURLWithPath: targetPath).standardizedFileURL.path,
-               fm.contents(atPath: selected.authFileURL.path) == sourceData {
-                try? healedManagedData.write(to: selected.authFileURL, options: .atomic)
-            }
-            _ = CodexGlobalStateSync.syncWorkspaceProjects(
-                codexDir: codexDir,
-                targetOwnerHash: targetOwnerHash,
-                additionalOwnerHashes: knownOwnerHashes,
-                transitionOwner: true
+            let lockKeys = Self.codexSwitchLockKeys(
+                expectedIdentity: selected.expectedIdentity,
+                sourcePath: selected.authFileURL.path,
+                liveAuthPath: targetPath
             )
+            let mismatchMessage = settings.t(
+                "The auth file no longer belongs to this account. Reconnect it before switching.",
+                "认证文件已不属于此账号，请重新连接后再切换。"
+            )
+            let effectiveIdentity: CodexAccountIdentity? = try await CodexCredentialPolicy.withSerializedAuthSwitch(
+                codexDir: codexDir,
+                identityLockKeys: lockKeys
+            ) {
+                try await MainActor.run { () -> CodexAccountIdentity? in
+                    guard self.codexSwitchGeneration == genBefore else {
+                        return nil
+                    }
+                    guard !self.isCodexDesktopRunning() else {
+                        throw ProviderError("codex_still_running", "Quit Codex before changing its credentials.")
+                    }
+                    guard !self.isCodexProxyBlockingSwitch else {
+                        throw ProviderError("proxy_deactivation_failed", "Codex proxy became active before reapplying account credentials.")
+                    }
+                    let lockedFM = FileManager.default
+                    let sourceData = try Data(contentsOf: selected.authFileURL)
+                    let nativeData = try self.convertToCodexNativeFormat(sourceData)
+                    let nativeJSON = try JSONSerialization.jsonObject(with: nativeData) as? [String: Any] ?? [:]
+                    let nativeIdentity = CodexAccountIdentity(authJSON: nativeJSON)
+                    guard selected.expectedIdentity.matches(nativeIdentity) else {
+                        throw ProviderError("account_mismatch", mismatchMessage)
+                    }
+
+                    let reconciled = CodexCredentialPolicy.reconcileSameIdentityAuthData(
+                        managedNativeData: nativeData,
+                        managedSourceData: sourceData,
+                        expectedIdentity: selected.expectedIdentity,
+                        candidatePaths: [targetPath, "\(targetPath).bak"],
+                        fm: lockedFM
+                    )
+                    guard reconciled.isValidBaseline,
+                          selected.expectedIdentity.matches(reconciled.identity) else {
+                        throw ProviderError("account_mismatch", mismatchMessage)
+                    }
+                    let effectiveData = reconciled.nativeData
+                    let effectiveJSON = reconciled.nativeJSON
+
+                    let targetOwnerHash = CodexAccountIdentity.rendererOwnerHash(fromAuthJSON: effectiveJSON)
+                    var additionalHashes = knownOwnerHashes
+                    if let targetOwnerHash {
+                        additionalHashes.remove(targetOwnerHash)
+                    }
+
+                    try Self.validateNativeCodexWriteTargets(targetDir: codexDir, targetPath: targetPath)
+                    try CodexConfigManager.shared.restore()
+                    CodexCredentialPolicy.flushLiveAuthToManagedCopies(
+                        candidatePaths: [targetPath, "\(targetPath).bak"],
+                        excludingIdentity: reconciled.identity,
+                        loadCredentials: { AccountCredentialStore.shared.loadCredentials(for: "codex") },
+                        fm: lockedFM
+                    )
+                    try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
+                    if reconciled.adoptedLiveCandidate,
+                       let healedManagedData = reconciled.healedManagedData,
+                       !CodexCredentialPolicy.isLegacyCPAArchivePath(selected.authFileURL.path),
+                       selected.authFileURL.standardizedFileURL.path != URL(fileURLWithPath: targetPath).standardizedFileURL.path,
+                       lockedFM.contents(atPath: selected.authFileURL.path) == sourceData {
+                        try? CodexCredentialPolicy.writePrivateAuthData(healedManagedData, to: selected.authFileURL, fm: lockedFM)
+                    }
+                    _ = CodexGlobalStateSync.syncWorkspaceProjects(
+                        codexDir: codexDir,
+                        targetOwnerHash: targetOwnerHash,
+                        additionalOwnerHashes: additionalHashes,
+                        transitionOwner: true
+                    )
+                    return reconciled.identity
+                }
+            }
+            guard let effectiveIdentity else { continue }
 
             let genAfter = await MainActor.run { self.codexSwitchGeneration }
             if genAfter == genBefore {
-                let effectiveIdentity = reconciled.identity
                 await MainActor.run {
                     self.lastActivatedCodexTarget = CodexRestartTargetCandidate(
                         activeKey: effectiveIdentity.key ?? selected.activeKey,
@@ -829,49 +950,47 @@ final class ProviderActivationManager: ObservableObject {
         }
     }
 
-    private static func isCodexChildHelperRunning(appBundlePath: String) -> Bool {
-        let pgrepPath = "/usr/bin/pgrep"
-        guard FileManager.default.isExecutableFile(atPath: pgrepPath) else { return false }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: pgrepPath)
-        process.arguments = ["-f", "\(appBundlePath)/Contents/Resources/codex-cli/"]
-        process.terminationHandler = { _ in }
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-        let deadline = Date().addingTimeInterval(0.5)
-        while process.isRunning && Date() < deadline {
-            Darwin.usleep(5_000)
-        }
-        if process.isRunning {
-            process.terminate()
-            return false
-        }
-        return process.terminationStatus == 0
+    nonisolated static func isCodexChildHelperExecutablePath(_ rawPath: String, appBundlePath: String) -> Bool {
+        let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBundle = appBundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedPath.hasPrefix("/"), trimmedBundle.hasPrefix("/") else { return false }
+        let standardizedPath = URL(fileURLWithPath: trimmedPath).standardizedFileURL.path
+        let bundleURL = URL(fileURLWithPath: trimmedBundle)
+        let prefixes = Set([
+            bundleURL.standardizedFileURL.path + "/Contents/Resources/codex-cli/",
+            bundleURL.resolvingSymlinksInPath().standardizedFileURL.path + "/Contents/Resources/codex-cli/"
+        ])
+        return prefixes.contains { standardizedPath.hasPrefix($0) }
     }
 
-    private static func terminateOrphanedCodexChildHelpers(appBundlePath: String) {
-        let pkillPath = "/usr/bin/pkill"
-        guard FileManager.default.isExecutableFile(atPath: pkillPath) else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: pkillPath)
-        process.arguments = ["-TERM", "-f", "\(appBundlePath)/Contents/Resources/codex-cli/"]
-        process.terminationHandler = { _ in }
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        try? process.run()
-        let deadline = Date().addingTimeInterval(0.5)
-        while process.isRunning && Date() < deadline {
-            Darwin.usleep(5_000)
+    private nonisolated static func codexChildHelperPIDs(appBundlePath: String) -> [Int32]? {
+        guard let output = runPsOutput(["-acxo", "pid="]) else { return nil }
+        var matched: [Int32] = []
+        for rawLine in output.split(separator: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let pid = Int32(trimmed), pid > 0 else { continue }
+            guard let execPath = resolveProcessExecutablePath(pid: pid) else { continue }
+            if isCodexChildHelperExecutablePath(execPath, appBundlePath: appBundlePath) {
+                matched.append(pid)
+            }
         }
-        if process.isRunning {
-            process.terminate()
+        return matched
+    }
+
+    private nonisolated static func isCodexChildHelperRunning(appBundlePath: String) -> Bool {
+        // Fail closed when process inspection fails so credentials are never overwritten while helpers may still run.
+        guard let pids = codexChildHelperPIDs(appBundlePath: appBundlePath) else { return true }
+        return !pids.isEmpty
+    }
+
+    private nonisolated static func terminateOrphanedCodexChildHelpers(appBundlePath: String) {
+        guard let pids = codexChildHelperPIDs(appBundlePath: appBundlePath) else { return }
+        for pid in pids {
+            guard let execPath = resolveProcessExecutablePath(pid: pid),
+                  isCodexChildHelperExecutablePath(execPath, appBundlePath: appBundlePath) else {
+                continue
+            }
+            _ = Darwin.kill(pid, SIGTERM)
         }
     }
 
@@ -899,9 +1018,6 @@ final class ProviderActivationManager: ObservableObject {
         }
         isCodexRestarting = true
         defer { isCodexRestarting = false }
-
-        codexGlobalStateReconcileTask?.cancel()
-        codexGlobalStateReconcileTask = nil
 
         phase("resolve_app")
         guard let appURL = Self.resolveInstalledCodexAppURL() else {
@@ -958,7 +1074,7 @@ final class ProviderActivationManager: ObservableObject {
         phase("reapply_account")
         do {
             if let switchingTo {
-                try activateCodexAccount(entry: switchingTo)
+                try await activateCodexAccount(entry: switchingTo)
             } else {
                 try await reapplyCodexAccountForRestart(fallbackEntry: fallbackEntry)
             }
@@ -1028,37 +1144,6 @@ final class ProviderActivationManager: ObservableObject {
             hashes.remove(excludedHash)
         }
         return hashes
-    }
-
-    private func scheduleCodexGlobalStateReconciliation(
-        codexDir: String,
-        targetOwnerHash: String?,
-        additionalOwnerHashes: Set<String>,
-        syncOutcome: CodexGlobalStateSync.SyncOutcome
-    ) {
-        codexGlobalStateReconcileTask?.cancel()
-        codexGlobalStateReconcileTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled else { return }
-
-            // Non-destructive follow-up sync: preserves local-projects on disk if a live Codex file watcher
-            // mutated .codex-global-state.json, without terminating Codex Desktop behind the user's back.
-            // Process termination + owner transition + relaunch happens only when the user confirms Restart Codex.
-            _ = await CodexGlobalStateSync.reconcileRunningCodexDesktop(
-                codexDir: codexDir,
-                targetOwnerHash: targetOwnerHash,
-                additionalOwnerHashes: additionalOwnerHashes,
-                syncOutcome: syncOutcome,
-                isCodexRunning: {
-                    await MainActor.run {
-                        NSRunningApplication.runningApplications(withBundleIdentifier: Self.codexBundleIdentifier)
-                            .contains { !$0.isTerminated }
-                    }
-                },
-                requestTerminate: { false },
-                relaunchCodex: { }
-            )
-        }
     }
 
     // MARK: Gemini activation
@@ -1201,13 +1286,26 @@ final class ProviderActivationManager: ObservableObject {
     func writeAuthFileWithBackup(targetDir: String, targetPath: String, data: Data, fm: FileManager, homeDirectory: String? = nil) throws {
         try Self.validateNativeCodexWriteTargets(targetDir: targetDir, targetPath: targetPath, homeDirectory: homeDirectory)
         if !fm.fileExists(atPath: targetDir) {
-            try fm.createDirectory(atPath: targetDir, withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: targetDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
 
         let backupPath = "\(targetPath).bak"
-        let existingTargetData = fm.contents(atPath: targetPath)
+        let targetExists = fm.fileExists(atPath: targetPath)
+        let existingTargetData: Data?
+        if targetExists {
+            do {
+                existingTargetData = try Data(contentsOf: URL(fileURLWithPath: targetPath))
+            } catch {
+                let redactedError = SensitiveDataRedactor.redactedMessage(for: error)
+                let msg = settings.t("Switch failed: \(redactedError)", "切换失败：\(redactedError)")
+                activationResult = .failure(msg)
+                throw error
+            }
+        } else {
+            existingTargetData = nil
+        }
         let shouldUpdateBackup: Bool = {
-            guard fm.fileExists(atPath: targetPath) else { return false }
+            guard targetExists else { return false }
             guard fm.fileExists(atPath: backupPath),
                   let incomingJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let targetData = existingTargetData,
@@ -1226,17 +1324,38 @@ final class ProviderActivationManager: ObservableObject {
             return !CodexCredentialPolicy.identitiesMatchExactly(incomingIdentity, targetIdentity)
                 || CodexCredentialPolicy.identitiesMatchExactly(incomingIdentity, backupIdentity)
         }()
-        if shouldUpdateBackup {
-            try? fm.removeItem(atPath: backupPath)
-            try fm.copyItem(atPath: targetPath, toPath: backupPath)
+        if shouldUpdateBackup, let existingTargetData {
+            do {
+                try CodexCredentialPolicy.writePrivateAuthData(
+                    existingTargetData,
+                    to: URL(fileURLWithPath: backupPath),
+                    fm: fm,
+                    homeDirectory: homeDirectory
+                )
+            } catch {
+                let redactedError = SensitiveDataRedactor.redactedMessage(for: error)
+                let msg = settings.t("Switch failed: \(redactedError)", "切换失败：\(redactedError)")
+                activationResult = .failure(msg)
+                throw error
+            }
         }
 
         do {
-            try data.write(to: URL(fileURLWithPath: targetPath), options: .atomic)
+            try CodexCredentialPolicy.writePrivateAuthData(
+                data,
+                to: URL(fileURLWithPath: targetPath),
+                fm: fm,
+                homeDirectory: homeDirectory
+            )
         } catch {
             // Restore only the pre-write target snapshot; never overwrite target with a preserved foreign .bak.
             if let existingTargetData, fm.contents(atPath: targetPath) != existingTargetData {
-                try? existingTargetData.write(to: URL(fileURLWithPath: targetPath), options: .atomic)
+                try? CodexCredentialPolicy.writePrivateAuthData(
+                    existingTargetData,
+                    to: URL(fileURLWithPath: targetPath),
+                    fm: fm,
+                    homeDirectory: homeDirectory
+                )
             }
             let redactedError = SensitiveDataRedactor.redactedMessage(for: error)
             let msg = settings.t("Switch failed: \(redactedError)", "切换失败：\(redactedError)")
@@ -1282,22 +1401,15 @@ final class ProviderActivationManager: ObservableObject {
         providerActivationLog.info("Cleared active \(providerId, privacy: .public) account detection: \(reason, privacy: .public)")
     }
 
-    private func jwtEmailFromToken(_ token: String?) -> String? {
-        guard let token, token.contains(".") else { return nil }
-        let segments = token.split(separator: ".")
-        guard segments.count >= 2 else { return nil }
-        var payload = String(segments[1])
-        let remainder = payload.count % 4
-        if remainder > 0 { payload += String(repeating: "=", count: 4 - remainder) }
-        guard let decoded = Data(base64Encoded: payload),
-              let claims = try? JSONSerialization.jsonObject(with: decoded) as? [String: Any],
-              let email = claims["email"] as? String else {
-            return nil
-        }
-        return email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfBlank
-    }
-
     func detectActiveCodexAccount() {
+        if isCodexProxyActive?() == true {
+            lastActivatedCodexTarget = nil
+            applyDetectedActiveId(nil, for: "codex", reason: "proxy active")
+            return
+        }
+        if isCodexProxyBusy?() == true {
+            return
+        }
         let authPath = NSString(string: "~/.codex/auth.json").expandingTildeInPath
         guard let authJSON = Self.loadJSON(atPath: authPath) else {
             lastActivatedCodexTarget = nil

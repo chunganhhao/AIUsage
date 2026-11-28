@@ -84,11 +84,10 @@ enum FakeAGYSwitcher {
 }
 final class ProviderActivationManager: ObservableObject {
     enum ActivationResult { case success(String), failure(String) }
-    enum CodexActivationResult { case success(String), failure(String) }
-    var activationResult: ActivationResult?, codexActivationResult: CodexActivationResult?
+    var activationResult: ActivationResult?
     var confirmingSwitchProviderId: String?
     var isCodexRestarting = false, isAntigravityRestarting = false, isAntigravitySwitching = false
-    var codexGlobalStateReconcileTask: Task<Void, Never>?, antigravityDetectionTask: Task<Void, Never>?
+    var antigravityDetectionTask: Task<Void, Never>?
     var antigravitySwitchGeneration: UInt64 = 0
     var lastActivatedAntigravityTarget: AntigravityAccountSwitcher.RestartTargetCandidate?
     @Published var activeProviderAccountIds: [String: String] = [:]
@@ -105,7 +104,7 @@ final class ProviderActivationManager: ObservableObject {
     func isSwitchingDisabled(for id: String) -> Bool { confirmingSwitchProviderId == id || (id == "codex" ? isCodexRestarting : isAntigravityRestarting || isAntigravitySwitching) }
     func resolveManagedSource(entry: ProviderAccountEntry) -> String? { Boundary.authPath }
     func persistActiveIds() {}
-    func activateCodexAccount(entry: ProviderAccountEntry) throws {
+    func activateCodexAccount(entry: ProviderAccountEntry) async throws {
         precondition(!Boundary.running.contains("com.openai.codex")); Boundary.events.append("mutate")
         activeProviderAccountIds["codex"] = entry.accountEmail
     }
@@ -126,7 +125,7 @@ enum ProductionCodexStorageParser {
 @MainActor final class ProductionCoordinatorFlowFixture {
     struct AccountCheckError: Equatable { let message: String; let errorCode: String?; let failedAt: Date }
     struct ProviderData: Identifiable {
-        struct Headline { var primary = ""; var supporting = "" }
+        struct Headline { var primary = ""; var secondary = ""; var supporting = "" }
         let id: String
         let baseProviderId: String
         let accountId: String?
@@ -226,16 +225,18 @@ struct NativeToggleFixture: View {
                 } else {
                     fatalError("Missing activationResult failure on quit refusal")
                 }
-                if case .failure(let codexMsg) = manager.codexActivationResult {
-                    check(codexMsg.contains("did not accept the quit request"), "Missing codexActivationResult failure message on quit refusal: \(codexMsg)")
-                } else {
-                    fatalError("Missing codexActivationResult failure message on quit refusal")
-                }
             }
         }
         Boundary.reset(provider: "codex"); Boundary.keyring = true
         do { _ = try await manager.activateAccount(entry: .init(providerId: "codex")); fatalError("keyring must block file-only switch") }
-        catch { check(Boundary.events.isEmpty, "Keyring block mutated files") }
+        catch {
+            check(Boundary.events.isEmpty, "Keyring block mutated files")
+            if case .failure(let msg) = manager.activationResult {
+                check(msg.lowercased().contains("keychain"), "Missing keyring activationResult failure: \(msg)")
+            } else {
+                fatalError("Missing activationResult failure on keyring block")
+            }
+        }
         // Production Codex storage parser must block both "keyring" and "auto" while allowing "file" or missing config.
         let missingCodexCfg = home.appendingPathComponent("missing-codex.toml")
         check(!ProductionCodexStorageParser.codexUsesKeyring(configPath: missingCodexCfg.path), "Missing config.toml must not block")
@@ -400,6 +401,28 @@ struct NativeToggleFixture: View {
                     verifiedBundlePaths: knownVerifiedSet
                 ),
               "[§13.2] Verified com.openai.codex helper is accepted while unrelated .app stays rejected")
+        // Helper executable path matching must handle regex metacharacters in bundle paths and reject spoofed/external binaries.
+        let metacharBundle = "/Applications/Codex (Beta)+[1].app"
+        check(ProductionCodexStorageParser.isCodexChildHelperExecutablePath(
+            metacharBundle + "/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            appBundlePath: metacharBundle
+        ), "Helper matcher must accept bundled codex-cli binary under bundle with regex metacharacters")
+        check(ProductionCodexStorageParser.isCodexChildHelperExecutablePath(
+            metacharBundle + "/Contents/Resources/codex-cli/codex-code-mode-host",
+            appBundlePath: metacharBundle
+        ), "Helper matcher must accept codex-code-mode-host inside codex-cli")
+        check(!ProductionCodexStorageParser.isCodexChildHelperExecutablePath(
+            "/opt/homebrew/bin/codex",
+            appBundlePath: metacharBundle
+        ), "Helper matcher must reject external Homebrew codex binary")
+        check(!ProductionCodexStorageParser.isCodexChildHelperExecutablePath(
+            metacharBundle + ".evil/Contents/Resources/codex-cli/codex",
+            appBundlePath: metacharBundle
+        ), "Helper matcher must reject sibling bundle prefix spoofing")
+        check(!ProductionCodexStorageParser.isCodexChildHelperExecutablePath(
+            metacharBundle + "/Contents/MacOS/ChatGPT",
+            appBundlePath: metacharBundle
+        ), "Helper matcher must not match main app executable outside codex-cli")
         // Native SwiftUI Toggle uses the production Binding setter and activation callback.
         _ = NSApplication.shared
         let nativeManager = ProviderActivationManager()
@@ -644,6 +667,10 @@ struct NativeToggleFixture: View {
             check(fm.contents(atPath: ordinaryAuth.path) == accountBData
                   && fm.contents(atPath: ordinaryBak.path) == accountAData,
                   "[§47] ordinary Codex switch must write target auth.json and preserve outgoing auth.json.bak")
+            let authPerms = (try? fm.attributesOfItem(atPath: ordinaryAuth.path)[.posixPermissions] as? NSNumber)?.intValue
+            let bakPerms = (try? fm.attributesOfItem(atPath: ordinaryBak.path)[.posixPermissions] as? NSNumber)?.intValue
+            check(authPerms == 0o600 && bakPerms == 0o600,
+                  "writeAuthFileWithBackup must enforce 0600 permissions on auth.json (\(String(describing: authPerms))) and auth.json.bak (\(String(describing: bakPerms)))")
 
             try ProviderActivationManager.validateNativeCodexWriteTargets(
                 targetDir: ordinaryDir.path,
@@ -660,6 +687,53 @@ struct NativeToggleFixture: View {
             check(fm.contents(atPath: ordinaryAuth.path) == accountBRefreshedData
                   && fm.contents(atPath: ordinaryBak.path) == accountAData,
                   "[§47] ordinary Codex restart reapply must update auth.json while preserving foreign outgoing auth.json.bak")
+
+            // Fresh target (file does not exist yet) must write at 0600 without requiring a backup.
+            let freshDir = codexSwitchHome.appendingPathComponent("fresh-codex", isDirectory: true)
+            try fm.createDirectory(at: freshDir, withIntermediateDirectories: true)
+            let freshAuth = freshDir.appendingPathComponent("auth.json")
+            let freshBak = freshDir.appendingPathComponent("auth.json.bak")
+            try manager.writeAuthFileWithBackup(
+                targetDir: freshDir.path,
+                targetPath: freshAuth.path,
+                data: accountAData,
+                fm: fm,
+                homeDirectory: codexSwitchHome.path
+            )
+            let freshPerms = (try? fm.attributesOfItem(atPath: freshAuth.path)[.posixPermissions] as? NSNumber)?.intValue
+            check(fm.contents(atPath: freshAuth.path) == accountAData
+                  && freshPerms == 0o600
+                  && !fm.fileExists(atPath: freshBak.path),
+                  "[§7.3] writeAuthFileWithBackup must write a new auth.json at 0600 when target does not exist yet")
+
+            // Unreadable existing target (mode 000 inside writable dir) must fail closed before backup or publish.
+            let unreadableDir = codexSwitchHome.appendingPathComponent("unreadable-codex", isDirectory: true)
+            try fm.createDirectory(at: unreadableDir, withIntermediateDirectories: true)
+            let unreadableAuth = unreadableDir.appendingPathComponent("auth.json")
+            let unreadableBak = unreadableDir.appendingPathComponent("auth.json.bak")
+            try accountAData.write(to: unreadableAuth)
+            let inodeBefore = (try? fm.attributesOfItem(atPath: unreadableAuth.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+            try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableAuth.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadableAuth.path) }
+            var unreadableThrew = false
+            do {
+                try manager.writeAuthFileWithBackup(
+                    targetDir: unreadableDir.path,
+                    targetPath: unreadableAuth.path,
+                    data: accountBData,
+                    fm: fm,
+                    homeDirectory: codexSwitchHome.path
+                )
+            } catch {
+                unreadableThrew = true
+            }
+            let inodeAfter = (try? fm.attributesOfItem(atPath: unreadableAuth.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadableAuth.path)
+            check(unreadableThrew
+                  && inodeBefore != nil && inodeAfter == inodeBefore
+                  && fm.contents(atPath: unreadableAuth.path) == accountAData
+                  && !fm.fileExists(atPath: unreadableBak.path),
+                  "[§7.3] unreadable existing auth.json must fail closed without replacing inode/bytes or creating backup")
 
             let manifestAfter = try recursiveManifest(at: archiveDir)
             check(manifestAfter == manifestBefore && fm.fileExists(atPath: archiveLock.path),

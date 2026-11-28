@@ -325,14 +325,20 @@ final class CodexConfigManager {
                 try writeConfig(restored)
                 codexConfigLog.info("Codex config.toml restored from backup")
             } else if let current = try readConfigIfExists() {
-                // 无备份：可能是我们新建的文件（仅含受管理块），或本就未受管理。
-                let stripped = normalizeLegacyProviderReferences(in: stripManagedBlocks(from: current))
-                if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    try removeFileIfExists(at: configPath)
-                    codexConfigLog.info("Codex config.toml removed (was managed-only, no backup)")
-                } else {
-                    try writeConfig(stripped)
-                    codexConfigLog.info("Codex config.toml managed blocks stripped (no backup)")
+                // 无备份：只在确实存在 AIUsage 托管块或旧自定义 provider 引用时才改写用户 config.toml。
+                let hasManagedArtifacts = current.contains(Self.headerBegin)
+                    || current.contains(Self.baseBegin)
+                    || current.contains(Self.providerBegin)
+                    || current.contains(CodexSessionProviderMigrator.legacyAIUsageProvider)
+                if hasManagedArtifacts {
+                    let stripped = normalizeLegacyProviderReferences(in: stripManagedBlocks(from: current))
+                    if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        try removeFileIfExists(at: configPath)
+                        codexConfigLog.info("Codex config.toml removed (was managed-only, no backup)")
+                    } else if stripped != current {
+                        try writeConfig(stripped)
+                        codexConfigLog.info("Codex config.toml managed blocks stripped (no backup)")
+                    }
                 }
             }
 

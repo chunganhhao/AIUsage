@@ -21,6 +21,7 @@ final class StubURLProtocol: URLProtocol {
     private static var _hosts: [String] = []
     private static var _responses: [String: (status: Int, body: String)] = [:]
     private static var _handlers: [String: (RecordedRequest) -> (status: Int, body: String)] = [:]
+    private static var _errorHandlers: [String: (RecordedRequest) -> Error?] = [:]
     private static var _requests: [RecordedRequest] = []
 
     /// Hosts match exactly or as a parent domain ("googleapis.com" covers "daily-cloudcode-pa.googleapis.com").
@@ -29,6 +30,7 @@ final class StubURLProtocol: URLProtocol {
             _hosts = hosts
             _responses = [:]
             _handlers = [:]
+            _errorHandlers = [:]
             _requests = []
         }
         URLProtocol.registerClass(StubURLProtocol.self)
@@ -44,18 +46,30 @@ final class StubURLProtocol: URLProtocol {
             _hosts = []
             _responses = [:]
             _handlers = [:]
+            _errorHandlers = [:]
             _requests = []
         }
     }
 
     static func respond(_ url: String, status: Int = 200, body: String) {
-        lock.withLock { _responses[url] = (status, body) }
+        lock.withLock {
+            _errorHandlers.removeValue(forKey: url)
+            _responses[url] = (status, body)
+        }
     }
 
     /// Computes the response per request (e.g. from the Authorization header) and
     /// may simulate side effects; takes precedence over `respond(_:status:body:)`.
     static func respond(_ url: String, handler: @escaping (RecordedRequest) -> (status: Int, body: String)) {
-        lock.withLock { _handlers[url] = handler }
+        lock.withLock {
+            _errorHandlers.removeValue(forKey: url)
+            _handlers[url] = handler
+        }
+    }
+
+    /// Injects a transport error (e.g. `URLError`) when returning non-nil; falls back to `respond` when returning nil.
+    static func fail(_ url: String, handler: @escaping (RecordedRequest) -> Error?) {
+        lock.withLock { _errorHandlers[url] = handler }
     }
 
     static var requests: [RecordedRequest] { lock.withLock { _requests } }
@@ -81,9 +95,13 @@ final class StubURLProtocol: URLProtocol {
             headers: request.allHTTPHeaderFields ?? [:],
             body: Self.readBody(request)
         )
-        let (handler, canned) = Self.lock.withLock { () -> (((RecordedRequest) -> (status: Int, body: String))?, (status: Int, body: String)) in
+        let (errorHandler, handler, canned) = Self.lock.withLock { () -> (((RecordedRequest) -> Error?)?, ((RecordedRequest) -> (status: Int, body: String))?, (status: Int, body: String)) in
             Self._requests.append(recorded)
-            return (Self._handlers[key], Self._responses[key] ?? (404, "{}"))
+            return (Self._errorHandlers[key], Self._handlers[key], Self._responses[key] ?? (404, "{}"))
+        }
+        if let injectedError = errorHandler?(recorded) {
+            client?.urlProtocol(self, didFailWithError: injectedError)
+            return
         }
         let (status, text) = handler?(recorded) ?? canned
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",

@@ -165,10 +165,31 @@ extension MenuBarView {
                         return MenuBarTrackPanelRow(id: entry.id, name: entry.accountPrimaryLabel,
                                                     subtitle: viewOnly ? ProviderActivationManager.remoteViewOnlyLabel : nil,
                                                     isActive: isActive, isDisabled: viewOnly || switchingDisabled) {
+                            let originToken = MenuBarActivationFeedback.currentToken
                             closePanel()
                             Task { @MainActor in
-                                do { try await ProviderActivationManager.shared.activateAccount(entry: entry) }
-                                catch { ProviderActivationManager.shared.activationResult = .failure(SensitiveDataRedactor.redactedMessage(for: error)) }
+                                do {
+                                    guard try await ProviderActivationManager.shared.activateAccount(entry: entry) else { return }
+                                    let message: String
+                                    if case .success(let result) = ProviderActivationManager.shared.activationResult {
+                                        message = result
+                                    } else {
+                                        message = L("Switched to ", "已切换至 ", "Đã chuyển sang ") + entry.accountPrimaryLabel
+                                    }
+                                    MenuBarActivationFeedback.present(
+                                        message: message,
+                                        success: true,
+                                        originToken: originToken
+                                    )
+                                } catch {
+                                    let message = SensitiveDataRedactor.redactedMessage(for: error)
+                                    ProviderActivationManager.shared.activationResult = .failure(message)
+                                    MenuBarActivationFeedback.present(
+                                        message: message,
+                                        success: false,
+                                        originToken: originToken
+                                    )
+                                }
                             }
                         }
                     }))

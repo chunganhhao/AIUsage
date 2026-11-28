@@ -60,10 +60,12 @@ extension ProxyViewModel {
 
     /// 启动时恢复 Codex 代理激活态（独立于 Claude 轨道）。
     private func restoreActivatedCodexNodeAsync() async {
-        // 全局代理启用时由它独占 config.toml；跳过每节点恢复，避免清理/还原误删全局受管块。
-        if GlobalProxyManager.shared.config.isEnabled {
+        // 全局代理启用或订阅账号正在切换时跳过每节点恢复，避免覆盖对方正在写入的 config.toml/auth.json。
+        if GlobalProxyManager.shared.config.isEnabled || ProviderActivationManager.shared.isCodexSwitchInProgress {
             return
         }
+        isRestoringCodexProxyRoute = true
+        defer { isRestoringCodexProxyRoute = false }
         let shouldAutoRestore = AppSettings.shared.proxyAutoRestoreOnLaunch
         let savedId = shouldAutoRestore
             ? UserDefaults.standard.string(forKey: DefaultsKey.proxyActivatedCodexConfigId)
@@ -89,7 +91,12 @@ extension ProxyViewModel {
         proxyRuntimeLog.info("Restoring Codex node \(config.name, privacy: .public)")
         do {
             try await activateRuntime(for: config)
+            guard !ProviderActivationManager.shared.isCodexSwitchInProgress else {
+                try? await deactivateRuntime(for: config)
+                return
+            }
             try persistActivationSelection(config.id, touchLastUsedAt: false, isCodex: true)
+            ProviderActivationManager.shared.markCodexSubscriptionInactiveForProxy()
         } catch {
             proxyRuntimeLog.error("Failed to restore Codex node \(config.name, privacy: .public): \(String(describing: error), privacy: .public)")
             activatedCodexConfigId = nil

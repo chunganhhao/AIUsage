@@ -146,12 +146,63 @@ public enum AntigravityPoolProtectionSettings {
     }
 }
 
-/// Tracks exact auth-file bytes written by the current fetch task under CAS so cache
-/// versioning only advances for self-owned writes, never external file replacements.
+/// Tracks exact auth-file bytes written or adopted for the decisive request in the
+/// current fetch task so cache/backoff versioning binds to true credential provenance.
 final class CredentialWriteRecorder: @unchecked Sendable {
+    struct BurnedRefreshChain: Hashable, Sendable {
+        let refreshTokenDigest: String
+        let accessTokenDigest: String
+    }
+
+    struct RecordedBurnedChain: Hashable, Sendable {
+        let chain: BurnedRefreshChain
+        let identityKey: String?
+    }
+
+    enum DecisiveProvenance: Sendable, Equatable {
+        case fileBytes(Data)
+        case unpersistedMint(consumedDiskData: Data?, burnedChain: BurnedRefreshChain? = nil, identityKey: String? = nil)
+    }
+
     private let lock = NSLock()
+    private var activeBurnedRefreshChains: Set<BurnedRefreshChain>
+    private var preDispatchCredentialData: Data??
+    private var shortCircuited = false
     private var writtenByPath: [String: Data] = [:]
+    private var decisiveByPath: [String: DecisiveProvenance] = [:]
+    private var lastDecisive: (path: String, provenance: DecisiveProvenance)?
+    private var newlyBurnedChains: Set<RecordedBurnedChain> = []
     @TaskLocal static var current: CredentialWriteRecorder?
+
+    init(burnedRefreshChains: Set<BurnedRefreshChain> = []) {
+        self.activeBurnedRefreshChains = burnedRefreshChains
+    }
+
+    var burnedRefreshChains: Set<BurnedRefreshChain> {
+        lock.lock(); defer { lock.unlock() }
+        return activeBurnedRefreshChains.union(newlyBurnedChains.map(\.chain))
+    }
+
+    func configureDispatch(burnedRefreshChains: Set<BurnedRefreshChain>, preCredentialData: Data?) {
+        lock.lock(); defer { lock.unlock() }
+        activeBurnedRefreshChains = burnedRefreshChains
+        preDispatchCredentialData = .some(preCredentialData)
+    }
+
+    func resolvedPreCredentialData(fallback: Data?) -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        return preDispatchCredentialData ?? fallback
+    }
+
+    func markShortCircuited() {
+        lock.lock(); defer { lock.unlock() }
+        shortCircuited = true
+    }
+
+    var wasShortCircuited: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return shortCircuited
+    }
 
     private static func normalizedPath(_ path: String) -> String {
         URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
@@ -164,12 +215,55 @@ final class CredentialWriteRecorder: @unchecked Sendable {
         let normalized = Self.normalizedPath(url.path)
         lock.lock(); defer { lock.unlock() }
         writtenByPath[normalized] = data
+        let provenance = DecisiveProvenance.fileBytes(data)
+        decisiveByPath[normalized] = provenance
+        lastDecisive = (normalized, provenance)
+    }
+
+    func recordDecisive(url: URL, provenance: DecisiveProvenance) {
+        let normalized = Self.normalizedPath(url.path)
+        lock.lock(); defer { lock.unlock() }
+        decisiveByPath[normalized] = provenance
+        lastDecisive = (normalized, provenance)
+    }
+
+    func recordBurnedRefreshChain(_ chain: BurnedRefreshChain, identityKey: String? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        newlyBurnedChains.insert(RecordedBurnedChain(chain: chain, identityKey: identityKey))
+    }
+
+    var recordedBurnedRefreshChains: Set<RecordedBurnedChain> {
+        lock.lock(); defer { lock.unlock() }
+        return newlyBurnedChains
     }
 
     func data(for path: String) -> Data? {
         let normalized = Self.normalizedPath(path)
         lock.lock(); defer { lock.unlock() }
         return writtenByPath[normalized]
+    }
+
+    func decisiveProvenance(for path: String) -> DecisiveProvenance? {
+        let normalized = Self.normalizedPath(path)
+        lock.lock(); defer { lock.unlock() }
+        return decisiveByPath[normalized]
+    }
+
+    /// Returns the unpersisted mint `(path, consumedDiskData, burnedChain, identityKey)` if `targetPath` itself was not
+    /// persisted during this fetch (covering both single-file and distinct-vault + `~/.codex/auth.json` flows).
+    func unpersistedMint(
+        ifNotPersistedTo targetPath: String
+    ) -> (path: String, consumedDiskData: Data?, burnedChain: BurnedRefreshChain?, identityKey: String?)? {
+        let normalized = Self.normalizedPath(targetPath)
+        lock.lock(); defer { lock.unlock() }
+        guard writtenByPath[normalized] == nil else { return nil }
+        if case .unpersistedMint(let consumed, let burnedChain, let identityKey) = decisiveByPath[normalized] {
+            return (normalized, consumed, burnedChain, identityKey)
+        }
+        if let last = lastDecisive, case .unpersistedMint(let consumed, let burnedChain, let identityKey) = last.provenance {
+            return (last.path, consumed, burnedChain, identityKey)
+        }
+        return nil
     }
 }
 

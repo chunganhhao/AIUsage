@@ -167,7 +167,7 @@ extension ProviderRefreshCoordinator {
         provider.status != .error && (!provider.windows.isEmpty || provider.remainingPercent != nil || provider.fetchedAt != nil)
     }
     func isTerminalStopFailure(_ provider: ProviderData) -> Bool {
-        provider.status == .error && ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in"].contains(provider.errorCode ?? "")
+        provider.status == .error && ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in", "auth_persist_failed"].contains(provider.errorCode ?? "")
     }
 }
 enum AccountIdentityPolicy {
@@ -831,7 +831,7 @@ struct StubDashboardResponse {{
     }}
     func isLastKnownErrorPreservable(_ p: ProviderData) -> Bool {{ p.status != .error && !p.windows.isEmpty }}
     func isTerminalStopFailure(_ p: ProviderData) -> Bool {{
-        p.status == .error && ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in"].contains(p.errorCode ?? "")
+        p.status == .error && ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in", "auth_persist_failed"].contains(p.errorCode ?? "")
     }}
     func currentProviderMatchingRefresh(_ p: ProviderData) -> ProviderData? {{ providers.first {{ $0.id == p.id }} }}
     nonisolated func localizedDynamicText(_ text: String, _: String) -> String {{ text }}

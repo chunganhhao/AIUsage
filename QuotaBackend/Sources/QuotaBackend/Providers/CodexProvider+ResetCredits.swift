@@ -16,7 +16,13 @@ extension CodexProvider {
             let request = resetRequest(creds: creds, url: Self.resetCreditsURL)
             let (data, response) = try await QuotaHTTP.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw ProviderError("reset_list_failed", "Unable to read reset cards.") }
-            if [401, 403].contains(http.statusCode) { throw ProviderError("unauthorized", "Codex authentication is required.") }
+            if http.statusCode == 401 { throw ProviderError("unauthorized", "Codex authentication is required.") }
+            if http.statusCode == 403 { throw CodexCredentialPolicy.usageForbiddenError(data: data) }
+            if http.statusCode == 429 {
+                throw CodexCredentialPolicy.usageRateLimitedError(
+                    retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
+                )
+            }
             guard (200..<300).contains(http.statusCode),
                   let list = try? JSONDecoder().decode(CodexResetCredits.self, from: data), list.availableCount >= 0 else {
                 throw ProviderError("reset_list_failed", "Unable to read reset cards.")
@@ -37,9 +43,31 @@ extension CodexProvider {
         request.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue(creds.accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("codex-cli", forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.requestUserAgent, forHTTPHeaderField: "User-Agent")
         return request
     }
+    func verifyResetGuardBeforeConsume(
+        fallbackCreds: Credentials,
+        credentialPath: String,
+        identity: CodexAccountIdentity
+    ) async throws -> Credentials {
+        let diskCreds = try loadCredentials(from: credentialPath)
+        try validateResetIdentity(diskCreds, identity: identity)
+        let prepared = try await prepareCredentialWithDurableGuard(
+            creds: diskCreds,
+            credentialPath: credentialPath,
+            expectedIdentity: identity
+        )
+        try validateResetIdentity(prepared.credentials, identity: identity)
+        let effective = prepared.credentials.accessToken == diskCreds.accessToken ? fallbackCreds : prepared.credentials
+        try ensureNotBurnedBeforeNetwork(
+            effective,
+            proactiveRefreshFailure: nil,
+            allowSaturatedReadOnlyProbe: prepared.allowSaturatedReadOnlyProbe
+        )
+        return effective
+    }
+
     func submitResetCredit(creds: Credentials, creditID: String, requestID: UUID) async throws -> CodexResetConsumeOutcome {
         var request = resetRequest(creds: creds, url: Self.resetCreditsURL.appendingPathComponent("consume"))
         request.httpMethod = "POST"

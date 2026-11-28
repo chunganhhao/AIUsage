@@ -1004,7 +1004,7 @@ extension ProviderRefreshCoordinator {
             recordAccountCheckError(
                 for: existing,
                 credentialId: credentialID(for: existing),
-                message: incoming.headline.supporting.nilIfBlank ?? incoming.headline.primary,
+                message: incoming.headline.secondary.nilIfBlank ?? incoming.headline.supporting.nilIfBlank ?? incoming.headline.primary,
                 errorCode: incoming.errorCode
             )
             return existing

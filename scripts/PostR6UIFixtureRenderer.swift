@@ -220,6 +220,54 @@ struct PostR6UIFixtureRenderer {
         let suspendedChoice = coordinator.preferredBulkRefreshProvider(incoming: terminalIncoming, existing: card60m)
         try uiCheck(suspendedChoice?.errorCode == "tos_violation" && suspendedChoice?.status == .error, "[B2] terminal tos_violation replaces stale ok card cleanly")
 
+        // [§13] auth_persist_failed must replace a healthy Codex card (preserving refreshed quota windows and showing recovery message, not email).
+        let persistRecoveryMsg = "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing."
+        let persistFailedIncoming = ProviderData(
+            id: "codex:cred:1",
+            providerId: "codex",
+            accountId: "acct-codex-1",
+            name: "Codex",
+            label: "codex-user@example.invalid",
+            description: "Codex",
+            category: "quota",
+            channel: nil,
+            status: .error,
+            statusLabel: "Auth Save Failed",
+            theme: .init(accent: "#10A37F", glow: "#10A37F"),
+            sourceLabel: "auth.json",
+            sourceType: "auth",
+            fetchedAt: SharedFormatters.iso8601String(from: now),
+            accountLabel: "codex-user@example.invalid",
+            membershipLabel: "Plus",
+            headline: .init(eyebrow: "Plus", primary: "84% left", secondary: persistRecoveryMsg, supporting: "Personal · codex-user@example.invalid"),
+            metrics: [],
+            windows: [.init(label: "5h Window", remainingPercent: 84, usedPercent: 16, value: "84%", note: "", resetAt: future5hIso)],
+            remainingPercent: 84,
+            nextResetAt: future5hIso,
+            nextResetLabel: nil,
+            spotlight: persistRecoveryMsg,
+            models: nil,
+            costSummary: nil,
+            errorCode: "auth_persist_failed"
+        )
+        let healthyCodexCard = makeCard(
+            id: "codex:cred:1",
+            providerId: "codex",
+            label: "codex-user@example.invalid",
+            remaining: 60,
+            fetchedAt: sixtyMinsAgo,
+            windows: [.init(label: "5h Window", remainingPercent: 60, usedPercent: 40, value: "60%", note: "", resetAt: future5hIso)]
+        )
+        let persistChoice = coordinator.preferredBulkRefreshProvider(incoming: persistFailedIncoming, existing: healthyCodexCard)
+        try uiCheck(
+            persistChoice?.status == .error
+                && persistChoice?.errorCode == "auth_persist_failed"
+                && persistChoice?.remainingPercent == 84
+                && persistChoice?.headline.secondary == persistRecoveryMsg
+                && coordinator.lastCheckError(for: healthyCodexCard) == nil,
+            "[§13] auth_persist_failed must replace healthy Codex card with preserved quota and recovery message instead of keeping stale healthy card"
+        )
+
         // 2. Derived formatter assertions ([B2] never says "soon", never fabricates 100%)
         fixtureLanguage = "en"
         try uiCheck(QuotaResetFormatter.compactText(resetAt: pastIso, language: "en", now: now) == "Past reset", "[B2] expired resetAt displays 'Past reset' instead of 'soon'")

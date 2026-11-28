@@ -64,6 +64,7 @@ keyring_helpers='\n'.join([
     function('    nonisolated static func isBundledCodexExecutablePath('),
     function('    nonisolated static func isBundledCodexAppCommandLine('),
     function('    nonisolated static func hasExternalCodexCommandLines('),
+    function('    nonisolated static func isCodexChildHelperExecutablePath('),
 ])
 t=t.replace('// PRODUCTION_CODEX_KEYRING',keyring_helpers)
 codex_write_boundary=function('    static func validateNativeCodexWriteTargets(')+'\n'+function('    func writeAuthFileWithBackup(')

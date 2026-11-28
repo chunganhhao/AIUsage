@@ -97,7 +97,7 @@ public struct CodexAccountIdentity: Equatable, Sendable {
         return (access, id)
     }
 
-    private static func tokenIssuedAt(_ token: String?) -> Double {
+    static func tokenIssuedAt(_ token: String?) -> Double {
         let payload = jwtPayload(token)
         return (payload?["iat"] as? Double) ?? (payload?["exp"] as? Double) ?? 0
     }
@@ -991,7 +991,12 @@ public enum CodexCredentialPolicy {
                     continue
                 }
                 do {
-                    try healedData.write(to: URL(fileURLWithPath: entry.path), options: .atomic)
+                    try writePrivateAuthData(
+                        healedData,
+                        to: URL(fileURLWithPath: entry.path),
+                        fm: fm,
+                        homeDirectory: homeDirectory
+                    )
                     writtenCount += 1
                 } catch {
                     continue
@@ -1333,7 +1338,7 @@ public enum CodexCredentialPolicy {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func jwtIssuedAt(_ token: String?) -> Double {
+    static func jwtIssuedAt(_ token: String?) -> Double {
         guard let pieces = token?.split(separator: "."), pieces.count >= 2 else { return 0 }
         var payload = String(pieces[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
@@ -1358,34 +1363,10 @@ public enum CodexCredentialPolicy {
     }
 
     static func refreshFailure(statusCode: Int, data: Data) -> ProviderError {
-        let details = oauthErrorDetails(from: data)
-        let code = normalized(details.code)?.replacingOccurrences(of: "-", with: "_")
-        let description = normalized(details.description) ?? ""
-        let combined = [code, description].compactMap { $0 }.joined(separator: " ")
-
-        if combined.contains("reused")
-            || combined.contains("already used")
-            || combined.contains("rotat") {
+        if (500..<600).contains(statusCode) {
             return ProviderError(
-                "refresh_token_reused",
-                "The Codex refresh token was already rotated by another session. Sign in again to replace this credential."
-            )
-        }
-
-        if combined.contains("expired") || combined.contains("revoked") {
-            return ProviderError(
-                "refresh_token_expired",
-                "The Codex refresh token expired or was revoked. Sign in again to reconnect this account."
-            )
-        }
-
-        if code == "invalid_grant"
-            || code == "invalid_token"
-            || statusCode == 400
-            || statusCode == 401 {
-            return ProviderError(
-                "refresh_token_invalid",
-                "The Codex refresh token was rejected. Sign in again if the account does not recover automatically."
+                "oauth_server_error",
+                "Codex OAuth is temporarily unavailable (HTTP \(statusCode))."
             )
         }
 
@@ -1396,10 +1377,31 @@ public enum CodexCredentialPolicy {
             )
         }
 
-        if (500..<600).contains(statusCode) {
+        if statusCode == 400 || statusCode == 401 {
+            let details = oauthErrorDetails(from: data)
+            let code = normalized(details.code)?.replacingOccurrences(of: "-", with: "_")
+            let description = normalized(details.description) ?? ""
+            let combined = [code, description].compactMap { $0 }.joined(separator: " ")
+
+            if combined.contains("reused")
+                || combined.contains("already used")
+                || combined.contains("rotat") {
+                return ProviderError(
+                    "refresh_token_reused",
+                    "The Codex refresh token was already rotated by another session. Sign in again to replace this credential."
+                )
+            }
+
+            if combined.contains("expired") || combined.contains("revoked") {
+                return ProviderError(
+                    "refresh_token_expired",
+                    "The Codex refresh token expired or was revoked. Sign in again to reconnect this account."
+                )
+            }
+
             return ProviderError(
-                "oauth_server_error",
-                "Codex OAuth is temporarily unavailable (HTTP \(statusCode))."
+                "refresh_token_invalid",
+                "The Codex refresh token was rejected. Sign in again if the account does not recover automatically."
             )
         }
 
@@ -1409,7 +1411,262 @@ public enum CodexCredentialPolicy {
         )
     }
 
+    public static func writePrivateAuthData(
+        _ data: Data,
+        to url: URL,
+        fm: FileManager = .default,
+        homeDirectory: String? = nil
+    ) throws {
+        let parentDir = url.deletingLastPathComponent()
+        guard !isLegacyCPAArchivePath(url.path, homeDirectory: homeDirectory),
+              !isLegacyCPAArchivePath(parentDir.path, homeDirectory: homeDirectory) else {
+            throw ProviderError(
+                "read_only_archive",
+                "Legacy CPA archive credentials are read-only while managed CPA is paused."
+            )
+        }
+        if !fm.fileExists(atPath: parentDir.path) {
+            try fm.createDirectory(
+                at: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        // Stage in a sibling file created with mode 0600 before writing bytes, then publish via rename(2)
+        // so the target path never exists with umask-default permissions (e.g., 0644).
+        let tempURL = parentDir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        var published = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+            if !published { _ = Darwin.unlink(tempURL.path) }
+        }
+        if Darwin.fchmod(fd, mode_t(0o600)) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+        }
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var written = 0
+            while written < rawBuffer.count {
+                let count = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if count == 0 {
+                    throw POSIXError(.EIO)
+                }
+                written += count
+            }
+        }
+        closed = true
+        if Darwin.close(fd) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if Darwin.rename(tempURL.path, url.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        published = true
+    }
+
+    /// Acquires the shared cross-process advisory flock used by Codex OAuth refresh and account switching.
+    public static func withCodexAuthFileLock<T: Sendable>(
+        paths: [String],
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        timeoutSeconds: Double = 20,
+        operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        let lockable = paths.filter { !isLegacyCPAArchivePath($0, homeDirectory: homeDirectory) }
+        guard !lockable.isEmpty else {
+            return try await operation()
+        }
+        let native = "\(homeDirectory)/.codex/auth.json"
+        let nativePath = AccountCredentialStore.normalizedAuthFilePath(native)
+        let nativeIsShared = lockable.contains { AccountCredentialStore.normalizedAuthFilePath($0) == nativePath }
+        // Linked copies may arrive in a different order in another process.
+        let bases = (nativeIsShared ? [native] : lockable).map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        let lockBase = bases.sorted()[0]
+        guard !isLegacyCPAArchivePath(lockBase, homeDirectory: homeDirectory) else {
+            return try await operation()
+        }
+        let lockDir = (lockBase as NSString).deletingLastPathComponent
+        if !FileManager.default.fileExists(atPath: lockDir) {
+            try FileManager.default.createDirectory(
+                atPath: lockDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let fd = open(lockBase + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw ProviderError("refresh_lock_failed", "Cannot open the Codex credential refresh lock.")
+        }
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        do {
+            while true {
+                try Task.checkCancellation()
+                if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
+                guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
+                    throw ProviderError("refresh_lock_failed", "Cannot acquire the Codex credential refresh lock.")
+                }
+                guard Date() < deadline else {
+                    throw ProviderError("refresh_lock_timeout", "Another process is refreshing Codex credentials. Try again shortly.")
+                }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+        } catch {
+            close(fd)
+            throw error
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        return try await operation()
+    }
+
+    /// Serializes a Codex account switch against both in-process OAuth refresh/warmup tasks
+    /// (`CodexOAuthRefreshSerializer`, acquired in canonical sorted key order to prevent deadlock)
+    /// and cross-process refreshers (`flock` on `<codexDir>/auth.json.lock`).
+    public static func withSerializedAuthSwitch<T: Sendable>(
+        codexDir: String,
+        identityLockKeys: [String],
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        timeoutSeconds: Double = 20,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let uniqueSortedKeys = Array(Set(
+            identityLockKeys
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )).sorted()
+        let nativeAuthPath = (codexDir as NSString).appendingPathComponent("auth.json")
+        return try await runNestedSerializedAuthSwitch(
+            keys: uniqueSortedKeys,
+            index: 0,
+            nativeAuthPath: nativeAuthPath,
+            homeDirectory: homeDirectory,
+            timeoutSeconds: timeoutSeconds,
+            operation: operation
+        )
+    }
+
+    private static func runNestedSerializedAuthSwitch<T: Sendable>(
+        keys: [String],
+        index: Int,
+        nativeAuthPath: String,
+        homeDirectory: String,
+        timeoutSeconds: Double,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        if index >= keys.count {
+            return try await withCodexAuthFileLock(
+                paths: [nativeAuthPath],
+                homeDirectory: homeDirectory,
+                timeoutSeconds: timeoutSeconds,
+                operation: operation
+            )
+        }
+        return try await CodexOAuthRefreshSerializer.shared.run(key: keys[index]) {
+            try await runNestedSerializedAuthSwitch(
+                keys: keys,
+                index: index + 1,
+                nativeAuthPath: nativeAuthPath,
+                homeDirectory: homeDirectory,
+                timeoutSeconds: timeoutSeconds,
+                operation: operation
+            )
+        }
+    }
+
+    private static let terminalForbiddenErrorCodes: Set<String> = [
+        "account_deactivated",
+        "account_disabled",
+        "account_suspended",
+        "account_terminated",
+        "account_banned",
+        "tos_violation",
+        "user_suspended",
+        "user_deactivated",
+        "suspended",
+        "banned",
+        "terminated",
+        "deactivated"
+    ]
+
+    public static func usageForbiddenError(data: Data) -> ProviderError {
+        let details = oauthErrorDetails(from: data)
+        let code = normalized(details.code)?.replacingOccurrences(of: "-", with: "_") ?? ""
+        if terminalForbiddenErrorCodes.contains(code) {
+            return ProviderError(
+                "account_disabled",
+                "Codex account access was restricted or deactivated (HTTP 403). Check your account status in ChatGPT before retrying."
+            )
+        }
+        return ProviderError(
+            "forbidden",
+            "Codex usage API refused the request (HTTP 403). Polling paused temporarily to protect your account."
+        )
+    }
+
+    public static func usageRateLimitedError(retryAfterHeader: String?) -> ProviderError {
+        if let raw = retryAfterHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let seconds = Int(raw), seconds > 0 {
+            return ProviderError(
+                "rate_limited",
+                "Codex usage API is rate limited (HTTP 429; retry after \(seconds)s). Polling paused temporarily."
+            )
+        }
+        return ProviderError(
+            "rate_limited",
+            "Codex usage API is temporarily rate limited (HTTP 429). Polling paused temporarily."
+        )
+    }
+
+    static let definiteNonRotationRefreshErrorCodes: Set<String> = [
+        "invalid_url",
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "refresh_token_invalid"
+    ]
+
+    /// Returns `true` only when a transport failure definitely occurred before the HTTP OAuth POST
+    /// could reach the remote token endpoint (DNS, offline, TCP connect refused, bad URL, TLS cert).
+    /// Post-dispatch ambiguities (`timedOut`, `networkConnectionLost`, `badServerResponse`, `cancelled`)
+    /// return `false` so callers fail closed and keep the refresh guard active.
+    static func isDefinitePreDispatchTransportError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .notConnectedToInternet,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .cannotConnectToHost,
+             .unsupportedURL,
+             .badURL,
+             .internationalRoamingOff,
+             .callIsActive,
+             .dataNotAllowed,
+             .appTransportSecurityRequiresSecureConnection,
+             .serverCertificateHasBadDate,
+             .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot,
+             .serverCertificateNotYetValid:
+            return true
+        default:
+            return false
+        }
+    }
+
     static func refreshTransportFailure(_ error: Error) -> ProviderError {
+        if let providerError = error as? ProviderError {
+            return providerError
+        }
         guard let urlError = error as? URLError else {
             return ProviderError(
                 "oauth_network_error",
@@ -1566,6 +1823,268 @@ public enum CodexCredentialPolicy {
         return value
     }
 
+    static func tokenDigest(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    struct TokenFields: Equatable, Sendable {
+        let access: String?
+        let refresh: String?
+        let id: String?
+    }
+
+    struct EffectiveAuthSelection {
+        let isApiKeyMode: Bool
+        let accessToken: String
+        let refreshToken: String?
+        let idToken: String?
+        let flatIsNewer: Bool
+        let groupsConflict: Bool
+        let idConflictsWithAccess: Bool
+        let primary: TokenFields
+        let secondary: TokenFields
+        let nestedDict: [String: Any]
+    }
+
+    static let effectiveTokenFingerprintPrefix = "v2:"
+
+    static func tokenFields(_ object: [String: Any]) -> TokenFields {
+        TokenFields(
+            access: nonEmptyString(object["access_token"]) ?? nonEmptyString(object["accessToken"]),
+            refresh: nonEmptyString(object["refresh_token"]) ?? nonEmptyString(object["refreshToken"]),
+            id: nonEmptyString(object["id_token"]) ?? nonEmptyString(object["idToken"])
+        )
+    }
+
+    static func tokenGroupIdentity(
+        _ group: TokenFields,
+        container: [String: Any],
+        root: [String: Any],
+        includeRootEmail: Bool
+    ) -> CodexAccountIdentity {
+        var synthetic: [String: Any] = [:]
+        if let acct = container["account_id"] ?? container["accountId"] ?? root["account_id"] ?? root["accountId"] ?? root["chatgpt_account_id"] {
+            synthetic["account_id"] = acct
+        }
+        if includeRootEmail, let email = root["email"] {
+            synthetic["email"] = email
+        }
+        var tok: [String: Any] = [:]
+        if let access = group.access { tok["access_token"] = access }
+        if let refresh = group.refresh { tok["refresh_token"] = refresh }
+        if let id = group.id { tok["id_token"] = id }
+        if let acct = container["account_id"] ?? container["accountId"] { tok["account_id"] = acct }
+        synthetic["tokens"] = tok
+        return CodexAccountIdentity(authJSON: synthetic)
+    }
+
+    static func groupNeedsRefresh(
+        access: String?,
+        container: [String: Any],
+        root: [String: Any],
+        isFlatGroup: Bool
+    ) -> Bool {
+        let groupLastRefreshKey = isFlatGroup ? "flat_last_refresh" : "last_refresh"
+        let lastRefreshRaw = nonEmptyString(container[groupLastRefreshKey])
+            ?? nonEmptyString(container["last_refresh"])
+            ?? nonEmptyString(root["last_refresh"])
+        let expiryRaw = nonEmptyString(container["expired"]) ?? nonEmptyString(root["expired"])
+        let lastRefresh = lastRefreshRaw.flatMap(SharedFormatters.parseISO8601)
+        let expiryDate = expiryRaw.flatMap(SharedFormatters.parseISO8601)
+        var refreshNeeded: Bool
+        if let expiryDate {
+            refreshNeeded = expiryDate.timeIntervalSinceNow <= 300
+        } else if let lastRefresh {
+            refreshNeeded = Date().timeIntervalSince(lastRefresh) > 8 * 86400
+        } else {
+            refreshNeeded = true
+        }
+        if !refreshNeeded, let payload = CodexAccountIdentity.jwtPayload(access),
+           let exp = (payload["exp"] as? NSNumber)?.doubleValue,
+           Date(timeIntervalSince1970: exp).timeIntervalSinceNow <= 60 {
+            refreshNeeded = true
+        }
+        return refreshNeeded
+    }
+
+    /// Mirrors `CodexProvider.loadCredentials` effective-token selection so guard fingerprinting
+    /// and credential loading share one source of truth for usable credentials.
+    static func resolveEffectiveAuthSelection(from json: [String: Any]) -> EffectiveAuthSelection? {
+        if let apiKey = nonEmptyString(json["OPENAI_API_KEY"]) {
+            let empty = TokenFields(access: nil, refresh: nil, id: nil)
+            return EffectiveAuthSelection(
+                isApiKeyMode: true,
+                accessToken: apiKey,
+                refreshToken: nil,
+                idToken: nil,
+                flatIsNewer: true,
+                groupsConflict: false,
+                idConflictsWithAccess: false,
+                primary: TokenFields(access: apiKey, refresh: nil, id: nil),
+                secondary: empty,
+                nestedDict: [:]
+            )
+        }
+
+        let nestedDict = json["tokens"] as? [String: Any] ?? [:]
+        let nested = tokenFields(nestedDict)
+        let flat = tokenFields(json)
+        let hasFlat = flat.access != nil || flat.id != nil
+        let hasNested = nested.access != nil || nested.id != nil
+        let flatIsNewer: Bool
+        if hasFlat && hasNested {
+            flatIsNewer = CodexAccountIdentity.tokenIssuedAt(flat.access) >= CodexAccountIdentity.tokenIssuedAt(nested.access)
+        } else {
+            flatIsNewer = hasFlat
+        }
+        let primary = flatIsNewer ? flat : nested
+        let secondary = flatIsNewer ? nested : flat
+
+        let nestedIdentity = tokenGroupIdentity(nested, container: nestedDict, root: json, includeRootEmail: !hasFlat)
+        let flatIdentity = tokenGroupIdentity(flat, container: json, root: json, includeRootEmail: !hasNested)
+        let groupsConflict = hasFlat && hasNested && nestedIdentity.conflicts(with: flatIdentity)
+
+        guard let accessToken = primary.access ?? (groupsConflict ? nil : secondary.access) else {
+            return nil
+        }
+
+        let refreshToken = primary.refresh ?? (groupsConflict ? nil : secondary.refresh)
+        let candidateIdToken = primary.id ?? (groupsConflict ? nil : secondary.id)
+        let primaryIdentities = CodexAccountIdentity.tokenPairIdentities(accessToken, candidateIdToken)
+        let idConflictsWithAccess = candidateIdToken != nil
+            && primaryIdentities.access.conflicts(with: primaryIdentities.id)
+        let idToken = idConflictsWithAccess ? nil : candidateIdToken
+
+        return EffectiveAuthSelection(
+            isApiKeyMode: false,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            idToken: idToken,
+            flatIsNewer: flatIsNewer,
+            groupsConflict: groupsConflict,
+            idConflictsWithAccess: idConflictsWithAccess,
+            primary: primary,
+            secondary: secondary,
+            nestedDict: nestedDict
+        )
+    }
+
+    static func resolveEffectiveAuthSelection(from data: Data?) -> EffectiveAuthSelection? {
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return resolveEffectiveAuthSelection(from: json)
+    }
+
+    private static func sha256JSONArrayHex(_ fields: [String]) -> String? {
+        guard let encoded = try? JSONSerialization.data(withJSONObject: fields) else {
+            return nil
+        }
+        return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func effectiveTokenFingerprint(for selection: EffectiveAuthSelection) -> String? {
+        let fields: [String] = selection.isApiKeyMode
+            ? ["api_key", selection.accessToken]
+            : ["oauth", selection.accessToken, selection.refreshToken ?? ""]
+        guard let digest = sha256JSONArrayHex(fields) else { return nil }
+        return "\(effectiveTokenFingerprintPrefix)\(digest)"
+    }
+
+    /// Digests the effective auth credential material actually selected by `CodexProvider`
+    /// (`OPENAI_API_KEY` or resolved `access_token` + `refresh_token`), ignoring layout moves
+    /// (nested `tokens` vs top-level flat), metadata, timestamps, and partial unauthenticated JSON.
+    static func credentialTokenFingerprint(data: Data?) -> String? {
+        guard let selection = resolveEffectiveAuthSelection(from: data) else {
+            return nil
+        }
+        return effectiveTokenFingerprint(for: selection)
+    }
+
+    /// Legacy pre-v2 positional 7-field digest retained strictly for verifying persisted stops
+    /// written before canonical `"v2:"` effective-token fingerprinting.
+    static func legacyPositionalTokenFingerprint(data: Data?) -> String? {
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let tokens = json["tokens"] as? [String: Any] ?? [:]
+        let fields: [String] = [
+            nonEmptyString(json["OPENAI_API_KEY"]) ?? "",
+            nonEmptyString(json["access_token"]) ?? nonEmptyString(json["accessToken"]) ?? "",
+            nonEmptyString(json["refresh_token"]) ?? nonEmptyString(json["refreshToken"]) ?? "",
+            nonEmptyString(json["id_token"]) ?? nonEmptyString(json["idToken"]) ?? "",
+            nonEmptyString(tokens["access_token"]) ?? nonEmptyString(tokens["accessToken"]) ?? "",
+            nonEmptyString(tokens["refresh_token"]) ?? nonEmptyString(tokens["refreshToken"]) ?? "",
+            nonEmptyString(tokens["id_token"]) ?? nonEmptyString(tokens["idToken"]) ?? ""
+        ]
+        guard fields.contains(where: { !$0.isEmpty }) else { return nil }
+        return sha256JSONArrayHex(fields)
+    }
+
+    private static func legacyPositionalTokenFingerprints(
+        rawData: Data,
+        selection: EffectiveAuthSelection
+    ) -> Set<String> {
+        var candidates = Set<String>()
+        if let rawLegacy = legacyPositionalTokenFingerprint(data: rawData) {
+            candidates.insert(rawLegacy)
+        }
+        if selection.isApiKeyMode {
+            if let digest = sha256JSONArrayHex([selection.accessToken, "", "", "", "", "", ""]) {
+                candidates.insert(digest)
+            }
+            return candidates
+        }
+        let access = selection.accessToken
+        let refresh = selection.refreshToken ?? ""
+        let idVariants: [String] = {
+            if let id = selection.idToken, !id.isEmpty {
+                return [id, ""]
+            }
+            return [""]
+        }()
+        for id in idVariants {
+            if let nestedOnly = sha256JSONArrayHex(["", "", "", "", access, refresh, id]) {
+                candidates.insert(nestedOnly)
+            }
+            if let flatOnly = sha256JSONArrayHex(["", access, refresh, id, "", "", ""]) {
+                candidates.insert(flatOnly)
+            }
+            if let dual = sha256JSONArrayHex(["", access, refresh, id, access, refresh, id]) {
+                candidates.insert(dual)
+            }
+        }
+        return candidates
+    }
+
+    static func selectionMatchesFingerprint(
+        _ selection: EffectiveAuthSelection,
+        rawData: Data,
+        expectedFingerprint: String
+    ) -> Bool {
+        if expectedFingerprint.hasPrefix(effectiveTokenFingerprintPrefix) {
+            return effectiveTokenFingerprint(for: selection) == expectedFingerprint
+        }
+        if expectedFingerprint.contains(":") {
+            return false
+        }
+        return legacyPositionalTokenFingerprints(rawData: rawData, selection: selection)
+            .contains(expectedFingerprint)
+    }
+
+    static func credentialDataMatchesFingerprint(
+        _ data: Data?,
+        expectedFingerprint: String
+    ) -> Bool {
+        guard let data,
+              let selection = resolveEffectiveAuthSelection(from: data) else {
+            return false
+        }
+        return selectionMatchesFingerprint(selection, rawData: data, expectedFingerprint: expectedFingerprint)
+    }
+
     private static func oauthErrorDetails(from data: Data) -> (code: String?, description: String?) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return (nil, nil)
@@ -1580,6 +2099,1637 @@ public enum CodexCredentialPolicy {
                 nested["message"] as? String ?? object["error_description"] as? String
             )
         }
+        if let detail = object["detail"] as? [String: Any] {
+            return (
+                detail["code"] as? String ?? detail["type"] as? String,
+                detail["message"] as? String
+            )
+        }
+        if let detailCode = object["detail"] as? String {
+            return (detailCode, nil)
+        }
         return (nil, object["error_description"] as? String ?? object["message"] as? String)
+    }
+}
+
+/// Durable, non-secret (SHA-256 digest only) OAuth refresh replay guard stored under
+/// `~/Library/Application Support/AIUsage/codex-refresh-guard.json` (mode `0600` in `0700` dir),
+/// isolated from quota caches so clearing quota snapshots or restarting the app never loses
+/// protection for rotated-but-unpersisted or post-dispatch-ambiguous refresh chains.
+enum CodexRefreshGuardStore {
+    struct BurnedChainRecord: Codable, Hashable, Sendable {
+        var refreshTokenDigest: String
+        var accessTokenDigest: String
+        var accessTokenIssuedAt: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case refreshTokenDigest
+            case accessTokenDigest
+            case accessTokenIssuedAt
+        }
+
+        init(
+            refreshTokenDigest: String,
+            accessTokenDigest: String,
+            accessTokenIssuedAt: Double? = nil
+        ) {
+            self.refreshTokenDigest = refreshTokenDigest
+            self.accessTokenDigest = accessTokenDigest
+            self.accessTokenIssuedAt = accessTokenIssuedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            refreshTokenDigest = try c.decode(String.self, forKey: .refreshTokenDigest)
+            accessTokenDigest = try c.decode(String.self, forKey: .accessTokenDigest)
+            accessTokenIssuedAt = try c.decodeIfPresent(Double.self, forKey: .accessTokenIssuedAt)
+        }
+
+        static func == (lhs: BurnedChainRecord, rhs: BurnedChainRecord) -> Bool {
+            lhs.refreshTokenDigest == rhs.refreshTokenDigest
+                && lhs.accessTokenDigest == rhs.accessTokenDigest
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(refreshTokenDigest)
+            hasher.combine(accessTokenDigest)
+        }
+    }
+
+    /// Packed binary table of exact 128-bit SHA-256 digest prefixes plus issued-at floor (40 bytes/entry).
+    /// Zero false positives up to `maxArchivedExactChainsPerIdentity` (1024 entries = 40 KB raw).
+    struct ArchivedExactChainTable: Codable, Equatable, Sendable {
+        static let digestByteCount = 16
+        static let recordByteCount = 40 // 16B rt16 + 16B at16 + 8B little-endian Double bits
+
+        var data: Data
+
+        init(data: Data = Data()) {
+            self.data = data
+        }
+
+        var count: Int {
+            data.count / Self.recordByteCount
+        }
+
+        var isValid: Bool {
+            data.count % Self.recordByteCount == 0
+                && count <= CodexRefreshGuardStore.maxArchivedExactChainsPerIdentity
+        }
+
+        static func digest16(fromHex hex: String) -> Data? {
+            let chars = Array(hex.utf8)
+            guard chars.count >= digestByteCount * 2 else { return nil }
+            var out = Data(capacity: digestByteCount)
+            func nibble(_ byte: UInt8) -> UInt8? {
+                switch byte {
+                case 48...57: return byte - 48
+                case 65...70: return byte - 55
+                case 97...102: return byte - 87
+                default: return nil
+                }
+            }
+            for i in 0..<digestByteCount {
+                guard let hi = nibble(chars[i * 2]), let lo = nibble(chars[i * 2 + 1]) else {
+                    return nil
+                }
+                out.append((hi << 4) | lo)
+            }
+            return out
+        }
+
+        private static func encodeDoubleLE(_ value: Double) -> Data {
+            var bits = value.bitPattern.littleEndian
+            return withUnsafeBytes(of: &bits) { Data($0) }
+        }
+
+        private static func decodeDoubleLE(_ slice: Data.SubSequence) -> Double {
+            var bits: UInt64 = 0
+            _ = withUnsafeMutableBytes(of: &bits) { slice.copyBytes(to: $0) }
+            return Double(bitPattern: UInt64(littleEndian: bits))
+        }
+
+        func matchesExactPair(_ chain: BurnedChainRecord) -> Bool {
+            guard let rt16 = Self.digest16(fromHex: chain.refreshTokenDigest),
+                  let at16 = Self.digest16(fromHex: chain.accessTokenDigest),
+                  data.count >= Self.recordByteCount else {
+                return false
+            }
+            var offset = 0
+            while offset + Self.recordByteCount <= data.count {
+                if data[offset..<(offset + 16)] == rt16 && data[(offset + 16)..<(offset + 32)] == at16 {
+                    return true
+                }
+                offset += Self.recordByteCount
+            }
+            return false
+        }
+
+        func matches(accessDigest: String?, refreshDigest: String?) -> Bool {
+            let at16 = accessDigest.flatMap(Self.digest16(fromHex:))
+            let rt16 = refreshDigest.flatMap(Self.digest16(fromHex:))
+            guard (at16 != nil || rt16 != nil), data.count >= Self.recordByteCount else {
+                return false
+            }
+            var offset = 0
+            while offset + Self.recordByteCount <= data.count {
+                if let rt16, data[offset..<(offset + 16)] == rt16 {
+                    return true
+                }
+                if let at16, data[(offset + 16)..<(offset + 32)] == at16 {
+                    return true
+                }
+                offset += Self.recordByteCount
+            }
+            return false
+        }
+
+        mutating func append(_ record: BurnedChainRecord, fallbackIssuedAt: Double) {
+            guard !matchesExactPair(record) else { return }
+            let rt16 = Self.digest16(fromHex: record.refreshTokenDigest) ?? Data(repeating: 0, count: Self.digestByteCount)
+            let at16 = Self.digest16(fromHex: record.accessTokenDigest) ?? Data(repeating: 0, count: Self.digestByteCount)
+            let issuedAt = (record.accessTokenIssuedAt.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? fallbackIssuedAt
+            data.append(rt16)
+            data.append(at16)
+            data.append(Self.encodeDoubleLE(issuedAt))
+        }
+
+        mutating func popOldest(_ requestedCount: Int) -> [(rt16: Data, at16: Data, issuedAt: Double)] {
+            let actual = min(max(0, requestedCount), count)
+            guard actual > 0 else { return [] }
+            var popped: [(rt16: Data, at16: Data, issuedAt: Double)] = []
+            popped.reserveCapacity(actual)
+            for i in 0..<actual {
+                let offset = i * Self.recordByteCount
+                let rt16 = Data(data[offset..<(offset + 16)])
+                let at16 = Data(data[(offset + 16)..<(offset + 32)])
+                let issuedAt = Self.decodeDoubleLE(data[(offset + 32)..<(offset + 40)])
+                popped.append((rt16: rt16, at16: at16, issuedAt: issuedAt))
+            }
+            // Materialize a zero-based Data buffer; Data.removeFirst() shifts startIndex and traps offset-0 reads.
+            data = Data(data.dropFirst(actual * Self.recordByteCount))
+            return popped
+        }
+    }
+
+    /// Fixed-size (2 KB = 16384 bits, 6 SHA-256 probes) overflow Bloom filter populated ONLY when
+    /// exact archive compaction occurs past `maxBurnedChainsPerIdentity + maxArchivedExactChainsPerIdentity`.
+    /// 0% false negatives; verified read-only GET reconnect can recover access-domain false positives,
+    /// while refresh-domain hits always stay fail-closed (GET never validates a refresh token).
+    struct BurnedChainBloomFilter: Codable, Equatable, Sendable {
+        static let byteCount = 2048
+        static let bitCount = byteCount * 8
+        static let probeCount = 6
+        static let refreshDomain: UInt8 = 0x01
+        static let accessDomain: UInt8 = 0x02
+
+        var bits: Data
+
+        init() {
+            self.bits = Data(repeating: 0, count: Self.byteCount)
+        }
+
+        var isValid: Bool {
+            bits.count == Self.byteCount
+        }
+
+        private static func probeIndices(domain: UInt8, digest16: Data) -> [Int] {
+            var input = Data(capacity: 1 + digest16.count)
+            input.append(domain)
+            input.append(digest16)
+            let hash = Array(SHA256.hash(data: input))
+            var indices: [Int] = []
+            indices.reserveCapacity(probeCount)
+            for i in 0..<probeCount {
+                let word = (Int(hash[i * 2]) << 8) | Int(hash[i * 2 + 1])
+                indices.append(word & (bitCount - 1))
+            }
+            return indices
+        }
+
+        mutating func insert(domain: UInt8, digest16: Data) {
+            guard isValid, digest16.count == ArchivedExactChainTable.digestByteCount else { return }
+            for bit in Self.probeIndices(domain: domain, digest16: digest16) {
+                bits[bit >> 3] |= UInt8(1 << (bit & 7))
+            }
+        }
+
+        func mightContain(domain: UInt8, digestHex: String) -> Bool {
+            guard isValid, let digest16 = ArchivedExactChainTable.digest16(fromHex: digestHex) else {
+                return false
+            }
+            for bit in Self.probeIndices(domain: domain, digest16: digest16) {
+                if (bits[bit >> 3] & UInt8(1 << (bit & 7))) == 0 {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    struct UnpersistedStopRecord: Codable, Equatable, Sendable {
+        var consumedPath: String
+        var consumedTokenFingerprint: String
+        var credentialTokenFingerprints: [String]
+        var errorCode: String
+        var errorMessage: String
+        var suppressCacheProjection: Bool
+    }
+
+    enum UnpersistedStopMatch: Equatable, Sendable {
+        case matched
+        case consumedFileChanged
+        case distinctCredentialChanged
+    }
+
+    enum ConsumedFileChangeStatus: Equatable, Sendable {
+        case unchangedOrInadmissible
+        case pendingVerifiedRecovery
+        case confirmedAdmissible
+    }
+
+    struct DispatchRecordResult: Equatable, Sendable {
+        let wasPreviouslyBurned: Bool
+        let wasVerifiedRecovery: Bool
+    }
+
+    struct Entry: Codable, Equatable, Sendable {
+        var burnedChains: [BurnedChainRecord] = []
+        var unpersistedStops: [UnpersistedStopRecord] = []
+        var archivedExactChains: ArchivedExactChainTable?
+        var overflowFilter: BurnedChainBloomFilter?
+        var overflowEvictedCount: Int = 0
+        var compactedIssuedAtFloor: Double?
+        var capacityExceeded: Bool = false
+        var verifiedRecoveryChains: [BurnedChainRecord] = []
+
+        /// Compatibility accessor for callers expecting a single stop.
+        var unpersistedStop: UnpersistedStopRecord? {
+            get { unpersistedStops.last }
+            set {
+                if let newValue {
+                    unpersistedStops = [newValue]
+                } else {
+                    unpersistedStops = []
+                }
+            }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case burnedChains
+            case unpersistedStop
+            case unpersistedStops
+            case archivedExactChains
+            case overflowFilter
+            case overflowEvictedCount
+            case compactedIssuedAtFloor
+            case capacityExceeded
+            case verifiedRecoveryChains
+        }
+
+        init(
+            burnedChains: [BurnedChainRecord] = [],
+            unpersistedStop: UnpersistedStopRecord? = nil,
+            unpersistedStops: [UnpersistedStopRecord] = [],
+            archivedExactChains: ArchivedExactChainTable? = nil,
+            overflowFilter: BurnedChainBloomFilter? = nil,
+            overflowEvictedCount: Int = 0,
+            compactedIssuedAtFloor: Double? = nil,
+            capacityExceeded: Bool = false,
+            verifiedRecoveryChains: [BurnedChainRecord] = []
+        ) {
+            self.burnedChains = burnedChains
+            var mergedStops = unpersistedStops
+            if let unpersistedStop,
+               !mergedStops.contains(where: {
+                   CodexRefreshGuardStore.sameStopKey(
+                       $0,
+                       consumedPath: unpersistedStop.consumedPath,
+                       consumedTokenFingerprint: unpersistedStop.consumedTokenFingerprint
+                   )
+               }) {
+                mergedStops.append(unpersistedStop)
+            }
+            self.unpersistedStops = mergedStops
+            self.archivedExactChains = archivedExactChains
+            self.overflowFilter = overflowFilter
+            self.overflowEvictedCount = overflowEvictedCount
+            self.compactedIssuedAtFloor = compactedIssuedAtFloor
+            self.capacityExceeded = capacityExceeded
+            self.verifiedRecoveryChains = verifiedRecoveryChains
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            burnedChains = try c.decodeIfPresent([BurnedChainRecord].self, forKey: .burnedChains) ?? []
+            var stops = try c.decodeIfPresent([UnpersistedStopRecord].self, forKey: .unpersistedStops) ?? []
+            if let legacyStop = try c.decodeIfPresent(UnpersistedStopRecord.self, forKey: .unpersistedStop),
+               !stops.contains(where: {
+                   CodexRefreshGuardStore.sameStopKey(
+                       $0,
+                       consumedPath: legacyStop.consumedPath,
+                       consumedTokenFingerprint: legacyStop.consumedTokenFingerprint
+                   )
+               }) {
+                stops.append(legacyStop)
+            }
+            unpersistedStops = stops
+            archivedExactChains = try c.decodeIfPresent(ArchivedExactChainTable.self, forKey: .archivedExactChains)
+            overflowFilter = try c.decodeIfPresent(BurnedChainBloomFilter.self, forKey: .overflowFilter)
+            overflowEvictedCount = try c.decodeIfPresent(Int.self, forKey: .overflowEvictedCount) ?? 0
+            compactedIssuedAtFloor = try c.decodeIfPresent(Double.self, forKey: .compactedIssuedAtFloor)
+            capacityExceeded = try c.decodeIfPresent(Bool.self, forKey: .capacityExceeded) ?? false
+            verifiedRecoveryChains = try c.decodeIfPresent([BurnedChainRecord].self, forKey: .verifiedRecoveryChains) ?? []
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(burnedChains, forKey: .burnedChains)
+            if !unpersistedStops.isEmpty {
+                try c.encode(unpersistedStops, forKey: .unpersistedStops)
+            }
+            try c.encodeIfPresent(archivedExactChains, forKey: .archivedExactChains)
+            try c.encodeIfPresent(overflowFilter, forKey: .overflowFilter)
+            try c.encode(overflowEvictedCount, forKey: .overflowEvictedCount)
+            try c.encodeIfPresent(compactedIssuedAtFloor, forKey: .compactedIssuedAtFloor)
+            try c.encode(capacityExceeded, forKey: .capacityExceeded)
+            try c.encode(verifiedRecoveryChains, forKey: .verifiedRecoveryChains)
+        }
+
+        var exactArchivedCount: Int {
+            archivedExactChains?.count ?? 0
+        }
+
+        var isCapacityExceeded: Bool {
+            capacityExceeded
+        }
+
+        var isEmpty: Bool {
+            unpersistedStops.isEmpty
+                && burnedChains.isEmpty
+                && exactArchivedCount == 0
+                && overflowEvictedCount == 0
+                && overflowFilter == nil
+                && compactedIssuedAtFloor == nil
+                && !capacityExceeded
+                && verifiedRecoveryChains.isEmpty
+        }
+
+        func evaluateUnpersistedStops(
+            credentialPath: String?,
+            currentData: Data? = nil,
+            requirePublishedForCacheProjection: Bool = false,
+            guardDocument: Document? = nil,
+            allowPendingVerifiedRecoveryPassThrough: Bool = false
+        ) -> (matched: UnpersistedStopRecord?, staleStops: [UnpersistedStopRecord]) {
+            var staleStops: [UnpersistedStopRecord] = []
+            var matched: UnpersistedStopRecord?
+            let normalizedCredPath = credentialPath.map { AccountCredentialStore.normalizedAuthFilePath($0) }
+            for stop in unpersistedStops {
+                switch CodexRefreshGuardStore.matchUnpersistedStop(
+                    stop,
+                    credentialPath: credentialPath,
+                    currentData: currentData,
+                    burnedEntry: self,
+                    guardDocument: guardDocument,
+                    allowPendingVerifiedRecoveryPassThrough: allowPendingVerifiedRecoveryPassThrough
+                ) {
+                case .matched:
+                    if requirePublishedForCacheProjection && stop.suppressCacheProjection {
+                        continue
+                    }
+                    if let currentBest = matched {
+                        let stopDirectPath = normalizedCredPath != nil
+                            && AccountCredentialStore.normalizedAuthFilePath(stop.consumedPath) == normalizedCredPath
+                        let bestDirectPath = normalizedCredPath != nil
+                            && AccountCredentialStore.normalizedAuthFilePath(currentBest.consumedPath) == normalizedCredPath
+                        if (stopDirectPath && !bestDirectPath)
+                            || (stopDirectPath == bestDirectPath && !stop.suppressCacheProjection && currentBest.suppressCacheProjection) {
+                            matched = stop
+                        }
+                    } else {
+                        matched = stop
+                    }
+                case .consumedFileChanged:
+                    staleStops.append(stop)
+                case .distinctCredentialChanged:
+                    break
+                }
+            }
+            return (matched, staleStops)
+        }
+
+        func isVerifiedRecovery(accessDigest: String?, refreshDigest: String?) -> Bool {
+            guard !verifiedRecoveryChains.isEmpty else { return false }
+            // Read-only GET recovery proves only access_token; never exempt a refresh_token hitting overflowFilter
+            // or a credential older than `compactedIssuedAtFloor`.
+            if let refreshDigest, !refreshDigest.isEmpty,
+               matchesOverflowFilter(accessDigest: nil, refreshDigest: refreshDigest) {
+                return false
+            }
+            if let accessDigest, let refreshDigest, !refreshDigest.isEmpty {
+                return verifiedRecoveryChains.contains {
+                    $0.accessTokenDigest == accessDigest
+                        && $0.refreshTokenDigest == refreshDigest
+                        && !matchesCompactedFloor(accessIssuedAt: $0.accessTokenIssuedAt)
+                }
+            }
+            if let accessDigest {
+                return verifiedRecoveryChains.contains {
+                    $0.accessTokenDigest == accessDigest
+                        && $0.refreshTokenDigest.isEmpty
+                        && !matchesCompactedFloor(accessIssuedAt: $0.accessTokenIssuedAt)
+                }
+            }
+            return false
+        }
+
+        func matchesExactBurned(accessDigest: String?, refreshDigest: String?) -> Bool {
+            if burnedChains.contains(where: {
+                (accessDigest != nil && $0.accessTokenDigest == accessDigest)
+                    || (refreshDigest != nil && !refreshDigest!.isEmpty && $0.refreshTokenDigest == refreshDigest)
+            }) {
+                return true
+            }
+            return archivedExactChains?.matches(accessDigest: accessDigest, refreshDigest: refreshDigest) ?? false
+        }
+
+        func matchesOverflowFilter(accessDigest: String?, refreshDigest: String?) -> Bool {
+            guard let overflowFilter else { return false }
+            if let accessDigest, overflowFilter.mightContain(domain: BurnedChainBloomFilter.accessDomain, digestHex: accessDigest) {
+                return true
+            }
+            if let refreshDigest, !refreshDigest.isEmpty,
+               overflowFilter.mightContain(domain: BurnedChainBloomFilter.refreshDomain, digestHex: refreshDigest) {
+                return true
+            }
+            return false
+        }
+
+        func matchesCompactedFloor(accessIssuedAt: Double?) -> Bool {
+            guard let floor = compactedIssuedAtFloor else { return false }
+            guard let iat = accessIssuedAt, iat > 0 else { return true }
+            return iat <= floor
+        }
+
+        func matchesBurned(
+            accessDigest: String?,
+            refreshDigest: String?,
+            credentialRefreshDigest: String? = nil,
+            accessIssuedAt: Double? = nil,
+            allowSaturatedReadOnlyProbe: Bool = false
+        ) -> Bool {
+            if matchesExactBurned(accessDigest: accessDigest, refreshDigest: refreshDigest) {
+                return true
+            }
+            if let refreshDigest, !refreshDigest.isEmpty,
+               matchesOverflowFilter(accessDigest: nil, refreshDigest: refreshDigest) {
+                return true
+            }
+            if matchesCompactedFloor(accessIssuedAt: accessIssuedAt) {
+                return true
+            }
+            let effectiveRecoveryRefresh = credentialRefreshDigest ?? refreshDigest
+            if isVerifiedRecovery(accessDigest: accessDigest, refreshDigest: effectiveRecoveryRefresh) {
+                return false
+            }
+            if isCapacityExceeded && !allowSaturatedReadOnlyProbe {
+                return true
+            }
+            if matchesOverflowFilter(accessDigest: accessDigest, refreshDigest: refreshDigest) {
+                return true
+            }
+            return false
+        }
+    }
+
+    struct Document: Codable, Equatable, Sendable {
+        var schemaVersion: Int = 1
+        var entriesByIdentity: [String: Entry] = [:]
+
+        /// Exact-only cross-entry refresh-token check (0% FP, never checks Bloom filters or floors)
+        /// so unlinked copies with distinct `path:` or missing identity keys still fail closed.
+        func matchesExactBurnedRefresh(refreshDigest: String?) -> Bool {
+            guard let refreshDigest, !refreshDigest.isEmpty else { return false }
+            return entriesByIdentity.values.contains {
+                $0.matchesExactBurned(accessDigest: nil, refreshDigest: refreshDigest)
+            }
+        }
+    }
+
+    enum LoadResult: Sendable {
+        case missing
+        case loaded(Document)
+        case corrupted(String)
+    }
+
+    static let maxBurnedChainsPerIdentity = 64
+    /// Exact 128-bit archived burned chains per identity before requiring verified reconnect compaction (0% FP).
+    static let maxArchivedExactChainsPerIdentity = 1024
+    static let compactionBatchSize = 128
+    static let maxVerifiedRecoveryChainsPerIdentity = 8
+    static let maxUnpersistedStopsPerIdentity = 32
+
+    static func sameStopKey(
+        _ stop: UnpersistedStopRecord,
+        consumedPath: String,
+        consumedTokenFingerprint: String
+    ) -> Bool {
+        AccountCredentialStore.normalizedAuthFilePath(stop.consumedPath)
+            == AccountCredentialStore.normalizedAuthFilePath(consumedPath)
+            && stop.consumedTokenFingerprint == consumedTokenFingerprint
+    }
+
+    /// Classifies whether the consumed auth file on disk has been replaced with a locally admissible
+    /// credential differing from `expectedFingerprint`, distinguishing unverified replacements that
+    /// still require read-only `GET` recovery (`.pendingVerifiedRecovery`) so cleanup never deletes
+    /// diagnostic stops before verified recovery commits across all applicable scopes.
+    static func consumedFileChangeStatus(
+        path: String,
+        expectedFingerprint: String,
+        burnedEntry: Entry? = nil,
+        guardDocument: Document? = nil
+    ) -> ConsumedFileChangeStatus {
+        let expanded = NSString(string: path).expandingTildeInPath
+        guard let data = FileManager.default.contents(atPath: expanded),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let selection = CodexCredentialPolicy.resolveEffectiveAuthSelection(from: json),
+              !selection.idConflictsWithAccess else {
+            return .unchangedOrInadmissible
+        }
+        if !expectedFingerprint.hasPrefix(CodexCredentialPolicy.effectiveTokenFingerprintPrefix),
+           expectedFingerprint.contains(":") {
+            return .unchangedOrInadmissible
+        }
+        if CodexCredentialPolicy.selectionMatchesFingerprint(
+            selection,
+            rawData: data,
+            expectedFingerprint: expectedFingerprint
+        ) {
+            return .unchangedOrInadmissible
+        }
+        if !selection.isApiKeyMode {
+            let accessDigest = CodexCredentialPolicy.tokenDigest(selection.accessToken)
+            let refreshDigest = selection.refreshToken.flatMap {
+                $0.isEmpty ? nil : CodexCredentialPolicy.tokenDigest($0)
+            }
+            if burnedEntry?.matchesExactBurned(accessDigest: accessDigest, refreshDigest: refreshDigest) == true {
+                return .unchangedOrInadmissible
+            }
+            if let guardDocument {
+                if guardDocument.matchesExactBurnedRefresh(refreshDigest: refreshDigest) {
+                    return .unchangedOrInadmissible
+                }
+                let selectedContainer = selection.flatIsNewer ? json : selection.nestedDict
+                let selectedGroup = CodexCredentialPolicy.TokenFields(
+                    access: selection.accessToken,
+                    refresh: selection.refreshToken,
+                    id: selection.idToken
+                )
+                let identity = CodexCredentialPolicy.tokenGroupIdentity(
+                    selectedGroup,
+                    container: selectedContainer,
+                    root: json,
+                    includeRootEmail: !selection.groupsConflict
+                )
+                let issuedAt = CodexCredentialPolicy.jwtIssuedAt(selection.accessToken)
+                let accessIssuedAt: Double? = issuedAt > 0 ? issuedAt : nil
+                var requiresRecovery = false
+                for guardKey in lookupKeys(identityKey: identity.nativeKey, credentialPath: path) {
+                    guard let scopedEntry = guardDocument.entriesByIdentity[guardKey] else { continue }
+                    if scopedEntry.matchesExactBurned(
+                        accessDigest: accessDigest,
+                        refreshDigest: refreshDigest
+                    ) {
+                        return .unchangedOrInadmissible
+                    }
+                    if let refreshDigest,
+                       scopedEntry.matchesOverflowFilter(accessDigest: nil, refreshDigest: refreshDigest) {
+                        return .unchangedOrInadmissible
+                    }
+                    if scopedEntry.matchesCompactedFloor(accessIssuedAt: accessIssuedAt) {
+                        return .unchangedOrInadmissible
+                    }
+                    let hitsAccessOverflow = scopedEntry.matchesOverflowFilter(
+                        accessDigest: accessDigest,
+                        refreshDigest: nil
+                    )
+                    if (scopedEntry.isCapacityExceeded || hitsAccessOverflow),
+                       !scopedEntry.isVerifiedRecovery(accessDigest: accessDigest, refreshDigest: refreshDigest) {
+                        requiresRecovery = true
+                    }
+                }
+                if requiresRecovery {
+                    let needsRefresh = CodexCredentialPolicy.groupNeedsRefresh(
+                        access: selection.accessToken,
+                        container: selectedContainer,
+                        root: json,
+                        isFlatGroup: selection.flatIsNewer
+                    )
+                    return needsRefresh ? .unchangedOrInadmissible : .pendingVerifiedRecovery
+                }
+            }
+        }
+        return .confirmedAdmissible
+    }
+
+    static func isConfirmedConsumedFileChanged(
+        path: String,
+        expectedFingerprint: String,
+        burnedEntry: Entry? = nil,
+        guardDocument: Document? = nil
+    ) -> Bool {
+        consumedFileChangeStatus(
+            path: path,
+            expectedFingerprint: expectedFingerprint,
+            burnedEntry: burnedEntry,
+            guardDocument: guardDocument
+        ) == .confirmedAdmissible
+    }
+
+    private static func matchesStopTarget(
+        _ stop: UnpersistedStopRecord,
+        consumedPath: String?,
+        consumedTokenFingerprint: String?
+    ) -> Bool {
+        if let consumedPath, let consumedTokenFingerprint {
+            return sameStopKey(stop, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint)
+        }
+        if let consumedTokenFingerprint {
+            return stop.consumedTokenFingerprint == consumedTokenFingerprint
+        }
+        if let consumedPath {
+            return AccountCredentialStore.normalizedAuthFilePath(stop.consumedPath)
+                == AccountCredentialStore.normalizedAuthFilePath(consumedPath)
+        }
+        return true
+    }
+
+    private static func upsertUnpersistedStop(
+        consumedPath: String,
+        consumedTokenFingerprint: String,
+        credentialTokenFingerprints: Set<String>,
+        errorCode: String,
+        errorMessage: String,
+        suppressCacheProjection: Bool,
+        preserveExistingStopMessage: Bool,
+        guardDocument: Document? = nil,
+        into entry: inout Entry
+    ) {
+        // Prune only stops whose consumed file is confirmed on disk with a different admissible credential;
+        // never drop unreadable/unparseable/missing_tokens/conflicting/exact-burned or still-matching stops.
+        let entrySnapshot = entry
+        entry.unpersistedStops.removeAll { stop in
+            guard !sameStopKey(stop, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint) else {
+                return false
+            }
+            return isConfirmedConsumedFileChanged(
+                path: stop.consumedPath,
+                expectedFingerprint: stop.consumedTokenFingerprint,
+                burnedEntry: entrySnapshot,
+                guardDocument: guardDocument
+            )
+        }
+        let existingIndex = entry.unpersistedStops.firstIndex {
+            sameStopKey($0, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint)
+        }
+        let existingStop = existingIndex.map { entry.unpersistedStops[$0] }
+        var mergedFingerprints = Set(existingStop?.credentialTokenFingerprints ?? [])
+        mergedFingerprints.formUnion(credentialTokenFingerprints)
+        mergedFingerprints.insert(consumedTokenFingerprint)
+        let effectiveMessage = (preserveExistingStopMessage
+            && existingStop?.errorCode == errorCode
+            && !(existingStop?.errorMessage.isEmpty ?? true))
+            ? (existingStop?.errorMessage ?? errorMessage)
+            : errorMessage
+        let updated = UnpersistedStopRecord(
+            consumedPath: consumedPath,
+            consumedTokenFingerprint: consumedTokenFingerprint,
+            credentialTokenFingerprints: mergedFingerprints.sorted(),
+            errorCode: errorCode,
+            errorMessage: effectiveMessage,
+            suppressCacheProjection: suppressCacheProjection
+        )
+        if let existingIndex {
+            entry.unpersistedStops[existingIndex] = updated
+        } else {
+            entry.unpersistedStops.append(updated)
+        }
+    }
+
+    static func guardFileURL(homeDirectory: String) -> URL {
+        URL(fileURLWithPath: homeDirectory)
+            .appendingPathComponent("Library/Application Support/AIUsage", isDirectory: true)
+            .appendingPathComponent("codex-refresh-guard.json")
+    }
+
+    static func lookupKeys(identityKey: String?, credentialPath: String?) -> [String] {
+        var keys: [String] = []
+        if let identityKey, !identityKey.isEmpty {
+            keys.append(identityKey)
+        }
+        if let credentialPath, !credentialPath.isEmpty,
+           credentialPath.hasPrefix("/") || credentialPath.hasPrefix("~") {
+            let pathKey = "path:\(AccountCredentialStore.normalizedAuthFilePath(credentialPath))"
+            if !keys.contains(pathKey) {
+                keys.append(pathKey)
+            }
+        }
+        return keys
+    }
+
+    static func corruptedError(reason: String) -> ProviderError {
+        ProviderError(
+            "auth_persist_failed",
+            "Codex refresh safety guard is unreadable or corrupted (\(reason)). Repair or remove codex-refresh-guard.json before refreshing."
+        )
+    }
+
+    static func capacityExceededError() -> ProviderError {
+        ProviderError(
+            "auth_persist_failed",
+            "Codex refresh safety guard reached its history limit for this account. Sign in again with a fresh credential to reconnect and recover this account."
+        )
+    }
+
+    static func unpersistedStopCapacityExceededError() -> ProviderError {
+        ProviderError(
+            "auth_persist_failed",
+            "Codex refresh safety guard reached its limit of \(maxUnpersistedStopsPerIdentity) unresolved auth stops for this account. Replace or sign in again on an existing failed auth file before refreshing another source."
+        )
+    }
+
+    static func matchUnpersistedStop(
+        _ stop: UnpersistedStopRecord,
+        credentialPath: String?,
+        currentData: Data? = nil,
+        burnedEntry: Entry? = nil,
+        guardDocument: Document? = nil,
+        allowPendingVerifiedRecoveryPassThrough: Bool = false
+    ) -> UnpersistedStopMatch {
+        switch consumedFileChangeStatus(
+            path: stop.consumedPath,
+            expectedFingerprint: stop.consumedTokenFingerprint,
+            burnedEntry: burnedEntry,
+            guardDocument: guardDocument
+        ) {
+        case .confirmedAdmissible:
+            return .consumedFileChanged
+        case .pendingVerifiedRecovery:
+            if allowPendingVerifiedRecoveryPassThrough {
+                return .distinctCredentialChanged
+            }
+        case .unchangedOrInadmissible:
+            break
+        }
+        guard let credentialPath else {
+            return .matched
+        }
+        if AccountCredentialStore.normalizedAuthFilePath(credentialPath)
+            == AccountCredentialStore.normalizedAuthFilePath(stop.consumedPath) {
+            return .matched
+        }
+        let expandedCredentialPath = NSString(string: credentialPath).expandingTildeInPath
+        let dataToCheck = currentData ?? FileManager.default.contents(atPath: expandedCredentialPath)
+        guard let dataToCheck,
+              let selection = CodexCredentialPolicy.resolveEffectiveAuthSelection(from: dataToCheck) else {
+            return .distinctCredentialChanged
+        }
+        if CodexCredentialPolicy.selectionMatchesFingerprint(
+            selection,
+            rawData: dataToCheck,
+            expectedFingerprint: stop.consumedTokenFingerprint
+        ) || stop.credentialTokenFingerprints.contains(where: {
+            CodexCredentialPolicy.selectionMatchesFingerprint(
+                selection,
+                rawData: dataToCheck,
+                expectedFingerprint: $0
+            )
+        }) {
+            return .matched
+        }
+        return .distinctCredentialChanged
+    }
+
+    /// Waits for an already-existing cross-process auth refresh lock (`LOCK_SH`) without creating
+    /// any file or failing on read-only directories. Used only when a matching provisional guard is seen.
+    static func waitForExistingAuthLockIfPresent(
+        paths: [String],
+        homeDirectory: String,
+        timeoutSeconds: Double = 20
+    ) async throws {
+        let lockable = paths.filter { !CodexCredentialPolicy.isLegacyCPAArchivePath($0, homeDirectory: homeDirectory) }
+        guard !lockable.isEmpty else { return }
+        let native = "\(homeDirectory)/.codex/auth.json"
+        let nativePath = AccountCredentialStore.normalizedAuthFilePath(native)
+        let nativeIsShared = lockable.contains { AccountCredentialStore.normalizedAuthFilePath($0) == nativePath }
+        let bases = (nativeIsShared ? [native] : lockable).map {
+            URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+        }
+        guard let lockBase = bases.sorted().first else { return }
+        let lockPath = lockBase + ".lock"
+        let fd = Darwin.open(lockPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            _ = Darwin.close(fd)
+        }
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while true {
+            try Task.checkCancellation()
+            if flock(fd, LOCK_SH | LOCK_NB) == 0 {
+                return
+            }
+            guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
+                return
+            }
+            guard Date() < deadline else {
+                return
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    private static func isSymlink(path: String) -> Bool {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func readNoFollow(url: URL) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = Darwin.close(fd) }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if count == 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    static func load(homeDirectory: String) -> LoadResult {
+        let fileURL = guardFileURL(homeDirectory: homeDirectory)
+        let dirURL = fileURL.deletingLastPathComponent()
+        if isSymlink(path: dirURL.path) || isSymlink(path: fileURL.path) {
+            return .corrupted("symlink_guard_path")
+        }
+        var st = stat()
+        if Darwin.lstat(fileURL.path, &st) != 0 {
+            if errno == ENOENT || errno == ENOTDIR {
+                return .missing
+            }
+            return .corrupted("stat_error_\(errno)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return .corrupted("non_regular_guard_file")
+        }
+        do {
+            let data = try readNoFollow(url: fileURL)
+            let doc = try JSONDecoder().decode(Document.self, from: data)
+            guard doc.schemaVersion == 1 else {
+                return .corrupted("unsupported_schema_\(doc.schemaVersion)")
+            }
+            for entry in doc.entriesByIdentity.values {
+                if let archived = entry.archivedExactChains, !archived.isValid {
+                    return .corrupted("invalid_archived_chains")
+                }
+                if entry.overflowEvictedCount < 0 {
+                    return .corrupted("invalid_overflow_count")
+                }
+                if let filter = entry.overflowFilter, !filter.isValid {
+                    return .corrupted("invalid_overflow_filter")
+                }
+                if entry.overflowEvictedCount > 0 && entry.overflowFilter == nil {
+                    return .corrupted("missing_overflow_filter")
+                }
+                if let floor = entry.compactedIssuedAtFloor, !floor.isFinite || floor < 0 {
+                    return .corrupted("invalid_compacted_floor")
+                }
+            }
+            return .loaded(doc)
+        } catch {
+            return .corrupted("decode_or_read_failed")
+        }
+    }
+
+    private static func withGuardFileLock<T>(homeDirectory: String, _ body: (URL) throws -> T) throws -> T {
+        let fileURL = guardFileURL(homeDirectory: homeDirectory)
+        let dirURL = fileURL.deletingLastPathComponent()
+        if isSymlink(path: dirURL.path) || isSymlink(path: fileURL.path) {
+            throw ProviderError(
+                "auth_persist_failed",
+                "Codex refresh safety guard path is an unsafe symlink. Remove the symlink before refreshing."
+            )
+        }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dirURL.path) {
+            do {
+                try fm.createDirectory(
+                    at: dirURL,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                throw ProviderError(
+                    "auth_persist_failed",
+                    "Cannot create Codex refresh safety guard directory. Check Application Support/AIUsage permissions."
+                )
+            }
+        }
+        let lockPath = fileURL.path + ".lock"
+        if isSymlink(path: lockPath) {
+            throw ProviderError(
+                "auth_persist_failed",
+                "Codex refresh safety guard lock path is an unsafe symlink."
+            )
+        }
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else {
+            throw ProviderError(
+                "auth_persist_failed",
+                "Cannot open Codex refresh safety guard lock. Check Application Support/AIUsage permissions."
+            )
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            _ = Darwin.close(fd)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw ProviderError(
+                "auth_persist_failed",
+                "Cannot lock Codex refresh safety guard."
+            )
+        }
+        return try body(fileURL)
+    }
+
+    private static func writeDocument(_ doc: Document, to fileURL: URL, homeDirectory: String) throws {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(doc)
+            try CodexCredentialPolicy.writePrivateAuthData(data, to: fileURL, homeDirectory: homeDirectory)
+        } catch let error as ProviderError {
+            throw error
+        } catch {
+            throw ProviderError(
+                "auth_persist_failed",
+                "Cannot persist Codex refresh safety guard. Check Application Support/AIUsage permissions."
+            )
+        }
+    }
+
+    private static func compactOldestArchivedChains(of entry: inout Entry, count batchSize: Int) {
+        guard var archived = entry.archivedExactChains, archived.count > 0 else { return }
+        let popped = archived.popOldest(batchSize)
+        guard !popped.isEmpty else { return }
+        var filter = entry.overflowFilter ?? BurnedChainBloomFilter()
+        var maxIssuedAt = entry.compactedIssuedAtFloor ?? 0
+        for item in popped {
+            filter.insert(domain: BurnedChainBloomFilter.refreshDomain, digest16: item.rt16)
+            filter.insert(domain: BurnedChainBloomFilter.accessDomain, digest16: item.at16)
+            if item.issuedAt.isFinite && item.issuedAt > maxIssuedAt {
+                maxIssuedAt = item.issuedAt
+            }
+        }
+        entry.archivedExactChains = archived.count > 0 ? archived : nil
+        entry.overflowFilter = filter
+        entry.overflowEvictedCount += popped.count
+        if maxIssuedAt > 0 {
+            entry.compactedIssuedAtFloor = maxIssuedAt
+        }
+    }
+
+    private static func appendChain(_ chain: BurnedChainRecord, to entry: inout Entry) {
+        guard !entry.burnedChains.contains(chain) else { return }
+        let fallbackIssuedAt = max(1, floor(Date().timeIntervalSince1970) - 1)
+        entry.burnedChains.append(chain)
+        while entry.burnedChains.count > maxBurnedChainsPerIdentity {
+            let evicted = entry.burnedChains.removeFirst()
+            var archived = entry.archivedExactChains ?? ArchivedExactChainTable()
+            if archived.count >= maxArchivedExactChainsPerIdentity {
+                entry.archivedExactChains = archived
+                compactOldestArchivedChains(of: &entry, count: 1)
+                archived = entry.archivedExactChains ?? ArchivedExactChainTable()
+            }
+            archived.append(evicted, fallbackIssuedAt: fallbackIssuedAt)
+            entry.archivedExactChains = archived
+        }
+    }
+
+    /// Write-ahead guard committed atomically BEFORE dispatching an OAuth refresh POST.
+    /// Atomically verifies under the shared guard lock that the chain is not already in-flight,
+    /// burned, overflow-blocked, or stopped so unlinked multi-process copies cannot double-POST.
+    /// Fails closed if the guard file is corrupted, saturated, or cannot be persisted.
+    @discardableResult
+    static func recordInFlightDispatch(
+        homeDirectory: String,
+        identityKey: String,
+        lookupKeys: [String] = [],
+        chain: BurnedChainRecord,
+        consumedPath: String,
+        consumedTokenFingerprint: String,
+        credentialTokenFingerprints: Set<String>
+    ) throws -> DispatchRecordResult {
+        try withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            var doc: Document
+            switch load(homeDirectory: homeDirectory) {
+            case .missing:
+                doc = Document()
+            case .loaded(let existing):
+                doc = existing
+            case .corrupted(let reason):
+                throw corruptedError(reason: reason)
+            }
+            let refreshOpt = chain.refreshTokenDigest.isEmpty ? nil : chain.refreshTokenDigest
+            var effectiveLookupKeys = lookupKeys
+            if !effectiveLookupKeys.contains(identityKey) {
+                effectiveLookupKeys.insert(identityKey, at: 0)
+            }
+            for key in effectiveLookupKeys {
+                guard let existingEntry = doc.entriesByIdentity[key] else { continue }
+                if existingEntry.isCapacityExceeded {
+                    throw capacityExceededError()
+                }
+                if existingEntry.matchesExactBurned(
+                    accessDigest: chain.accessTokenDigest,
+                    refreshDigest: refreshOpt
+                ) {
+                    throw ProviderError(
+                        "refresh_token_reused",
+                        "Codex OAuth refresh token has already been used or is already being refreshed."
+                    )
+                }
+                if let refreshOpt,
+                   existingEntry.matchesOverflowFilter(accessDigest: nil, refreshDigest: refreshOpt) {
+                    throw ProviderError(
+                        "refresh_token_reused",
+                        "Codex OAuth refresh token matched rotated-token history and cannot be refreshed."
+                    )
+                }
+                if existingEntry.matchesCompactedFloor(accessIssuedAt: chain.accessTokenIssuedAt) {
+                    throw ProviderError(
+                        "refresh_token_reused",
+                        "Codex credential is older than compacted rotations and cannot be refreshed."
+                    )
+                }
+                if !existingEntry.isVerifiedRecovery(
+                    accessDigest: chain.accessTokenDigest,
+                    refreshDigest: refreshOpt
+                ) {
+                    if existingEntry.matchesOverflowFilter(accessDigest: chain.accessTokenDigest, refreshDigest: nil) {
+                        throw ProviderError(
+                            "refresh_token_reused",
+                            "Codex credential matched rotated-token history and cannot be refreshed."
+                        )
+                    }
+                }
+                if let stop = existingEntry.evaluateUnpersistedStops(credentialPath: consumedPath, guardDocument: doc).matched {
+                    throw ProviderError(stop.errorCode, stop.errorMessage)
+                }
+            }
+            // Exact refresh-token digest check across entries protects even unlinked files lacking
+            // identity claims (different `path:` keys) without affecting unrelated accounts/tokens.
+            if doc.matchesExactBurnedRefresh(refreshDigest: refreshOpt) {
+                throw ProviderError(
+                    "refresh_token_reused",
+                    "Codex OAuth refresh token has already been used or is already being refreshed."
+                )
+            }
+            var entry = doc.entriesByIdentity[identityKey] ?? Entry()
+            let wouldExceedExactCap = entry.burnedChains.count >= maxBurnedChainsPerIdentity
+                && entry.exactArchivedCount >= maxArchivedExactChainsPerIdentity
+            if wouldExceedExactCap {
+                entry.capacityExceeded = true
+                doc.entriesByIdentity[identityKey] = entry
+                try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+                throw capacityExceededError()
+            }
+            let beforePruneCount = entry.unpersistedStops.count
+            let entrySnapshot = entry
+            let docSnapshot = doc
+            entry.unpersistedStops.removeAll { stop in
+                isConfirmedConsumedFileChanged(
+                    path: stop.consumedPath,
+                    expectedFingerprint: stop.consumedTokenFingerprint,
+                    burnedEntry: entrySnapshot,
+                    guardDocument: docSnapshot
+                )
+            }
+            let hasExistingStopSlot = entry.unpersistedStops.contains {
+                sameStopKey($0, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint)
+            }
+            if !hasExistingStopSlot && entry.unpersistedStops.count >= maxUnpersistedStopsPerIdentity {
+                if entry.unpersistedStops.count != beforePruneCount {
+                    doc.entriesByIdentity[identityKey] = entry
+                    try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+                }
+                throw unpersistedStopCapacityExceededError()
+            }
+            let wasVerifiedRecovery = entry.isVerifiedRecovery(
+                accessDigest: chain.accessTokenDigest,
+                refreshDigest: refreshOpt
+            )
+            entry.verifiedRecoveryChains.removeAll {
+                (!chain.refreshTokenDigest.isEmpty && $0.refreshTokenDigest == chain.refreshTokenDigest)
+                    || $0.accessTokenDigest == chain.accessTokenDigest
+            }
+            appendChain(chain, to: &entry)
+            var postAppendDoc = doc
+            postAppendDoc.entriesByIdentity[identityKey] = entry
+            upsertUnpersistedStop(
+                consumedPath: consumedPath,
+                consumedTokenFingerprint: consumedTokenFingerprint,
+                credentialTokenFingerprints: credentialTokenFingerprints,
+                errorCode: "auth_persist_failed",
+                errorMessage: "Refreshed Codex credentials could not be confirmed or saved to disk. Fix auth file permissions or sign in again before refreshing.",
+                suppressCacheProjection: true,
+                preserveExistingStopMessage: false,
+                guardDocument: postAppendDoc,
+                into: &entry
+            )
+            doc.entriesByIdentity[identityKey] = entry
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+            return DispatchRecordResult(
+                wasPreviouslyBurned: false,
+                wasVerifiedRecovery: wasVerifiedRecovery
+            )
+        }
+    }
+
+    /// Rolls back a write-ahead guard ONLY after a definite pre-dispatch failure or definitive
+    /// non-rotation server rejection. Never erases chains that were already burned earlier.
+    static func rollbackInFlightDispatch(
+        homeDirectory: String,
+        identityKey: String,
+        chain: BurnedChainRecord,
+        consumedPath: String? = nil,
+        consumedTokenFingerprint: String,
+        wasPreviouslyBurned: Bool,
+        wasVerifiedRecovery: Bool = false
+    ) {
+        _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
+                  var entry = doc.entriesByIdentity[identityKey] else {
+                return
+            }
+            entry.unpersistedStops.removeAll {
+                matchesStopTarget($0, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint)
+            }
+            if !wasPreviouslyBurned {
+                entry.burnedChains.removeAll { $0 == chain }
+                let refreshHitsOverflow = !chain.refreshTokenDigest.isEmpty
+                    && entry.matchesOverflowFilter(accessDigest: nil, refreshDigest: chain.refreshTokenDigest)
+                let belowCompactedFloor = entry.matchesCompactedFloor(accessIssuedAt: chain.accessTokenIssuedAt)
+                if wasVerifiedRecovery
+                    && !refreshHitsOverflow
+                    && !belowCompactedFloor
+                    && !entry.verifiedRecoveryChains.contains(chain) {
+                    entry.verifiedRecoveryChains.append(chain)
+                    if entry.verifiedRecoveryChains.count > maxVerifiedRecoveryChainsPerIdentity {
+                        entry.verifiedRecoveryChains.removeFirst(
+                            entry.verifiedRecoveryChains.count - maxVerifiedRecoveryChainsPerIdentity
+                        )
+                    }
+                }
+            }
+            if entry.isEmpty {
+                doc.entriesByIdentity.removeValue(forKey: identityKey)
+            } else {
+                doc.entriesByIdentity[identityKey] = entry
+            }
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+        }
+    }
+
+    /// Clears the pending stop after an OAuth mint succeeded AND persisted to disk, while
+    /// retaining rotated refresh-token digests so stale copies can never replay them.
+    static func completePersistedRefresh(
+        homeDirectory: String,
+        identityKey: String,
+        chain: BurnedChainRecord,
+        didRotateRefreshToken: Bool,
+        wasPreviouslyBurned: Bool,
+        consumedPath: String? = nil,
+        consumedTokenFingerprint: String,
+        preservedVerifiedChain: BurnedChainRecord? = nil
+    ) {
+        _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
+                  var entry = doc.entriesByIdentity[identityKey] else {
+                return
+            }
+            entry.unpersistedStops.removeAll {
+                matchesStopTarget($0, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint)
+            }
+            if didRotateRefreshToken {
+                appendChain(chain, to: &entry)
+            } else if !wasPreviouslyBurned {
+                entry.burnedChains.removeAll { $0 == chain }
+                if let preservedVerifiedChain,
+                   !entry.matchesExactBurned(
+                       accessDigest: preservedVerifiedChain.accessTokenDigest,
+                       refreshDigest: preservedVerifiedChain.refreshTokenDigest.isEmpty ? nil : preservedVerifiedChain.refreshTokenDigest
+                   ),
+                   (preservedVerifiedChain.refreshTokenDigest.isEmpty
+                       || !entry.matchesOverflowFilter(accessDigest: nil, refreshDigest: preservedVerifiedChain.refreshTokenDigest)),
+                   !entry.matchesCompactedFloor(accessIssuedAt: preservedVerifiedChain.accessTokenIssuedAt),
+                   !entry.verifiedRecoveryChains.contains(preservedVerifiedChain) {
+                    entry.verifiedRecoveryChains.append(preservedVerifiedChain)
+                    if entry.verifiedRecoveryChains.count > maxVerifiedRecoveryChainsPerIdentity {
+                        entry.verifiedRecoveryChains.removeFirst(
+                            entry.verifiedRecoveryChains.count - maxVerifiedRecoveryChainsPerIdentity
+                        )
+                    }
+                }
+            }
+            if entry.isEmpty {
+                doc.entriesByIdentity.removeValue(forKey: identityKey)
+            } else {
+                doc.entriesByIdentity[identityKey] = entry
+            }
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+        }
+    }
+
+    static func updateUnpersistedStop(
+        homeDirectory: String,
+        identityKey: String,
+        consumedPath: String,
+        consumedTokenFingerprint: String,
+        credentialTokenFingerprints: Set<String>,
+        burnedChain: BurnedChainRecord?,
+        errorCode: String,
+        errorMessage: String,
+        suppressCacheProjection: Bool,
+        preserveExistingStopMessage: Bool = false
+    ) {
+        _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            var doc: Document
+            switch load(homeDirectory: homeDirectory) {
+            case .missing:
+                doc = Document()
+            case .loaded(let existing):
+                doc = existing
+            case .corrupted:
+                return
+            }
+            var entry = doc.entriesByIdentity[identityKey] ?? Entry()
+            if let burnedChain {
+                entry.verifiedRecoveryChains.removeAll {
+                    $0.refreshTokenDigest == burnedChain.refreshTokenDigest
+                        || $0.accessTokenDigest == burnedChain.accessTokenDigest
+                }
+                appendChain(burnedChain, to: &entry)
+            }
+            var docSnapshot = doc
+            docSnapshot.entriesByIdentity[identityKey] = entry
+            upsertUnpersistedStop(
+                consumedPath: consumedPath,
+                consumedTokenFingerprint: consumedTokenFingerprint,
+                credentialTokenFingerprints: credentialTokenFingerprints,
+                errorCode: errorCode,
+                errorMessage: errorMessage,
+                suppressCacheProjection: suppressCacheProjection,
+                preserveExistingStopMessage: preserveExistingStopMessage,
+                guardDocument: docSnapshot,
+                into: &entry
+            )
+            doc.entriesByIdentity[identityKey] = entry
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+        }
+    }
+
+    static func clearUnpersistedStop(
+        homeDirectory: String,
+        identityKey: String,
+        consumedPath: String? = nil,
+        consumedTokenFingerprint: String? = nil,
+        requireConfirmedConsumedChange: Bool = true
+    ) {
+        _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
+                  var entry = doc.entriesByIdentity[identityKey],
+                  !entry.unpersistedStops.isEmpty else {
+                return
+            }
+            let beforeCount = entry.unpersistedStops.count
+            let entrySnapshot = entry
+            let docSnapshot = doc
+            entry.unpersistedStops.removeAll { stop in
+                guard matchesStopTarget(stop, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint) else {
+                    return false
+                }
+                if requireConfirmedConsumedChange {
+                    return isConfirmedConsumedFileChanged(
+                        path: stop.consumedPath,
+                        expectedFingerprint: stop.consumedTokenFingerprint,
+                        burnedEntry: entrySnapshot,
+                        guardDocument: docSnapshot
+                    )
+                }
+                return true
+            }
+            guard entry.unpersistedStops.count != beforeCount else { return }
+            if entry.isEmpty {
+                doc.entriesByIdentity.removeValue(forKey: identityKey)
+            } else {
+                doc.entriesByIdentity[identityKey] = entry
+            }
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+        }
+    }
+
+    static func clearUnpersistedStopIfConsumedChanged(homeDirectory: String, identityKey: String) {
+        _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
+                  var entry = doc.entriesByIdentity[identityKey],
+                  !entry.unpersistedStops.isEmpty else {
+                return
+            }
+            let beforeCount = entry.unpersistedStops.count
+            let entrySnapshot = entry
+            let docSnapshot = doc
+            entry.unpersistedStops.removeAll { stop in
+                isConfirmedConsumedFileChanged(
+                    path: stop.consumedPath,
+                    expectedFingerprint: stop.consumedTokenFingerprint,
+                    burnedEntry: entrySnapshot,
+                    guardDocument: docSnapshot
+                )
+            }
+            guard entry.unpersistedStops.count != beforeCount else { return }
+            if entry.isEmpty {
+                doc.entriesByIdentity.removeValue(forKey: identityKey)
+            } else {
+                doc.entriesByIdentity[identityKey] = entry
+            }
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+        }
+    }
+
+    static func clearSuppressCacheProjection(
+        homeDirectory: String,
+        identityKey: String,
+        consumedPath: String? = nil,
+        consumedTokenFingerprint: String? = nil
+    ) {
+        _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
+                  var entry = doc.entriesByIdentity[identityKey],
+                  !entry.unpersistedStops.isEmpty else {
+                return
+            }
+            var mutated = false
+            for idx in entry.unpersistedStops.indices {
+                if entry.unpersistedStops[idx].suppressCacheProjection,
+                   matchesStopTarget(
+                       entry.unpersistedStops[idx],
+                       consumedPath: consumedPath,
+                       consumedTokenFingerprint: consumedTokenFingerprint
+                   ) {
+                    entry.unpersistedStops[idx].suppressCacheProjection = false
+                    mutated = true
+                }
+            }
+            guard mutated else { return }
+            doc.entriesByIdentity[identityKey] = entry
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+        }
+    }
+
+    /// Commits a live-verified fresh credential after `GET 200 OK` (0 OAuth POST), compacting oldest
+    /// archived exact chains into the bounded 2 KB overflow Bloom filter + monotonic `compactedIssuedAtFloor`
+    /// if saturated so future rotations succeed without ever discarding old burned-chain protection.
+    /// Re-evaluates ALL applicable scopes atomically under one lock before mutating, compacting,
+    /// committing `verifiedRecoveryChains`, or pruning confirmed-admissible stops.
+    static func completeVerifiedRecovery(
+        homeDirectory: String,
+        identityKey: String,
+        verifiedChain: BurnedChainRecord
+    ) throws {
+        try completeVerifiedRecoveryCore(
+            homeDirectory: homeDirectory,
+            applicableIdentityKeys: [identityKey],
+            explicitTargetKey: identityKey,
+            credentialPath: nil,
+            currentData: nil,
+            allowAccessOverflowRecovery: true,
+            verifiedChain: verifiedChain
+        )
+    }
+
+    static func completeVerifiedRecovery(
+        homeDirectory: String,
+        applicableIdentityKeys: [String],
+        credentialPath: String? = nil,
+        currentData: Data? = nil,
+        allowAccessOverflowRecovery: Bool = true,
+        verifiedChain: BurnedChainRecord
+    ) throws {
+        try completeVerifiedRecoveryCore(
+            homeDirectory: homeDirectory,
+            applicableIdentityKeys: applicableIdentityKeys,
+            explicitTargetKey: nil,
+            credentialPath: credentialPath,
+            currentData: currentData,
+            allowAccessOverflowRecovery: allowAccessOverflowRecovery,
+            verifiedChain: verifiedChain
+        )
+    }
+
+    private static func completeVerifiedRecoveryCore(
+        homeDirectory: String,
+        applicableIdentityKeys: [String],
+        explicitTargetKey: String?,
+        credentialPath: String?,
+        currentData: Data?,
+        allowAccessOverflowRecovery: Bool,
+        verifiedChain: BurnedChainRecord
+    ) throws {
+        var orderedKeys: [String] = []
+        for key in applicableIdentityKeys where !key.isEmpty && !orderedKeys.contains(key) {
+            orderedKeys.append(key)
+        }
+        guard !orderedKeys.isEmpty else { return }
+        try withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            switch load(homeDirectory: homeDirectory) {
+            case .missing:
+                return
+            case .corrupted(let reason):
+                throw corruptedError(reason: reason)
+            case .loaded(var doc):
+                let refreshOpt = verifiedChain.refreshTokenDigest.isEmpty ? nil : verifiedChain.refreshTokenDigest
+                if doc.matchesExactBurnedRefresh(refreshDigest: refreshOpt) {
+                    throw ProviderError("refresh_token_reused", "Codex credential has already been rotated.")
+                }
+                var applicableEntries: [(key: String, entry: Entry)] = []
+                for key in orderedKeys {
+                    if let entry = doc.entriesByIdentity[key] {
+                        applicableEntries.append((key, entry))
+                    }
+                }
+                guard !applicableEntries.isEmpty else { return }
+
+                // Pass 1: pre-compaction hard admissibility across ALL applicable scopes on freshly-loaded locked `doc`.
+                for (_, entry) in applicableEntries {
+                    if entry.matchesExactBurned(
+                        accessDigest: verifiedChain.accessTokenDigest,
+                        refreshDigest: refreshOpt
+                    ) {
+                        throw ProviderError("refresh_token_reused", "Codex credential has already been rotated.")
+                    }
+                    if let refreshOpt,
+                       entry.matchesOverflowFilter(accessDigest: nil, refreshDigest: refreshOpt) {
+                        throw ProviderError(
+                            "refresh_token_reused",
+                            "The Codex refresh token matched rotated-token history and cannot be verified by read-only reconnect. Sign in again to generate a fresh credential."
+                        )
+                    }
+                    if entry.matchesCompactedFloor(accessIssuedAt: verifiedChain.accessTokenIssuedAt) {
+                        throw ProviderError(
+                            "refresh_token_reused",
+                            "This Codex auth file is older than previously compacted rotations and cannot be reconnected."
+                        )
+                    }
+                    if !allowAccessOverflowRecovery,
+                       entry.matchesOverflowFilter(accessDigest: verifiedChain.accessTokenDigest, refreshDigest: nil),
+                       !entry.isVerifiedRecovery(accessDigest: verifiedChain.accessTokenDigest, refreshDigest: refreshOpt) {
+                        throw ProviderError(
+                            "refresh_token_reused",
+                            "The Codex credential matched rotated-token history and requires reconnect verification."
+                        )
+                    }
+                    if let credentialPath,
+                       let stop = entry.evaluateUnpersistedStops(
+                           credentialPath: credentialPath,
+                           currentData: currentData,
+                           guardDocument: doc,
+                           allowPendingVerifiedRecoveryPassThrough: true
+                       ).matched {
+                        throw ProviderError(stop.errorCode, stop.errorMessage)
+                    }
+                }
+
+                // Classify scopes solely from locked `doc` so clean scopes are neither compacted nor polluted.
+                var needsCompaction = Array(repeating: false, count: applicableEntries.count)
+                var needsVerifiedCommit = Array(repeating: false, count: applicableEntries.count)
+                for idx in applicableEntries.indices {
+                    let (key, entry) = applicableEntries[idx]
+                    let isExplicit = (explicitTargetKey != nil && key == explicitTargetKey)
+                    let shouldCompact = entry.isCapacityExceeded
+                        || (isExplicit && entry.exactArchivedCount >= maxArchivedExactChainsPerIdentity)
+                    let hitsAccessOverflow = allowAccessOverflowRecovery
+                        && entry.matchesOverflowFilter(accessDigest: verifiedChain.accessTokenDigest, refreshDigest: nil)
+                    needsCompaction[idx] = shouldCompact
+                    needsVerifiedCommit[idx] = isExplicit || shouldCompact || hitsAccessOverflow
+                }
+
+                // Pass 2: compact ONLY scopes needing compaction.
+                var didCompact = false
+                for idx in applicableEntries.indices where needsCompaction[idx] {
+                    compactOldestArchivedChains(of: &applicableEntries[idx].entry, count: compactionBatchSize)
+                    applicableEntries[idx].entry.capacityExceeded = false
+                    let postCompactionEntry = applicableEntries[idx].entry
+                    applicableEntries[idx].entry.verifiedRecoveryChains.removeAll { rec in
+                        postCompactionEntry.matchesCompactedFloor(accessIssuedAt: rec.accessTokenIssuedAt)
+                            || (!rec.refreshTokenDigest.isEmpty
+                                && postCompactionEntry.matchesOverflowFilter(accessDigest: nil, refreshDigest: rec.refreshTokenDigest))
+                    }
+                    didCompact = true
+                }
+
+                // Pass 3: post-compaction validation across ALL applicable scopes; persist compaction only on failure.
+                for (_, entry) in applicableEntries {
+                    let refreshHitsOverflowAfterCompaction = refreshOpt.map {
+                        entry.matchesOverflowFilter(accessDigest: nil, refreshDigest: $0)
+                    } ?? false
+                    let hitsCompactedFloorAfterCompaction = entry.matchesCompactedFloor(
+                        accessIssuedAt: verifiedChain.accessTokenIssuedAt
+                    )
+                    let accessHitsOverflowAfterCompaction = !allowAccessOverflowRecovery
+                        && entry.matchesOverflowFilter(accessDigest: verifiedChain.accessTokenDigest, refreshDigest: nil)
+                        && !entry.isVerifiedRecovery(accessDigest: verifiedChain.accessTokenDigest, refreshDigest: refreshOpt)
+                    if refreshHitsOverflowAfterCompaction
+                        || hitsCompactedFloorAfterCompaction
+                        || accessHitsOverflowAfterCompaction {
+                        if didCompact {
+                            for idx in applicableEntries.indices where needsCompaction[idx] {
+                                doc.entriesByIdentity[applicableEntries[idx].key] = applicableEntries[idx].entry
+                            }
+                            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+                        }
+                        let message: String
+                        if refreshHitsOverflowAfterCompaction {
+                            message = "The Codex refresh token matched rotated-token history after guard compaction and cannot be used safely. Sign in again to generate a fresh credential."
+                        } else if hitsCompactedFloorAfterCompaction {
+                            message = "This Codex auth file is older than newly compacted rotations and cannot be reconnected. Sign in again to generate a fresh credential."
+                        } else {
+                            message = "The Codex credential matched rotated-token history after guard compaction and requires reconnect verification."
+                        }
+                        throw ProviderError("refresh_token_reused", message)
+                    }
+                }
+
+                // Pass 4: all applicable scopes passed; commit verifiedRecoveryChains FIRST, then prune confirmed stops.
+                var didMutateDoc = didCompact
+                for idx in applicableEntries.indices {
+                    if needsVerifiedCommit[idx],
+                       !applicableEntries[idx].entry.verifiedRecoveryChains.contains(verifiedChain) {
+                        applicableEntries[idx].entry.verifiedRecoveryChains.append(verifiedChain)
+                        if applicableEntries[idx].entry.verifiedRecoveryChains.count > maxVerifiedRecoveryChainsPerIdentity {
+                            applicableEntries[idx].entry.verifiedRecoveryChains.removeFirst(
+                                applicableEntries[idx].entry.verifiedRecoveryChains.count - maxVerifiedRecoveryChainsPerIdentity
+                            )
+                        }
+                        didMutateDoc = true
+                    }
+                    if needsCompaction[idx] || needsVerifiedCommit[idx] {
+                        doc.entriesByIdentity[applicableEntries[idx].key] = applicableEntries[idx].entry
+                    }
+                }
+                let finalDocSnapshot = doc
+                for cleanupKey in orderedKeys {
+                    guard var cleanupEntry = doc.entriesByIdentity[cleanupKey],
+                          !cleanupEntry.unpersistedStops.isEmpty else {
+                        continue
+                    }
+                    let beforeCount = cleanupEntry.unpersistedStops.count
+                    let cleanupEntrySnapshot = cleanupEntry
+                    cleanupEntry.unpersistedStops.removeAll { stop in
+                        isConfirmedConsumedFileChanged(
+                            path: stop.consumedPath,
+                            expectedFingerprint: stop.consumedTokenFingerprint,
+                            burnedEntry: cleanupEntrySnapshot,
+                            guardDocument: finalDocSnapshot
+                        )
+                    }
+                    if cleanupEntry.unpersistedStops.count != beforeCount {
+                        didMutateDoc = true
+                        if cleanupEntry.isEmpty {
+                            doc.entriesByIdentity.removeValue(forKey: cleanupKey)
+                        } else {
+                            doc.entriesByIdentity[cleanupKey] = cleanupEntry
+                        }
+                    }
+                }
+                if didMutateDoc {
+                    try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+                }
+            }
+        }
     }
 }

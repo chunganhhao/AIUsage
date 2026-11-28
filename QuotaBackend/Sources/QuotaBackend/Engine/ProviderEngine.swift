@@ -29,6 +29,11 @@ public actor ProviderEngine {
         let localOnly: Bool
     }
 
+    private struct NativeCodexFlightOutcome: Sendable {
+        let result: ProviderResult?
+        let provenance: CredentialWriteRecorder.DecisiveProvenance?
+    }
+
     private struct AntigravityTrickleRecord: Sendable {
         var lastCheckedAt: Date
         var backoffUntil: Date?
@@ -36,23 +41,47 @@ public actor ProviderEngine {
         var version: Int
     }
 
+    private struct CodexBackoffRecord: Sendable {
+        var backoffUntil: Date?
+        var isTerminalStop: Bool = false
+        var result: ProviderResult
+        var version: Int
+        var credentialTokenFingerprint: String? = nil
+        var consumedPath: String? = nil
+        var consumedTokenFingerprint: String? = nil
+        var suppressCacheProjection: Bool = false
+    }
+
     private static let antigravityAccountCooldownSeconds: TimeInterval = 15 * 60
     private static let antigravityRemoteMinSpacingSeconds: TimeInterval = 3 * 60
     private static let antigravityErrorBackoffSeconds: TimeInterval = 30 * 60
+    private static let codexErrorBackoffSeconds: TimeInterval = 30 * 60
     private static let antigravityPermanentStopCodes: Set<String> = [
         "tos_violation", "account_disabled", "unsupported_client"
     ]
+    private static let codexPermanentStopCodes: Set<String> = [
+        "tos_violation", "account_disabled"
+    ]
+    private static let codexBackoffCodes: Set<String> = [
+        "forbidden", "rate_limited"
+    ]
 
     private static let terminalErrorCodes: Set<String> = [
-        "tos_violation", "unsupported_client", "account_disabled", "forbidden", "rate_limited", "invalid_proxy", "local_only_unavailable"
+        "tos_violation", "unsupported_client", "account_disabled", "forbidden", "rate_limited", "invalid_proxy", "local_only_unavailable", "auth_persist_failed"
     ]
 
     private var credentialFlights: [CredentialFlightKey: SingleFlight<ProviderResult>] = [:]
+    private var nativeCodexFlights: [String: SingleFlight<NativeCodexFlightOutcome>] = [:]
+    private var nativeCodexLaneTails: [String: Task<NativeCodexFlightOutcome, Never>] = [:]
     private var credentialLaneTails: [String: Task<ProviderResult, Never>] = [:]
     private var recentCredentials: [String: (Date, ProviderResult, Int)] = [:]
     private var lastCredentialResults: [String: (ProviderResult, Int)] = [:]
     private var lastNativeCodexResults: [String: ProviderResult] = [:]
     private var antigravityTrickleByKey: [String: AntigravityTrickleRecord] = [:]
+    private var codexBackoffByKey: [String: CodexBackoffRecord] = [:]
+    private var codexNativeBackoffByKey: [String: CodexBackoffRecord] = [:]
+    private var codexBurnedRefreshChainsByKey: [String: Set<CredentialWriteRecorder.BurnedRefreshChain>] = [:]
+    private var codexNativeBurnedRefreshChainsByKey: [String: Set<CredentialWriteRecorder.BurnedRefreshChain>] = [:]
     private var lastAntigravityRemoteCheckAt: Date?
     private var antigravityRemoteSlotInFlight = false
     private var cachedProviders: [String: (Date, [ProviderResult])] = [:]
@@ -267,6 +296,9 @@ public actor ProviderEngine {
             lastCredentialResults.removeValue(forKey: key)
             if normalizedProvider == "antigravity" {
                 antigravityTrickleByKey.removeValue(forKey: key)
+            } else if normalizedProvider == "codex" {
+                codexBackoffByKey.removeValue(forKey: key)
+                codexBurnedRefreshChainsByKey.removeValue(forKey: key)
             }
         }
 
@@ -297,7 +329,7 @@ public actor ProviderEngine {
         }
 
         if normalizedProvider == "codex" {
-            lastNativeCodexResults = lastNativeCodexResults.filter { _, result in
+            let shouldKeepNativeResult: (ProviderResult) -> Bool = { result in
                 if storageKeys.contains(QuotaSnapshotStore.identity(from: result).storageKey) {
                     return false
                 }
@@ -311,6 +343,20 @@ public actor ProviderEngine {
                     }
                 }
                 return true
+            }
+            let purgedNativeKeys = Set(
+                codexNativeBackoffByKey.compactMap { shouldKeepNativeResult($0.value.result) ? nil : $0.key }
+                + lastNativeCodexResults.compactMap { shouldKeepNativeResult($0.value) ? nil : $0.key }
+            )
+            codexNativeBackoffByKey = codexNativeBackoffByKey.filter { _, record in
+                shouldKeepNativeResult(record.result)
+            }
+            lastNativeCodexResults = lastNativeCodexResults.filter { _, result in
+                shouldKeepNativeResult(result)
+            }
+            for purgedKey in purgedNativeKeys {
+                codexNativeBurnedRefreshChainsByKey.removeValue(forKey: purgedKey)
+                nativeCodexLaneTails.removeValue(forKey: purgedKey)
             }
         }
 
@@ -428,31 +474,54 @@ public actor ProviderEngine {
             }
         }
 
+        let codexHome = provider.id == "codex" ? codexHomeDirectory(for: provider) : nil
         for credential in currentCredentials {
             let key = "\(provider.id):\(credential.id)"
             let version = credentialVersion(for: credential)
             if let suspension = localSuspensionFailure(provider: provider, credential: credential) {
                 if projectedById[suspension.id] == nil { orderedIds.append(suspension.id) }
                 projectedById[suspension.id] = suspension
+            } else if provider.id == "codex",
+                      let stop = codexBackoffShortCircuit(
+                          provider: provider,
+                          key: key,
+                          identityKey: resolvedCodexNativeKey(for: credential),
+                          credential: credential,
+                          version: version,
+                          respectCodexBackoff: false,
+                          codexHomeDirectory: codexHome,
+                          terminalOnly: true
+                      ) {
+                if projectedById[stop.id] == nil { orderedIds.append(stop.id) }
+                projectedById[stop.id] = stop
             } else if let preserved = preservedCredentialResult(key: key, version: version, useRecentResults: true) {
                 if projectedById[preserved.id] == nil { orderedIds.append(preserved.id) }
                 projectedById[preserved.id] = preserved
             }
         }
 
-        if provider.id == "codex" {
-            let codexHome = codexHomeDirectory(for: provider)
+        if provider.id == "codex", let codexHome {
             let allCodexCredentials = credentialStore.loadCredentials(for: "codex")
             if let activeIdentity = CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHome),
                let activeKey = activeIdentity.nativeKey,
                !isCodexNativeKeyExcluded(activeKey),
                !allCodexCredentials.contains(where: {
                    CodexQuotaPollingPolicy.credentialMatchesActiveIdentity($0, activeIdentity: activeIdentity) && isCredentialExcluded($0)
-               }),
-               let nativeResult = lastNativeCodexResults[activeKey],
-               !orderedIds.contains(where: { codexResultsShareIdentity(projectedById[$0]!, nativeResult) }) {
-                projectedById[nativeResult.id] = nativeResult
-                orderedIds.append(nativeResult.id)
+               }) {
+                let nativePath = CodexQuotaPollingPolicy.nativeAuthFileURL(homeDirectory: codexHome).path
+                if let persistedStop = persistedNativeCodexCacheProjectionStop(
+                    provider: provider,
+                    codexHome: codexHome,
+                    nativePath: nativePath,
+                    activeKey: activeKey
+                ), !orderedIds.contains(where: { codexResultsShareIdentity(projectedById[$0]!, persistedStop) }) {
+                    projectedById[persistedStop.id] = persistedStop
+                    orderedIds.append(persistedStop.id)
+                } else if let nativeResult = lastNativeCodexResults[activeKey],
+                          !orderedIds.contains(where: { codexResultsShareIdentity(projectedById[$0]!, nativeResult) }) {
+                    projectedById[nativeResult.id] = nativeResult
+                    orderedIds.append(nativeResult.id)
+                }
             }
         }
 
@@ -577,9 +646,30 @@ public actor ProviderEngine {
                 for credential in matchingAll where !isCredentialExcluded(credential) {
                     let key = "codex:\(credential.id)"
                     let version = credentialVersion(for: credential)
+                    if let stop = codexBackoffShortCircuit(
+                        provider: provider,
+                        key: key,
+                        identityKey: activeKey,
+                        credential: credential,
+                        version: version,
+                        respectCodexBackoff: false,
+                        codexHomeDirectory: codexHome,
+                        terminalOnly: true
+                    ) {
+                        return stop
+                    }
                     if let preserved = preservedCredentialResult(key: key, version: version, useRecentResults: true) {
                         return preserved
                     }
+                }
+                let nativePath = CodexQuotaPollingPolicy.nativeAuthFileURL(homeDirectory: codexHome).path
+                if let persistedStop = persistedNativeCodexCacheProjectionStop(
+                    provider: provider,
+                    codexHome: codexHome,
+                    nativePath: nativePath,
+                    activeKey: activeKey
+                ) {
+                    return persistedStop
                 }
                 if let nativeResult = lastNativeCodexResults[activeKey] {
                     return nativeResult
@@ -711,7 +801,9 @@ public actor ProviderEngine {
                 forceAntigravityLocalOnly: forceAntigravityLocalOnly
             )
             if provider.id == "antigravity", backgroundAutomatic || limitAntigravityPool {
-                recordCachedProjection(providerId: provider.id, results: resolvedCredentialResults)
+                if !Task.isCancelled {
+                    recordCachedProjection(providerId: provider.id, results: resolvedCredentialResults)
+                }
                 return resolvedCredentialResults
             }
             if isCodexActiveOnly {
@@ -719,7 +811,9 @@ public actor ProviderEngine {
                     provider: provider,
                     credentialBackedResults: resolvedCredentialResults
                 )
-                recordCachedProjection(providerId: provider.id, results: merged)
+                if !Task.isCancelled {
+                    recordCachedProjection(providerId: provider.id, results: merged)
+                }
                 return merged
             }
             let credentialIdentityKeys = Set(
@@ -750,7 +844,9 @@ public actor ProviderEngine {
                 provider: provider,
                 credentialBackedResults: []
             )
-            recordCachedProjection(providerId: provider.id, results: results)
+            if !Task.isCancelled {
+                recordCachedProjection(providerId: provider.id, results: results)
+            }
             return results
         }
 
@@ -877,23 +973,354 @@ public actor ProviderEngine {
             return credentialBackedResults
         }
 
-        guard let codex = provider as? CodexProvider,
-              let fetchResult = await codex.fetchNativeActiveAccount(expectedNativeKey: activeKey),
-              CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHome)?.nativeKey == activeKey,
-              !isCodexNativeKeyExcluded(activeKey) else {
+        let nativePath = CodexQuotaPollingPolicy.nativeAuthFileURL(homeDirectory: codexHome).path
+        guard let codex = provider as? CodexProvider else {
             return credentialBackedResults
         }
 
-        let liveResult = providerResult(from: fetchResult, provider: provider)
-        if liveResult.ok {
-            lastNativeCodexResults[activeKey] = liveResult
-            _ = snapshotStore?.save(result: liveResult, credential: nil)
+        for _ in 0..<4 {
+            guard !Task.isCancelled else { return credentialBackedResults }
+            if let existing = nativeCodexFlights[activeKey], existing.isCancelledResult {
+                _ = await existing.completionTask.value
+                continue
+            } else if nativeCodexFlights[activeKey] == nil, let tail = nativeCodexLaneTails[activeKey] {
+                _ = await tail.value
+                guard !Task.isCancelled else { return credentialBackedResults }
+            }
+            if nativeCodexFlights[activeKey] == nil,
+               credentialFlights.keys.contains(where: { $0.key.hasPrefix("codex:") }),
+               let credTail = credentialLaneTails["codex"] {
+                _ = await credTail.value
+                continue
+            }
+            guard CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHome)?.nativeKey == activeKey,
+                  !isCodexNativeKeyExcluded(activeKey),
+                  let preData = FileManager.default.contents(atPath: nativePath) else {
+                return credentialBackedResults
+            }
+
+            let nativeVersion = credentialVersion(credentialPath: nativePath, contents: preData)
+            if let record = codexNativeBackoffByKey[activeKey] {
+                if matchesCodexBackoff(
+                    record,
+                    credentialPath: nativePath,
+                    version: nativeVersion,
+                    identityKey: activeKey,
+                    codexHomeDirectory: codexHome
+                ) {
+                    if record.isTerminalStop {
+                        if record.suppressCacheProjection {
+                            codexNativeBackoffByKey[activeKey]?.suppressCacheProjection = false
+                        }
+                        if let guardKey = codexGuardKey(identityKey: activeKey, credentialPath: nativePath) {
+                            CodexRefreshGuardStore.clearSuppressCacheProjection(
+                                homeDirectory: codexHome,
+                                identityKey: guardKey,
+                                consumedPath: record.consumedPath,
+                                consumedTokenFingerprint: record.consumedTokenFingerprint
+                            )
+                        }
+                        return mergeResults(
+                            automatic: [record.result],
+                            credentialBacked: credentialBackedResults,
+                            provider: provider
+                        )
+                    }
+                    if let until = record.backoffUntil, nowProvider() < until {
+                        let fallback = (lastNativeCodexResults[activeKey]?.ok == true ? lastNativeCodexResults[activeKey] : nil) ?? record.result
+                        return mergeResults(
+                            automatic: [fallback],
+                            credentialBacked: credentialBackedResults,
+                            provider: provider
+                        )
+                    }
+                } else {
+                    codexNativeBackoffByKey.removeValue(forKey: activeKey)
+                }
+            }
+
+            if nativeCodexFlights[activeKey] == nil,
+               let persistedNativeStop = persistedNativeCodexLiveStop(
+                provider: provider,
+                codexHome: codexHome,
+                nativePath: nativePath,
+                activeKey: activeKey
+            ) {
+                return mergeResults(
+                    automatic: [persistedNativeStop],
+                    credentialBacked: credentialBackedResults,
+                    provider: provider
+                )
+            }
+
+            let nativeWriteRecorder = CredentialWriteRecorder(
+                burnedRefreshChains: codexBurnedRefreshChains(
+                    key: nil,
+                    identityKey: activeKey,
+                    credentialPath: nativePath,
+                    codexHomeDirectory: codexHome
+                )
+            )
+            let flightAndOutcome: (SingleFlight<NativeCodexFlightOutcome>?, NativeCodexFlightOutcome)
+            switch reserveFlight(
+                in: &nativeCodexFlights,
+                key: activeKey,
+                work: {
+                    guard !Task.isCancelled else {
+                        return NativeCodexFlightOutcome(result: nil, provenance: nil)
+                    }
+                    guard let fetchResult = await CredentialWriteRecorder.$current.withValue(nativeWriteRecorder, operation: {
+                        await codex.fetchNativeActiveAccount(expectedNativeKey: activeKey)
+                    }) else {
+                        let provenance = nativeWriteRecorder.decisiveProvenance(for: nativePath) ?? .fileBytes(preData)
+                        return NativeCodexFlightOutcome(result: nil, provenance: provenance)
+                    }
+                    let provenance = nativeWriteRecorder.decisiveProvenance(for: nativePath) ?? .fileBytes(preData)
+                    guard CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHome)?.nativeKey == activeKey,
+                          await !self.isCodexNativeKeyExcluded(activeKey) else {
+                        return NativeCodexFlightOutcome(result: nil, provenance: provenance)
+                    }
+                    let rawResult = await self.providerResult(from: fetchResult, provider: provider)
+                    let result: ProviderResult
+                    if case .unpersistedMint(let consumed?, _, _) = provenance,
+                       rawResult.ok || rawResult.summary?.errorCode == "timeout",
+                       Self.sameCodexTokenMaterial(FileManager.default.contents(atPath: nativePath), consumed) {
+                        result = Self.unpersistedAuthResult(from: rawResult)
+                    } else {
+                        result = rawResult
+                    }
+                    return NativeCodexFlightOutcome(result: result, provenance: provenance)
+                },
+                onCreate: { self.nativeCodexLaneTails[activeKey] = $0.completionTask },
+                onFinish: { finished, outcome in
+                    await self.completeNativeCodexFlight(
+                        provider: provider,
+                        activeKey: activeKey,
+                        codexHome: codexHome,
+                        nativePath: nativePath,
+                        unpersistedMint: nativeWriteRecorder.unpersistedMint(ifNotPersistedTo: nativePath),
+                        burnedRefreshChains: nativeWriteRecorder.recordedBurnedRefreshChains,
+                        flight: finished,
+                        outcome: outcome
+                    )
+                }
+            ) {
+            case .completed(let outcome):
+                flightAndOutcome = (nil, outcome)
+            case .wait(let flight, let waiterID):
+                let waited = await flight.wait(waiterID: waiterID) {
+                    NativeCodexFlightOutcome(result: nil, provenance: nil)
+                }
+                flightAndOutcome = (flight, waited)
+            }
+            guard !Task.isCancelled else { return credentialBackedResults }
+            let (flight, outcome) = flightAndOutcome
+            let wasCancelled = flight?.isCancelledResult ?? false
+            // Reuse result when disk matches decisive bytes or when an unpersisted OAuth mint
+            // left the consumed auth file's tokens unchanged (fail closed instead of re-POSTing OAuth).
+            let currentDiskData = FileManager.default.contents(atPath: nativePath)
+            let matchesDisk: Bool
+            switch outcome.provenance {
+            case .fileBytes(let expected):
+                matchesDisk = (currentDiskData == expected)
+            case .unpersistedMint(let consumed, _, _):
+                matchesDisk = Self.sameCodexTokenMaterial(currentDiskData, consumed)
+            case nil:
+                matchesDisk = false
+            }
+            if wasCancelled || !matchesDisk {
+                if let flight, nativeCodexFlights[activeKey] === flight {
+                    nativeCodexFlights[activeKey] = nil
+                }
+                continue
+            }
+            guard let liveResult = outcome.result else {
+                return credentialBackedResults
+            }
+            return mergeResults(
+                automatic: [liveResult],
+                credentialBacked: credentialBackedResults,
+                provider: provider
+            )
         }
-        return mergeResults(
-            automatic: [liveResult],
-            credentialBacked: credentialBackedResults,
-            provider: provider
-        )
+        return credentialBackedResults
+    }
+
+    private func completeNativeCodexFlight(
+        provider: any ProviderFetcher,
+        activeKey: String,
+        codexHome: String,
+        nativePath: String,
+        unpersistedMint: (path: String, consumedDiskData: Data?, burnedChain: CredentialWriteRecorder.BurnedRefreshChain?, identityKey: String?)? = nil,
+        burnedRefreshChains: Set<CredentialWriteRecorder.RecordedBurnedChain> = [],
+        flight: SingleFlight<NativeCodexFlightOutcome>,
+        outcome: NativeCodexFlightOutcome
+    ) {
+        if nativeCodexFlights[activeKey] === flight {
+            nativeCodexFlights[activeKey] = nil
+        }
+        // Always commit confirmed OAuth replay protection even if callers cancelled or switched away;
+        // quota publication remains strictly gated on a non-cancelled matching result below.
+        for entry in burnedRefreshChains {
+            let targetKey = entry.identityKey ?? activeKey
+            codexNativeBurnedRefreshChainsByKey[targetKey, default: []].insert(entry.chain)
+        }
+        if let unpersistedMint,
+           let consumedDiskData = unpersistedMint.consumedDiskData,
+           Self.sameCodexTokenMaterial(FileManager.default.contents(atPath: unpersistedMint.path), consumedDiskData) {
+            let targetIdentityKey = unpersistedMint.identityKey ?? activeKey
+            if let burnedChain = unpersistedMint.burnedChain {
+                codexNativeBurnedRefreshChainsByKey[targetIdentityKey, default: []].insert(burnedChain)
+            }
+            let canPublishQuota = !flight.isCancelledResult
+                && outcome.result != nil
+                && CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHome)?.nativeKey == targetIdentityKey
+                && !isCodexNativeKeyExcluded(targetIdentityKey)
+            if !canPublishQuota {
+                let consumedTokenFP = CodexCredentialPolicy.credentialTokenFingerprint(data: consumedDiskData)
+                let existing = codexNativeBackoffByKey[targetIdentityKey]
+                let hasPublishedStop = existing?.isTerminalStop == true
+                    && existing?.suppressCacheProjection == false
+                    && existing?.consumedTokenFingerprint == consumedTokenFP
+                if !hasPublishedStop {
+                    let consumedVersion = credentialVersion(credentialPath: unpersistedMint.path, contents: consumedDiskData)
+                    let failureResult = unpersistedNativeAuthFailureResult(
+                        provider: provider,
+                        nativePath: unpersistedMint.path,
+                        identityKey: targetIdentityKey
+                    )
+                    codexNativeBackoffByKey[targetIdentityKey] = CodexBackoffRecord(
+                        backoffUntil: nil,
+                        isTerminalStop: true,
+                        result: failureResult,
+                        version: consumedVersion,
+                        credentialTokenFingerprint: consumedTokenFP,
+                        consumedPath: unpersistedMint.path,
+                        consumedTokenFingerprint: consumedTokenFP,
+                        suppressCacheProjection: true
+                    )
+                    if let consumedTokenFP,
+                       let guardKey = codexGuardKey(identityKey: targetIdentityKey, credentialPath: unpersistedMint.path) {
+                        let burnedRecord = unpersistedMint.burnedChain.map {
+                            CodexRefreshGuardStore.BurnedChainRecord(
+                                refreshTokenDigest: $0.refreshTokenDigest,
+                                accessTokenDigest: $0.accessTokenDigest
+                            )
+                        }
+                        CodexRefreshGuardStore.updateUnpersistedStop(
+                            homeDirectory: codexHome,
+                            identityKey: guardKey,
+                            consumedPath: unpersistedMint.path,
+                            consumedTokenFingerprint: consumedTokenFP,
+                            credentialTokenFingerprints: [consumedTokenFP],
+                            burnedChain: burnedRecord,
+                            errorCode: "auth_persist_failed",
+                            errorMessage: failureResult.error ?? "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing.",
+                            suppressCacheProjection: true,
+                            preserveExistingStopMessage: true
+                        )
+                    }
+                }
+                return
+            }
+        }
+        guard !flight.isCancelledResult,
+              let liveResult = outcome.result,
+              CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHome)?.nativeKey == activeKey,
+              !isCodexNativeKeyExcluded(activeKey),
+              let currentDiskData = FileManager.default.contents(atPath: nativePath) else {
+            return
+        }
+        switch outcome.provenance {
+        case .fileBytes(let expectedDiskData) where currentDiskData == expectedDiskData:
+            let storedNativeVersion = credentialVersion(credentialPath: nativePath, contents: expectedDiskData)
+            if liveResult.ok {
+                codexNativeBackoffByKey.removeValue(forKey: activeKey)
+                if let guardKey = codexGuardKey(identityKey: activeKey, credentialPath: nativePath) {
+                    CodexRefreshGuardStore.clearUnpersistedStopIfConsumedChanged(
+                        homeDirectory: codexHome,
+                        identityKey: guardKey
+                    )
+                }
+                lastNativeCodexResults[activeKey] = liveResult
+                _ = snapshotStore?.save(result: liveResult, credential: nil)
+            } else if let errorCode = liveResult.summary?.errorCode {
+                let now = nowProvider()
+                if Self.codexPermanentStopCodes.contains(errorCode) {
+                    codexNativeBackoffByKey[activeKey] = CodexBackoffRecord(
+                        backoffUntil: nil,
+                        isTerminalStop: true,
+                        result: liveResult,
+                        version: storedNativeVersion
+                    )
+                    lastNativeCodexResults[activeKey] = liveResult
+                } else if Self.codexBackoffCodes.contains(errorCode) {
+                    let cooldown = Self.codexBackoffDuration(for: liveResult)
+                    codexNativeBackoffByKey[activeKey] = CodexBackoffRecord(
+                        backoffUntil: now.addingTimeInterval(cooldown),
+                        isTerminalStop: false,
+                        result: liveResult,
+                        version: storedNativeVersion
+                    )
+                    if lastNativeCodexResults[activeKey]?.ok == false {
+                        lastNativeCodexResults.removeValue(forKey: activeKey)
+                    }
+                }
+            }
+        case .unpersistedMint(let consumedDiskData?, let burnedChain, _)
+            where Self.sameCodexTokenMaterial(currentDiskData, consumedDiskData):
+            // Persist failed while the consumed auth file's tokens stayed unchanged on disk:
+            // fail closed on this token fingerprint so metadata-only edits or follow-up polls
+            // never re-POST the burned refresh chain, while clearing on genuine new credentials.
+            if let burnedChain {
+                codexNativeBurnedRefreshChainsByKey[activeKey, default: []].insert(burnedChain)
+            }
+            let consumedVersion = credentialVersion(credentialPath: nativePath, contents: consumedDiskData)
+            let resolvedNativePath = URL(fileURLWithPath: NSString(string: nativePath).expandingTildeInPath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            let consumedTokenFP = CodexCredentialPolicy.credentialTokenFingerprint(data: consumedDiskData)
+            codexNativeBackoffByKey[activeKey] = CodexBackoffRecord(
+                backoffUntil: nil,
+                isTerminalStop: true,
+                result: liveResult,
+                version: consumedVersion,
+                credentialTokenFingerprint: consumedTokenFP,
+                consumedPath: resolvedNativePath,
+                consumedTokenFingerprint: consumedTokenFP
+            )
+            if let consumedTokenFP,
+               let guardKey = codexGuardKey(identityKey: activeKey, credentialPath: resolvedNativePath) {
+                let burnedRecord = burnedChain.map {
+                    CodexRefreshGuardStore.BurnedChainRecord(
+                        refreshTokenDigest: $0.refreshTokenDigest,
+                        accessTokenDigest: $0.accessTokenDigest
+                    )
+                }
+                CodexRefreshGuardStore.updateUnpersistedStop(
+                    homeDirectory: codexHome,
+                    identityKey: guardKey,
+                    consumedPath: resolvedNativePath,
+                    consumedTokenFingerprint: consumedTokenFP,
+                    credentialTokenFingerprints: [consumedTokenFP],
+                    burnedChain: burnedRecord,
+                    errorCode: liveResult.summary?.errorCode ?? "auth_persist_failed",
+                    errorMessage: liveResult.error
+                        ?? liveResult.summary?.headline.secondary
+                        ?? "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing.",
+                    suppressCacheProjection: false
+                )
+            }
+            if liveResult.summary?.errorCode == "auth_persist_failed"
+                || Self.codexPermanentStopCodes.contains(liveResult.summary?.errorCode ?? "") {
+                lastNativeCodexResults[activeKey] = liveResult
+            } else if lastNativeCodexResults[activeKey]?.ok == false {
+                lastNativeCodexResults.removeValue(forKey: activeKey)
+            }
+        default:
+            return
+        }
     }
 
     private func credentialVersion(credentialPath: String, contents: Data?) -> Int {
@@ -1116,9 +1543,11 @@ public actor ProviderEngine {
                             credentialProvider: credentialProvider,
                             credential: activeCredential,
                             useRecentResults: useRecentResults,
+                            respectCodexBackoff: true,
                             expectedCodexNativeKey: activeKey,
                             codexHomeDirectory: codexHome
                         )
+                        guard !Task.isCancelled else { break }
                         // Drop stale response if ~/.codex/auth.json switched away mid-flight.
                         if CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHome)?.nativeKey != activeKey {
                             if isCredentialEligibleForDispatch(providerId: provider.id, credential: activeCredential),
@@ -1328,12 +1757,18 @@ public actor ProviderEngine {
         credential: AccountCredential,
         useRecentResults: Bool = false,
         localOnly: Bool = false,
+        respectCodexBackoff: Bool = false,
         expectedCodexNativeKey: String? = nil,
         codexHomeDirectory: String? = nil
     ) async -> ProviderResult {
         let key = "\(provider.id):\(credential.id)"
-        let version = credentialVersion(for: credential)
+        let preCredentialData = credential.authMethod == .authFile
+            ? FileManager.default.contents(atPath: NSString(string: credential.credential).expandingTildeInPath)
+            : nil
+        let version = credentialVersion(credentialPath: credential.credential, contents: preCredentialData)
         let flightKey = CredentialFlightKey(key: key, version: version, localOnly: localOnly)
+        let codexIdentityKey = provider.id == "codex" ? resolvedCodexNativeKey(for: credential) : nil
+        let effectiveCodexHome = codexHomeDirectory ?? (provider.id == "codex" ? self.codexHomeDirectory(for: provider) : nil)
         guard isCredentialEligibleForDispatch(providerId: provider.id, credential: credential) else {
             return credentialFailure(
                 provider: provider,
@@ -1342,18 +1777,54 @@ public actor ProviderEngine {
             )
         }
         if let terminal = recentCredentials[key], terminal.2 == version, terminal.1.summary?.errorCode == "tos_violation" { return terminal.1 }
+        let hasActiveCodexFlight = provider.id == "codex" && (
+            credentialFlights.keys.contains(where: { $0.key.hasPrefix("codex:") })
+                || !nativeCodexFlights.isEmpty
+        )
+        if provider.id == "codex",
+           let shortCircuit = codexBackoffShortCircuit(
+               provider: provider,
+               key: key,
+               identityKey: codexIdentityKey,
+               credential: credential,
+               version: version,
+               respectCodexBackoff: respectCodexBackoff,
+               codexHomeDirectory: effectiveCodexHome,
+               includePersistedGuard: !hasActiveCodexFlight
+           ) {
+            return shortCircuit
+        }
         if let suspensionFailure = localSuspensionFailure(provider: provider, credential: credential) { return suspensionFailure }
         if useRecentResults, let recent = recentCredentials[key], recent.2 == version, nowProvider().timeIntervalSince(recent.0) < 90 { return recent.1 }
         let cancelledFallback = credentialFailure(provider: provider, credential: credential, error: CancellationError())
         guard !Task.isCancelled else { return cancelledFallback }
         let sensitive = (provider.id == "antigravity" && !localOnly) || provider.id == "codex"
         let previous = sensitive ? credentialLaneTails[provider.id] : nil
+        let activeNativeFlight = provider.id == "codex"
+            ? (codexIdentityKey ?? expectedCodexNativeKey).flatMap { nativeCodexFlights[$0]?.completionTask ?? nativeCodexLaneTails[$0] }
+            : nil
         let writeRecorder = CredentialWriteRecorder()
         switch reserveFlight(
             in: &credentialFlights, key: flightKey,
             work: {
+                if let activeNativeFlight {
+                    _ = await activeNativeFlight.value
+                }
                 if let previous {
                     _ = await previous.value
+                    guard !Task.isCancelled else { return cancelledFallback }
+                    if provider.id == "codex",
+                       case .shortCircuit(let cached) = await self.evaluateCodexDispatch(
+                           provider: provider,
+                           key: key,
+                           credential: credential,
+                           respectCodexBackoff: respectCodexBackoff,
+                           useRecentResults: useRecentResults,
+                           codexHomeDirectory: effectiveCodexHome
+                       ) {
+                        writeRecorder.markShortCircuited()
+                        return cached
+                    }
                     do { try await Task.sleep(for: .milliseconds(Int.random(in: 800...2500))) }
                     catch { return await self.credentialFailure(provider: provider, credential: credential, error: error) }
                 }
@@ -1379,7 +1850,26 @@ public actor ProviderEngine {
                         )
                     }
                 }
-                return await CredentialWriteRecorder.$current.withValue(writeRecorder) {
+                if provider.id == "codex" {
+                    switch await self.evaluateCodexDispatch(
+                        provider: provider,
+                        key: key,
+                        credential: credential,
+                        respectCodexBackoff: respectCodexBackoff,
+                        useRecentResults: useRecentResults,
+                        codexHomeDirectory: effectiveCodexHome
+                    ) {
+                    case .shortCircuit(let cached):
+                        writeRecorder.markShortCircuited()
+                        return cached
+                    case .proceed(let burnedChains, let currentCredentialData):
+                        writeRecorder.configureDispatch(
+                            burnedRefreshChains: burnedChains,
+                            preCredentialData: currentCredentialData
+                        )
+                    }
+                }
+                let rawResult = await CredentialWriteRecorder.$current.withValue(writeRecorder) {
                     await self.performFetchWithCredential(
                         provider: provider,
                         credentialProvider: credentialProvider,
@@ -1387,18 +1877,33 @@ public actor ProviderEngine {
                         localOnly: localOnly
                     )
                 }
+                if provider.id == "codex",
+                   credential.authMethod == .authFile,
+                   rawResult.ok || rawResult.summary?.errorCode == "timeout",
+                   let unpersisted = writeRecorder.unpersistedMint(ifNotPersistedTo: credential.credential),
+                   let consumed = unpersisted.consumedDiskData,
+                   Self.sameCodexTokenMaterial(FileManager.default.contents(atPath: unpersisted.path), consumed) {
+                    return Self.unpersistedAuthResult(from: rawResult)
+                }
+                return rawResult
             },
-            onCreate: { if sensitive { self.credentialLaneTails[provider.id] = $0.task } },
+            onCreate: { if sensitive { self.credentialLaneTails[provider.id] = $0.completionTask } },
             onFinish: { finished, result in
                 await self.completeCredentialFlight(
+                    provider: provider,
                     key: key,
                     flightKey: flightKey,
                     providerId: provider.id,
                     credential: credential,
                     preVersion: version,
+                    preCredentialData: writeRecorder.resolvedPreCredentialData(fallback: preCredentialData),
+                    wasShortCircuited: writeRecorder.wasShortCircuited,
+                    provenance: writeRecorder.decisiveProvenance(for: credential.credential),
+                    unpersistedMint: writeRecorder.unpersistedMint(ifNotPersistedTo: credential.credential),
+                    burnedRefreshChains: writeRecorder.recordedBurnedRefreshChains,
                     writtenData: writeRecorder.data(for: credential.credential),
                     expectedCodexNativeKey: expectedCodexNativeKey,
-                    codexHomeDirectory: codexHomeDirectory,
+                    codexHomeDirectory: effectiveCodexHome,
                     flight: finished,
                     result: result
                 )
@@ -1430,12 +1935,644 @@ public actor ProviderEngine {
         )
     }
 
+    private static func codexBackoffDuration(for result: ProviderResult) -> TimeInterval {
+        let message = result.error ?? result.summary?.headline.secondary ?? ""
+        if let range = message.range(of: #"retry after (\d+)s"#, options: .regularExpression) {
+            let digits = message[range].filter(\.isNumber)
+            if let seconds = Double(digits), seconds.isFinite, seconds > 0 {
+                return min(max(seconds, 60), 3600)
+            }
+        }
+        return codexErrorBackoffSeconds
+    }
+
+    private static func unpersistedAuthResult(
+        from result: ProviderResult,
+        message: String? = nil
+    ) -> ProviderResult {
+        let effectiveMessage = message
+            ?? "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing."
+        var updatedSummary = result.summary
+        if var summary = updatedSummary {
+            summary.status = "error"
+            summary.statusLabel = "Auth Save Failed"
+            summary.errorCode = "auth_persist_failed"
+            summary.headline = HeadlineInfo(
+                eyebrow: summary.headline.eyebrow,
+                primary: summary.headline.primary,
+                secondary: effectiveMessage,
+                supporting: summary.headline.supporting
+            )
+            summary.spotlight = effectiveMessage
+            updatedSummary = summary
+        }
+        return ProviderResult(
+            id: result.id,
+            providerId: result.providerId,
+            accountId: result.resultAccountId,
+            ok: false,
+            usage: result.usage,
+            summary: updatedSummary,
+            error: effectiveMessage
+        )
+    }
+
+    private static func sameCodexTokenMaterial(_ lhs: Data?, _ rhs: Data?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        if lhs == rhs { return true }
+        guard let lhsFP = CodexCredentialPolicy.credentialTokenFingerprint(data: lhs),
+              let rhsFP = CodexCredentialPolicy.credentialTokenFingerprint(data: rhs) else {
+            return false
+        }
+        return lhsFP == rhsFP
+    }
+
+    private func isCodexConsumedFileChanged(
+        path: String,
+        expectedFingerprint: String,
+        identityKey: String?,
+        codexHomeDirectory: String?
+    ) -> Bool {
+        var guardDoc: CodexRefreshGuardStore.Document?
+        var burnedEntry: CodexRefreshGuardStore.Entry?
+        if let codexHomeDirectory {
+            switch CodexRefreshGuardStore.load(homeDirectory: codexHomeDirectory) {
+            case .corrupted:
+                return false
+            case .missing:
+                break
+            case .loaded(let doc):
+                guardDoc = doc
+                for guardKey in CodexRefreshGuardStore.lookupKeys(identityKey: identityKey, credentialPath: path) {
+                    if let entry = doc.entriesByIdentity[guardKey] {
+                        burnedEntry = entry
+                        break
+                    }
+                }
+            }
+        }
+        return CodexRefreshGuardStore.isConfirmedConsumedFileChanged(
+            path: path,
+            expectedFingerprint: expectedFingerprint,
+            burnedEntry: burnedEntry,
+            guardDocument: guardDoc
+        )
+    }
+
+    private func matchesCodexBackoff(
+        _ record: CodexBackoffRecord,
+        credentialPath: String?,
+        version: Int,
+        identityKey: String? = nil,
+        codexHomeDirectory: String? = nil
+    ) -> Bool {
+        if let consumedPath = record.consumedPath,
+           let expectedConsumedFP = record.consumedTokenFingerprint {
+            if isCodexConsumedFileChanged(
+                path: consumedPath,
+                expectedFingerprint: expectedConsumedFP,
+                identityKey: identityKey,
+                codexHomeDirectory: codexHomeDirectory
+            ) {
+                return false
+            }
+            guard let credentialPath else {
+                return true
+            }
+            if AccountCredentialStore.normalizedAuthFilePath(credentialPath)
+                == AccountCredentialStore.normalizedAuthFilePath(consumedPath) {
+                return true
+            }
+            guard let expectedCredentialFP = record.credentialTokenFingerprint else {
+                return record.version == version
+            }
+            let expandedCredentialPath = NSString(string: credentialPath).expandingTildeInPath
+            let currentData = FileManager.default.contents(atPath: expandedCredentialPath)
+            return CodexCredentialPolicy.credentialDataMatchesFingerprint(
+                currentData,
+                expectedFingerprint: expectedCredentialFP
+            ) || CodexCredentialPolicy.credentialDataMatchesFingerprint(
+                currentData,
+                expectedFingerprint: expectedConsumedFP
+            )
+        }
+        return record.version == version
+    }
+
+    private enum CodexDispatchDecision: Sendable {
+        case shortCircuit(ProviderResult)
+        case proceed(burnedRefreshChains: Set<CredentialWriteRecorder.BurnedRefreshChain>, currentCredentialData: Data?)
+    }
+
+    private func resolvedCodexNativeKey(for credential: AccountCredential) -> String? {
+        CodexQuotaPollingPolicy.credentialIdentity(for: credential)?.nativeKey
+    }
+
+    private func projectedCodexBackoffResult(
+        _ result: ProviderResult,
+        for credential: AccountCredential
+    ) -> ProviderResult {
+        let uniqueId = "codex:cred:\(credential.id)"
+        guard result.id != uniqueId else { return result }
+        var updatedSummary = result.summary
+        if var summary = updatedSummary {
+            summary.id = uniqueId
+            summary.sourceFilePath = credentialSourceFilePath(for: credential)
+            updatedSummary = summary
+        }
+        return ProviderResult(
+            id: uniqueId,
+            providerId: result.providerId,
+            accountId: result.resultAccountId,
+            ok: result.ok,
+            usage: result.usage,
+            summary: updatedSummary,
+            error: result.error
+        )
+    }
+
+    private func codexGuardKey(identityKey: String?, credentialPath: String?) -> String? {
+        if let identityKey, !identityKey.isEmpty { return identityKey }
+        if let credentialPath, !credentialPath.isEmpty {
+            return "path:\(AccountCredentialStore.normalizedAuthFilePath(credentialPath))"
+        }
+        return nil
+    }
+
+    private func persistedCodexStopResult(
+        provider: any ProviderFetcher,
+        credential: AccountCredential,
+        code: String,
+        message: String
+    ) -> ProviderResult {
+        let base = credentialFailure(
+            provider: provider,
+            credential: credential,
+            error: ProviderError(code, message)
+        )
+        if code == "auth_persist_failed" {
+            return Self.unpersistedAuthResult(from: base, message: message)
+        }
+        return base
+    }
+
+    private func persistedNativeCodexStopResult(
+        provider: any ProviderFetcher,
+        nativePath: String,
+        identityKey: String,
+        code: String,
+        message: String
+    ) -> ProviderResult {
+        let normalized = AccountCredentialStore.normalizedAuthFilePath(nativePath)
+        let nativeId = "codex:auto:\(identityKey):path:\(normalized)"
+        var summary = UsageNormalizer.errorSummary(
+            provider: provider,
+            error: ProviderError(code, message)
+        )
+        summary.id = nativeId
+        summary.sourceFilePath = nativePath
+        let base = ProviderResult(
+            id: nativeId,
+            providerId: provider.id,
+            accountId: identityKey,
+            ok: false,
+            usage: nil,
+            summary: summary,
+            error: message
+        )
+        if code == "auth_persist_failed" {
+            return Self.unpersistedAuthResult(from: base, message: message)
+        }
+        return base
+    }
+
+    private func persistedNativeCodexCacheProjectionStop(
+        provider: any ProviderFetcher,
+        codexHome: String,
+        nativePath: String,
+        activeKey: String
+    ) -> ProviderResult? {
+        guard case .loaded(let doc) = CodexRefreshGuardStore.load(homeDirectory: codexHome) else {
+            return nil
+        }
+        let lookupKeys = CodexRefreshGuardStore.lookupKeys(identityKey: activeKey, credentialPath: nativePath)
+        for guardKey in lookupKeys {
+            guard let entry = doc.entriesByIdentity[guardKey] else { continue }
+            let stopEval = entry.evaluateUnpersistedStops(
+                credentialPath: nativePath,
+                requirePublishedForCacheProjection: true,
+                guardDocument: doc
+            )
+            for staleStop in stopEval.staleStops {
+                CodexRefreshGuardStore.clearUnpersistedStop(
+                    homeDirectory: codexHome,
+                    identityKey: guardKey,
+                    consumedPath: staleStop.consumedPath,
+                    consumedTokenFingerprint: staleStop.consumedTokenFingerprint
+                )
+            }
+            if let stop = stopEval.matched,
+               stop.errorCode == "auth_persist_failed" || Self.codexPermanentStopCodes.contains(stop.errorCode) {
+                return persistedNativeCodexStopResult(
+                    provider: provider,
+                    nativePath: nativePath,
+                    identityKey: activeKey,
+                    code: stop.errorCode,
+                    message: stop.errorMessage
+                )
+            }
+        }
+        return nil
+    }
+
+    private func persistedNativeCodexLiveStop(
+        provider: any ProviderFetcher,
+        codexHome: String,
+        nativePath: String,
+        activeKey: String
+    ) -> ProviderResult? {
+        switch CodexRefreshGuardStore.load(homeDirectory: codexHome) {
+        case .corrupted(let reason):
+            let err = CodexRefreshGuardStore.corruptedError(reason: reason)
+            return persistedNativeCodexStopResult(
+                provider: provider,
+                nativePath: nativePath,
+                identityKey: activeKey,
+                code: err.code,
+                message: err.message
+            )
+        case .missing:
+            return nil
+        case .loaded(let doc):
+            let lookupKeys = CodexRefreshGuardStore.lookupKeys(identityKey: activeKey, credentialPath: nativePath)
+            for guardKey in lookupKeys {
+                guard let entry = doc.entriesByIdentity[guardKey] else { continue }
+                let canRecover = entry.isCapacityExceeded
+                    && CodexProvider.canAttemptSaturatedReadOnlyRecovery(
+                        atPath: nativePath,
+                        entry: entry,
+                        homeDirectory: codexHome
+                    )
+                if entry.isCapacityExceeded && !canRecover {
+                    let err = CodexRefreshGuardStore.capacityExceededError()
+                    return persistedNativeCodexStopResult(
+                        provider: provider,
+                        nativePath: nativePath,
+                        identityKey: activeKey,
+                        code: err.code,
+                        message: err.message
+                    )
+                }
+                let stopEval = entry.evaluateUnpersistedStops(
+                    credentialPath: nativePath,
+                    guardDocument: doc,
+                    allowPendingVerifiedRecoveryPassThrough: canRecover
+                )
+                if !canRecover {
+                    for staleStop in stopEval.staleStops {
+                        CodexRefreshGuardStore.clearUnpersistedStop(
+                            homeDirectory: codexHome,
+                            identityKey: guardKey,
+                            consumedPath: staleStop.consumedPath,
+                            consumedTokenFingerprint: staleStop.consumedTokenFingerprint
+                        )
+                    }
+                }
+                if let stop = stopEval.matched {
+                    if stop.suppressCacheProjection {
+                        CodexRefreshGuardStore.clearSuppressCacheProjection(
+                            homeDirectory: codexHome,
+                            identityKey: guardKey,
+                            consumedPath: stop.consumedPath,
+                            consumedTokenFingerprint: stop.consumedTokenFingerprint
+                        )
+                    }
+                    return persistedNativeCodexStopResult(
+                        provider: provider,
+                        nativePath: nativePath,
+                        identityKey: activeKey,
+                        code: stop.errorCode,
+                        message: stop.errorMessage
+                    )
+                }
+            }
+            return nil
+        }
+    }
+
+    private func codexBurnedRefreshChains(
+        key: String?,
+        identityKey: String?,
+        credentialPath: String? = nil,
+        codexHomeDirectory: String? = nil
+    ) -> Set<CredentialWriteRecorder.BurnedRefreshChain> {
+        var chains = key.flatMap { codexBurnedRefreshChainsByKey[$0] } ?? []
+        if let identityKey, let nativeChains = codexNativeBurnedRefreshChainsByKey[identityKey] {
+            chains.formUnion(nativeChains)
+        }
+        if let codexHomeDirectory,
+           case .loaded(let doc) = CodexRefreshGuardStore.load(homeDirectory: codexHomeDirectory) {
+            let lookupKeys = [
+                codexGuardKey(identityKey: identityKey, credentialPath: nil),
+                codexGuardKey(identityKey: nil, credentialPath: credentialPath)
+            ].compactMap { $0 }
+            for guardKey in lookupKeys {
+                if let entry = doc.entriesByIdentity[guardKey] {
+                    for chain in entry.burnedChains {
+                        chains.insert(
+                            CredentialWriteRecorder.BurnedRefreshChain(
+                                refreshTokenDigest: chain.refreshTokenDigest,
+                                accessTokenDigest: chain.accessTokenDigest
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return chains
+    }
+
+    private func codexBackoffShortCircuit(
+        provider: any ProviderFetcher,
+        key: String,
+        identityKey: String?,
+        credential: AccountCredential,
+        version: Int,
+        respectCodexBackoff: Bool,
+        codexHomeDirectory: String? = nil,
+        terminalOnly: Bool = false,
+        includePersistedGuard: Bool = true
+    ) -> ProviderResult? {
+        let credentialPath = credential.authMethod == .authFile ? credential.credential : nil
+        if let backoff = codexBackoffByKey[key] {
+            if matchesCodexBackoff(
+                backoff,
+                credentialPath: credentialPath,
+                version: version,
+                identityKey: identityKey,
+                codexHomeDirectory: codexHomeDirectory
+            ) {
+                if backoff.isTerminalStop {
+                    if terminalOnly && backoff.suppressCacheProjection {
+                        // Safety-only guard from a cancelled flight must not publish into read-only cache projections.
+                    } else {
+                        if !terminalOnly && backoff.suppressCacheProjection {
+                            codexBackoffByKey[key]?.suppressCacheProjection = false
+                            if let codexHomeDirectory,
+                               let guardKey = codexGuardKey(identityKey: identityKey, credentialPath: backoff.consumedPath ?? credentialPath) {
+                                CodexRefreshGuardStore.clearSuppressCacheProjection(
+                                    homeDirectory: codexHomeDirectory,
+                                    identityKey: guardKey,
+                                    consumedPath: backoff.consumedPath,
+                                    consumedTokenFingerprint: backoff.consumedTokenFingerprint
+                                )
+                            }
+                        }
+                        return backoff.result
+                    }
+                } else if !terminalOnly, respectCodexBackoff, let until = backoff.backoffUntil, nowProvider() < until {
+                    if let preserved = preservedCredentialResult(key: key, version: version, useRecentResults: true) {
+                        return preserved
+                    }
+                    return backoff.result
+                }
+            } else {
+                codexBackoffByKey.removeValue(forKey: key)
+            }
+        }
+        if let identityKey, let nativeBackoff = codexNativeBackoffByKey[identityKey] {
+            if matchesCodexBackoff(
+                nativeBackoff,
+                credentialPath: credentialPath,
+                version: version,
+                identityKey: identityKey,
+                codexHomeDirectory: codexHomeDirectory
+            ) {
+                let projected = projectedCodexBackoffResult(nativeBackoff.result, for: credential)
+                if nativeBackoff.isTerminalStop {
+                    if terminalOnly && nativeBackoff.suppressCacheProjection {
+                        // Safety-only guard from a cancelled flight must not publish into read-only cache projections.
+                    } else {
+                        if !terminalOnly && nativeBackoff.suppressCacheProjection {
+                            codexNativeBackoffByKey[identityKey]?.suppressCacheProjection = false
+                            if let codexHomeDirectory {
+                                CodexRefreshGuardStore.clearSuppressCacheProjection(
+                                    homeDirectory: codexHomeDirectory,
+                                    identityKey: identityKey,
+                                    consumedPath: nativeBackoff.consumedPath,
+                                    consumedTokenFingerprint: nativeBackoff.consumedTokenFingerprint
+                                )
+                            }
+                        }
+                        return projected
+                    }
+                } else if !terminalOnly, respectCodexBackoff, let until = nativeBackoff.backoffUntil, nowProvider() < until {
+                    if let preserved = preservedCredentialResult(key: key, version: version, useRecentResults: true) {
+                        return preserved
+                    }
+                    return projected
+                }
+            } else if let consumedPath = nativeBackoff.consumedPath,
+                      let expectedConsumedFP = nativeBackoff.consumedTokenFingerprint,
+                      isCodexConsumedFileChanged(
+                          path: consumedPath,
+                          expectedFingerprint: expectedConsumedFP,
+                          identityKey: identityKey,
+                          codexHomeDirectory: codexHomeDirectory
+                      ) {
+                codexNativeBackoffByKey.removeValue(forKey: identityKey)
+            }
+        }
+        if includePersistedGuard, let codexHomeDirectory {
+            switch CodexRefreshGuardStore.load(homeDirectory: codexHomeDirectory) {
+            case .corrupted(let reason):
+                if !terminalOnly {
+                    let err = CodexRefreshGuardStore.corruptedError(reason: reason)
+                    return persistedCodexStopResult(
+                        provider: provider,
+                        credential: credential,
+                        code: err.code,
+                        message: err.message
+                    )
+                }
+            case .missing:
+                break
+            case .loaded(let doc):
+                let lookupKeys = CodexRefreshGuardStore.lookupKeys(identityKey: identityKey, credentialPath: credentialPath)
+                for guardKey in lookupKeys {
+                    guard let entry = doc.entriesByIdentity[guardKey] else { continue }
+                    let canRecover = !terminalOnly && entry.isCapacityExceeded && (credentialPath.map {
+                        CodexProvider.canAttemptSaturatedReadOnlyRecovery(
+                            atPath: $0,
+                            entry: entry,
+                            homeDirectory: codexHomeDirectory
+                        )
+                    } ?? false)
+                    if !terminalOnly && entry.isCapacityExceeded && !canRecover {
+                        let err = CodexRefreshGuardStore.capacityExceededError()
+                        return persistedCodexStopResult(
+                            provider: provider,
+                            credential: credential,
+                            code: err.code,
+                            message: err.message
+                        )
+                    }
+                    let stopEval = entry.evaluateUnpersistedStops(
+                        credentialPath: credentialPath,
+                        requirePublishedForCacheProjection: terminalOnly,
+                        guardDocument: doc,
+                        allowPendingVerifiedRecoveryPassThrough: canRecover
+                    )
+                    if !canRecover {
+                        for staleStop in stopEval.staleStops {
+                            CodexRefreshGuardStore.clearUnpersistedStop(
+                                homeDirectory: codexHomeDirectory,
+                                identityKey: guardKey,
+                                consumedPath: staleStop.consumedPath,
+                                consumedTokenFingerprint: staleStop.consumedTokenFingerprint
+                            )
+                        }
+                    }
+                    if let stop = stopEval.matched {
+                        if !terminalOnly && stop.suppressCacheProjection {
+                            CodexRefreshGuardStore.clearSuppressCacheProjection(
+                                homeDirectory: codexHomeDirectory,
+                                identityKey: guardKey,
+                                consumedPath: stop.consumedPath,
+                                consumedTokenFingerprint: stop.consumedTokenFingerprint
+                            )
+                        }
+                        return persistedCodexStopResult(
+                            provider: provider,
+                            credential: credential,
+                            code: stop.errorCode,
+                            message: stop.errorMessage
+                        )
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func evaluateCodexDispatch(
+        provider: any ProviderFetcher,
+        key: String,
+        credential: AccountCredential,
+        respectCodexBackoff: Bool,
+        useRecentResults: Bool,
+        codexHomeDirectory: String?
+    ) -> CodexDispatchDecision {
+        let currentData = credential.authMethod == .authFile
+            ? FileManager.default.contents(atPath: NSString(string: credential.credential).expandingTildeInPath)
+            : nil
+        let currentVersion = credentialVersion(credentialPath: credential.credential, contents: currentData)
+        let identityKey = resolvedCodexNativeKey(for: credential)
+        let credentialPath = credential.authMethod == .authFile ? credential.credential : nil
+        if let shortCircuit = codexBackoffShortCircuit(
+            provider: provider,
+            key: key,
+            identityKey: identityKey,
+            credential: credential,
+            version: currentVersion,
+            respectCodexBackoff: respectCodexBackoff,
+            codexHomeDirectory: codexHomeDirectory
+        ) {
+            return .shortCircuit(shortCircuit)
+        }
+        if useRecentResults,
+           let recent = recentCredentials[key],
+           recent.2 == currentVersion,
+           nowProvider().timeIntervalSince(recent.0) < 90 {
+            return .shortCircuit(recent.1)
+        }
+        return .proceed(
+            burnedRefreshChains: codexBurnedRefreshChains(
+                key: key,
+                identityKey: identityKey,
+                credentialPath: credentialPath,
+                codexHomeDirectory: codexHomeDirectory
+            ),
+            currentCredentialData: currentData
+        )
+    }
+
+    private func projectedNativeCodexBackoffResult(
+        _ result: ProviderResult,
+        nativePath: String,
+        identityKey: String
+    ) -> ProviderResult {
+        let acctId = result.resultAccountId?.nilIfBlank ?? identityKey
+        let normalized = AccountCredentialStore.normalizedAuthFilePath(nativePath)
+        let nativeId = "codex:auto:\(acctId):path:\(normalized)"
+        var updatedSummary = result.summary
+        if var summary = updatedSummary {
+            summary.id = nativeId
+            summary.sourceFilePath = nativePath
+            updatedSummary = summary
+        }
+        return ProviderResult(
+            id: nativeId,
+            providerId: result.providerId,
+            accountId: result.resultAccountId,
+            ok: result.ok,
+            usage: result.usage,
+            summary: updatedSummary,
+            error: result.error
+        )
+    }
+
+    private func unpersistedAuthFailureResult(
+        provider: any ProviderFetcher,
+        credential: AccountCredential
+    ) -> ProviderResult {
+        let message = "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing."
+        let base = credentialFailure(
+            provider: provider,
+            credential: credential,
+            error: ProviderError("auth_persist_failed", message)
+        )
+        return Self.unpersistedAuthResult(from: base)
+    }
+
+    private func unpersistedNativeAuthFailureResult(
+        provider: any ProviderFetcher,
+        nativePath: String,
+        identityKey: String
+    ) -> ProviderResult {
+        let message = "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing."
+        let normalized = AccountCredentialStore.normalizedAuthFilePath(nativePath)
+        let nativeId = "codex:auto:\(identityKey):path:\(normalized)"
+        var summary = UsageNormalizer.errorSummary(
+            provider: provider,
+            error: ProviderError("auth_persist_failed", message)
+        )
+        summary.id = nativeId
+        summary.sourceFilePath = nativePath
+        let base = ProviderResult(
+            id: nativeId,
+            providerId: provider.id,
+            accountId: identityKey,
+            ok: false,
+            usage: nil,
+            summary: summary,
+            error: message
+        )
+        return Self.unpersistedAuthResult(from: base)
+    }
+
     private func completeCredentialFlight(
+        provider: any ProviderFetcher,
         key: String,
         flightKey: CredentialFlightKey,
         providerId: String,
         credential: AccountCredential,
         preVersion: Int,
+        preCredentialData: Data? = nil,
+        wasShortCircuited: Bool = false,
+        provenance: CredentialWriteRecorder.DecisiveProvenance? = nil,
+        unpersistedMint: (path: String, consumedDiskData: Data?, burnedChain: CredentialWriteRecorder.BurnedRefreshChain?, identityKey: String?)? = nil,
+        burnedRefreshChains: Set<CredentialWriteRecorder.RecordedBurnedChain> = [],
         writtenData: Data?,
         expectedCodexNativeKey: String? = nil,
         codexHomeDirectory: String? = nil,
@@ -1443,42 +2580,334 @@ public actor ProviderEngine {
         result: ProviderResult
     ) {
         if credentialFlights[flightKey] === flight { credentialFlights[flightKey] = nil }
+        if wasShortCircuited {
+            return
+        }
+        let effectivePreVersion = credential.authMethod == .authFile
+            ? credentialVersion(credentialPath: credential.credential, contents: preCredentialData)
+            : preVersion
         let staleCodexSwitch: Bool
         if let expectedCodexNativeKey, let codexHomeDirectory {
             staleCodexSwitch = CodexQuotaPollingPolicy.activeNativeIdentity(homeDirectory: codexHomeDirectory)?.nativeKey != expectedCodexNativeKey
         } else {
             staleCodexSwitch = false
         }
+        let credentialStillRegistered = credentialStore.loadCredential(providerId: providerId, credentialId: credential.id) != nil
+            && !isCredentialExcluded(credential)
+        let currentDiskData = (providerId == "codex" && credential.authMethod == .authFile)
+            ? FileManager.default.contents(atPath: NSString(string: credential.credential).expandingTildeInPath)
+            : nil
+        let currentCodexIdentityKey = providerId == "codex" ? resolvedCodexNativeKey(for: credential) : nil
+        let effectiveCodexIdentityKey: String? = {
+            if let currentCodexIdentityKey { return currentCodexIdentityKey }
+            // Non-atomic metadata rewrites can transiently truncate the vault file to 0 bytes;
+            // fall back to verified pre-dispatch identity only on empty/missing reads, never on conflicting files.
+            guard providerId == "codex", currentDiskData?.isEmpty != false else { return nil }
+            if let preCredentialData,
+               let json = try? JSONSerialization.jsonObject(with: preCredentialData) as? [String: Any],
+               let preKey = CodexAccountIdentity(authJSON: json).nativeKey {
+                return preKey
+            }
+            return CodexAccountIdentity(credential: credential).nativeKey
+        }()
+
+        // Always commit confirmed Codex OAuth replay protection even if callers cancelled or switched away;
+        // quota publication remains strictly gated on a non-cancelled matching flight below.
+        if providerId == "codex" {
+            for entry in burnedRefreshChains {
+                let targetIdentityKey = entry.identityKey ?? effectiveCodexIdentityKey ?? expectedCodexNativeKey
+                if let targetIdentityKey {
+                    codexNativeBurnedRefreshChainsByKey[targetIdentityKey, default: []].insert(entry.chain)
+                }
+                if credentialStillRegistered,
+                   entry.identityKey == nil || effectiveCodexIdentityKey == entry.identityKey {
+                    codexBurnedRefreshChainsByKey[key, default: []].insert(entry.chain)
+                }
+            }
+            if credential.authMethod == .authFile,
+               let unpersistedMint,
+               let consumedDiskData = unpersistedMint.consumedDiskData,
+               Self.sameCodexTokenMaterial(FileManager.default.contents(atPath: unpersistedMint.path), consumedDiskData) {
+                let targetIdentityKey = unpersistedMint.identityKey ?? effectiveCodexIdentityKey ?? expectedCodexNativeKey
+                let credentialMatchesConsumedIdentity = credentialStillRegistered
+                    && (targetIdentityKey == nil || effectiveCodexIdentityKey == targetIdentityKey)
+                if let burnedChain = unpersistedMint.burnedChain {
+                    if let targetIdentityKey {
+                        codexNativeBurnedRefreshChainsByKey[targetIdentityKey, default: []].insert(burnedChain)
+                    }
+                    if credentialMatchesConsumedIdentity {
+                        codexBurnedRefreshChainsByKey[key, default: []].insert(burnedChain)
+                    }
+                }
+                let canPublishQuota = !flight.isCancelledResult
+                    && !staleCodexSwitch
+                    && result.summary?.errorCode != "local_only_unavailable"
+                    && result.summary?.errorCode != "codex_active_switched"
+                    && result.summary?.errorCode != "account_paused"
+                    && credentialMatchesConsumedIdentity
+                if !canPublishQuota {
+                    let isDistinctConsumedPath = AccountCredentialStore.normalizedAuthFilePath(unpersistedMint.path)
+                        != AccountCredentialStore.normalizedAuthFilePath(credential.credential)
+                    let recordVersion = isDistinctConsumedPath
+                        ? effectivePreVersion
+                        : credentialVersion(credentialPath: credential.credential, contents: consumedDiskData)
+                    let consumedTokenFP = CodexCredentialPolicy.credentialTokenFingerprint(data: consumedDiskData)
+                    let credentialTokenFP = isDistinctConsumedPath
+                        ? CodexCredentialPolicy.credentialTokenFingerprint(data: preCredentialData)
+                        : consumedTokenFP
+                    if credentialMatchesConsumedIdentity {
+                        let existing = codexBackoffByKey[key]
+                        let hasPublishedStop = existing?.isTerminalStop == true
+                            && existing?.suppressCacheProjection == false
+                            && existing?.consumedTokenFingerprint == consumedTokenFP
+                        if !hasPublishedStop {
+                            codexBackoffByKey[key] = CodexBackoffRecord(
+                                backoffUntil: nil,
+                                isTerminalStop: true,
+                                result: unpersistedAuthFailureResult(provider: provider, credential: credential),
+                                version: recordVersion,
+                                credentialTokenFingerprint: credentialTokenFP,
+                                consumedPath: unpersistedMint.path,
+                                consumedTokenFingerprint: consumedTokenFP,
+                                suppressCacheProjection: true
+                            )
+                        }
+                    }
+                    if let targetIdentityKey,
+                       let codexHomeDirectory,
+                       AccountCredentialStore.normalizedAuthFilePath(unpersistedMint.path)
+                        == AccountCredentialStore.normalizedAuthFilePath(
+                            CodexQuotaPollingPolicy.nativeAuthFileURL(homeDirectory: codexHomeDirectory).path
+                        ) {
+                        let existingNative = codexNativeBackoffByKey[targetIdentityKey]
+                        let hasPublishedNativeStop = existingNative?.isTerminalStop == true
+                            && existingNative?.suppressCacheProjection == false
+                            && existingNative?.consumedTokenFingerprint == consumedTokenFP
+                        if !hasPublishedNativeStop {
+                            codexNativeBackoffByKey[targetIdentityKey] = CodexBackoffRecord(
+                                backoffUntil: nil,
+                                isTerminalStop: true,
+                                result: unpersistedNativeAuthFailureResult(
+                                    provider: provider,
+                                    nativePath: unpersistedMint.path,
+                                    identityKey: targetIdentityKey
+                                ),
+                                version: credentialVersion(credentialPath: unpersistedMint.path, contents: consumedDiskData),
+                                credentialTokenFingerprint: credentialTokenFP ?? consumedTokenFP,
+                                consumedPath: unpersistedMint.path,
+                                consumedTokenFingerprint: consumedTokenFP,
+                                suppressCacheProjection: true
+                            )
+                        }
+                    }
+                    if let codexHomeDirectory,
+                       let consumedTokenFP,
+                       let guardKey = codexGuardKey(identityKey: targetIdentityKey, credentialPath: unpersistedMint.path) {
+                        let existingPublished = (codexBackoffByKey[key]?.isTerminalStop == true
+                            && codexBackoffByKey[key]?.suppressCacheProjection == false
+                            && codexBackoffByKey[key]?.consumedTokenFingerprint == consumedTokenFP)
+                            || (targetIdentityKey.flatMap { codexNativeBackoffByKey[$0] }.map {
+                                $0.isTerminalStop && !$0.suppressCacheProjection && $0.consumedTokenFingerprint == consumedTokenFP
+                            } ?? false)
+                        if !existingPublished {
+                            var fingerprints: Set<String> = [consumedTokenFP]
+                            if let credentialTokenFP { fingerprints.insert(credentialTokenFP) }
+                            let burnedRecord = unpersistedMint.burnedChain.map {
+                                CodexRefreshGuardStore.BurnedChainRecord(
+                                    refreshTokenDigest: $0.refreshTokenDigest,
+                                    accessTokenDigest: $0.accessTokenDigest
+                                )
+                            }
+                            CodexRefreshGuardStore.updateUnpersistedStop(
+                                homeDirectory: codexHomeDirectory,
+                                identityKey: guardKey,
+                                consumedPath: unpersistedMint.path,
+                                consumedTokenFingerprint: consumedTokenFP,
+                                credentialTokenFingerprints: fingerprints,
+                                burnedChain: burnedRecord,
+                                errorCode: "auth_persist_failed",
+                                errorMessage: "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing.",
+                                suppressCacheProjection: true,
+                                preserveExistingStopMessage: true
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if !flight.isCancelledResult,
            !staleCodexSwitch,
            result.summary?.errorCode != "local_only_unavailable",
            result.summary?.errorCode != "codex_active_switched",
            result.summary?.errorCode != "account_paused" {
-            // Only advance cached file version using bytes this request itself wrote under CAS;
-            // external replacements keep preVersion so the next read sees a cache miss.
-            let storedVersion = writtenData.map {
-                credentialVersion(credentialPath: credential.credential, contents: $0)
-            } ?? preVersion
-            let now = nowProvider()
-            if providerId == "antigravity" && !flightKey.localOnly {
-                recordAntigravityRemoteOutcome(key: key, version: storedVersion, result: result, at: now)
-            }
-            let code = result.summary?.errorCode
-            let credentialStillRegistered = credentialStore.loadCredential(providerId: providerId, credentialId: credential.id) != nil
-                && !isCredentialExcluded(credential)
-            if result.ok && credentialStillRegistered {
-                recentCredentials[key] = (now, result, storedVersion)
-                lastCredentialResults[key] = (result, storedVersion)
-                if QuotaSnapshotStore.supportedProviders.contains(providerId.lowercased()) {
-                    _ = snapshotStore?.save(result: result, credential: credential)
+            let codexIdentityKey = effectiveCodexIdentityKey
+            if providerId == "codex",
+               credential.authMethod == .authFile,
+               let unpersistedMint {
+                if let consumedDiskData = unpersistedMint.consumedDiskData,
+                   Self.sameCodexTokenMaterial(FileManager.default.contents(atPath: unpersistedMint.path), consumedDiskData),
+                   credentialStillRegistered,
+                   unpersistedMint.identityKey == nil || codexIdentityKey == unpersistedMint.identityKey {
+                    let isDistinctConsumedPath = AccountCredentialStore.normalizedAuthFilePath(unpersistedMint.path)
+                        != AccountCredentialStore.normalizedAuthFilePath(credential.credential)
+                    let recordVersion = isDistinctConsumedPath
+                        ? effectivePreVersion
+                        : credentialVersion(credentialPath: credential.credential, contents: consumedDiskData)
+                    let consumedTokenFP = CodexCredentialPolicy.credentialTokenFingerprint(data: consumedDiskData)
+                    let credentialTokenFP = isDistinctConsumedPath
+                        ? CodexCredentialPolicy.credentialTokenFingerprint(data: preCredentialData)
+                        : consumedTokenFP
+                    let recordedResult = (result.ok || result.summary?.errorCode == "timeout")
+                        ? Self.unpersistedAuthResult(from: result)
+                        : result
+                    codexBackoffByKey[key] = CodexBackoffRecord(
+                        backoffUntil: nil,
+                        isTerminalStop: true,
+                        result: recordedResult,
+                        version: recordVersion,
+                        credentialTokenFingerprint: credentialTokenFP,
+                        consumedPath: unpersistedMint.path,
+                        consumedTokenFingerprint: consumedTokenFP
+                    )
+                    if let codexIdentityKey,
+                       let codexHomeDirectory,
+                       AccountCredentialStore.normalizedAuthFilePath(unpersistedMint.path)
+                        == AccountCredentialStore.normalizedAuthFilePath(
+                            CodexQuotaPollingPolicy.nativeAuthFileURL(homeDirectory: codexHomeDirectory).path
+                        ) {
+                        codexNativeBackoffByKey[codexIdentityKey] = CodexBackoffRecord(
+                            backoffUntil: nil,
+                            isTerminalStop: true,
+                            result: projectedNativeCodexBackoffResult(
+                                recordedResult,
+                                nativePath: unpersistedMint.path,
+                                identityKey: codexIdentityKey
+                            ),
+                            version: credentialVersion(credentialPath: unpersistedMint.path, contents: consumedDiskData),
+                            credentialTokenFingerprint: credentialTokenFP ?? consumedTokenFP,
+                            consumedPath: unpersistedMint.path,
+                            consumedTokenFingerprint: consumedTokenFP
+                        )
+                    }
+                    if let codexHomeDirectory,
+                       let consumedTokenFP,
+                       let guardKey = codexGuardKey(
+                           identityKey: unpersistedMint.identityKey ?? codexIdentityKey,
+                           credentialPath: unpersistedMint.path
+                       ) {
+                        var fingerprints: Set<String> = [consumedTokenFP]
+                        if let credentialTokenFP { fingerprints.insert(credentialTokenFP) }
+                        let burnedRecord = unpersistedMint.burnedChain.map {
+                            CodexRefreshGuardStore.BurnedChainRecord(
+                                refreshTokenDigest: $0.refreshTokenDigest,
+                                accessTokenDigest: $0.accessTokenDigest
+                            )
+                        }
+                        CodexRefreshGuardStore.updateUnpersistedStop(
+                            homeDirectory: codexHomeDirectory,
+                            identityKey: guardKey,
+                            consumedPath: unpersistedMint.path,
+                            consumedTokenFingerprint: consumedTokenFP,
+                            credentialTokenFingerprints: fingerprints,
+                            burnedChain: burnedRecord,
+                            errorCode: recordedResult.summary?.errorCode ?? "auth_persist_failed",
+                            errorMessage: recordedResult.error
+                                ?? recordedResult.summary?.headline.secondary
+                                ?? "Refreshed Codex credentials could not be saved to disk. Fix auth file permissions or sign in again before refreshing.",
+                            suppressCacheProjection: false
+                        )
+                    }
+                    lastCredentialResults[key] = (recordedResult, recordVersion)
+                    recentCredentials.removeValue(forKey: key)
                 }
-            } else if code == "tos_violation" {
-                recentCredentials[key] = (now, result, storedVersion)
-                lastCredentialResults[key] = (result, storedVersion)
-            } else if providerId == "antigravity",
-                      let code, Self.antigravityPermanentStopCodes.contains(code),
-                      credentialStillRegistered {
-                lastCredentialResults[key] = (result, storedVersion)
+            } else {
+                // Only advance cached file version using bytes this request itself wrote or adopted;
+                // external replacements keep preVersion so the next read sees a cache miss.
+                let decisiveBytes: Data?
+                if case .fileBytes(let data) = provenance {
+                    decisiveBytes = data
+                } else {
+                    decisiveBytes = writtenData
+                }
+                let storedVersion = decisiveBytes.map {
+                    credentialVersion(credentialPath: credential.credential, contents: $0)
+                } ?? effectivePreVersion
+                let now = nowProvider()
+                if providerId == "antigravity" && !flightKey.localOnly {
+                    recordAntigravityRemoteOutcome(key: key, version: storedVersion, result: result, at: now)
+                }
+                let code = result.summary?.errorCode
+                if result.ok && credentialStillRegistered {
+                    if providerId == "codex" {
+                        codexBackoffByKey.removeValue(forKey: key)
+                        if let codexIdentityKey, let nativeBackoff = codexNativeBackoffByKey[codexIdentityKey] {
+                            let preserveUnchangedNativeStop: Bool = {
+                                guard nativeBackoff.isTerminalStop,
+                                      let consumedPath = nativeBackoff.consumedPath,
+                                      let expectedFP = nativeBackoff.consumedTokenFingerprint else {
+                                    return false
+                                }
+                                return !isCodexConsumedFileChanged(
+                                    path: consumedPath,
+                                    expectedFingerprint: expectedFP,
+                                    identityKey: codexIdentityKey,
+                                    codexHomeDirectory: codexHomeDirectory
+                                )
+                            }()
+                            if !preserveUnchangedNativeStop {
+                                codexNativeBackoffByKey.removeValue(forKey: codexIdentityKey)
+                            }
+                        }
+                        if let codexHomeDirectory,
+                           let guardKey = codexGuardKey(
+                               identityKey: codexIdentityKey,
+                               credentialPath: credential.authMethod == .authFile ? credential.credential : nil
+                           ) {
+                            CodexRefreshGuardStore.clearUnpersistedStopIfConsumedChanged(
+                                homeDirectory: codexHomeDirectory,
+                                identityKey: guardKey
+                            )
+                        }
+                    }
+                    recentCredentials[key] = (now, result, storedVersion)
+                    lastCredentialResults[key] = (result, storedVersion)
+                    if QuotaSnapshotStore.supportedProviders.contains(providerId.lowercased()) {
+                        _ = snapshotStore?.save(result: result, credential: credential)
+                    }
+                } else if code == "tos_violation" {
+                    recentCredentials[key] = (now, result, storedVersion)
+                    lastCredentialResults[key] = (result, storedVersion)
+                    if providerId == "codex" && credentialStillRegistered {
+                        codexBackoffByKey[key] = CodexBackoffRecord(
+                            backoffUntil: nil,
+                            isTerminalStop: true,
+                            result: result,
+                            version: storedVersion
+                        )
+                    }
+                } else if providerId == "codex", let code, credentialStillRegistered {
+                    if Self.codexPermanentStopCodes.contains(code) {
+                        codexBackoffByKey[key] = CodexBackoffRecord(
+                            backoffUntil: nil,
+                            isTerminalStop: true,
+                            result: result,
+                            version: storedVersion
+                        )
+                        lastCredentialResults[key] = (result, storedVersion)
+                    } else if Self.codexBackoffCodes.contains(code) {
+                        codexBackoffByKey[key] = CodexBackoffRecord(
+                            backoffUntil: now.addingTimeInterval(Self.codexBackoffDuration(for: result)),
+                            isTerminalStop: false,
+                            result: result,
+                            version: storedVersion
+                        )
+                    }
+                } else if providerId == "antigravity",
+                          let code, Self.antigravityPermanentStopCodes.contains(code),
+                          credentialStillRegistered {
+                    lastCredentialResults[key] = (result, storedVersion)
+                }
             }
         }
         // Bound stale entries when credentials are removed from the vault.
@@ -1493,6 +2922,9 @@ public actor ProviderEngine {
         }
         if providerId == "antigravity" {
             antigravityTrickleByKey = antigravityTrickleByKey.filter { currentIDs.contains($0.key) }
+        } else if providerId == "codex" {
+            codexBackoffByKey = codexBackoffByKey.filter { currentIDs.contains($0.key) }
+            codexBurnedRefreshChainsByKey = codexBurnedRefreshChainsByKey.filter { currentIDs.contains($0.key) }
         }
     }
 
@@ -2081,11 +3513,17 @@ private final class SingleFlight<Value: Sendable>: @unchecked Sendable {
 
     private let lock = NSLock()
     let task: Task<Value, Never>
+    private var _completionTask: Task<Value, Never>?
     private var waiters: [UUID: CheckedContinuation<Value, Never>] = [:]
     private var activeWaiters: Set<UUID> = []
     private var cancelledWaiters: Set<UUID> = []
     private var completedValue: Value?
     private var invalidated = false
+
+    var completionTask: Task<Value, Never> {
+        lock.lock(); defer { lock.unlock() }
+        return _completionTask ?? task
+    }
 
     var isCancelledResult: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -2094,14 +3532,20 @@ private final class SingleFlight<Value: Sendable>: @unchecked Sendable {
 
     init(work: @escaping @Sendable () async -> Value,
          onFinish: @escaping @Sendable (SingleFlight<Value>, Value) async -> Void) {
-        let task = Task { await work() }
-        self.task = task
-        Task {
-            let value = await task.value
-            // Commit actor cache/state before resuming any waiters.
+        let workTask = Task { await work() }
+        self.task = workTask
+        let done = Task {
+            let value = await workTask.value
+            // Commit actor cache/state before resuming any waiters or queued lane followers.
             await onFinish(self, value)
             self.finish(value)
+            return value
         }
+        lock.lock()
+        if completedValue == nil {
+            self._completionTask = done
+        }
+        lock.unlock()
     }
 
     func reserveWaiter() -> Reservation {
@@ -2157,6 +3601,7 @@ private final class SingleFlight<Value: Sendable>: @unchecked Sendable {
         waiters.removeAll()
         activeWaiters.removeAll()
         cancelledWaiters.removeAll()
+        _completionTask = nil
         lock.unlock()
         for continuation in pending.values { continuation.resume(returning: value) }
     }

@@ -130,9 +130,10 @@ struct CodexSwitchTokenLossRegression {
         defer { CodexLinkedCredentialCopies.resetForTesting() }
 
         let now = Int(Date().timeIntervalSince1970)
-        let aStale = try authPayload(account: "acct-A", user: "user-A", email: "nhntrong@example.invalid", refresh: "rt-A-consumed", iat: now - 600, lastRefresh: "2026-11-11T00:00:00Z")
-        let aFresh = try authPayload(account: "acct-A", user: "user-A", email: "nhntrong@example.invalid", refresh: "rt-A-live-fresh", iat: now - 30, lastRefresh: "2026-11-12T06:00:00Z")
-        let bCurrent = try authPayload(account: "acct-B", user: "user-B", email: "chunganhhao@example.invalid", refresh: "rt-B-valid", iat: now - 10, lastRefresh: "2026-11-12T06:10:00Z")
+        let iso: (Int) -> String = { SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: Double($0))) }
+        let aStale = try authPayload(account: "acct-A", user: "user-A", email: "nhntrong@example.invalid", refresh: "rt-A-consumed", iat: now - 600, lastRefresh: iso(now - 600))
+        let aFresh = try authPayload(account: "acct-A", user: "user-A", email: "nhntrong@example.invalid", refresh: "rt-A-live-fresh", iat: now - 30, lastRefresh: iso(now - 30))
+        let bCurrent = try authPayload(account: "acct-B", user: "user-B", email: "chunganhhao@example.invalid", refresh: "rt-B-valid", iat: now - 10, lastRefresh: iso(now - 10))
 
         let managedA = managedDir.appendingPathComponent("a.json")
         let cpaA = cpaDir.appendingPathComponent("aiusage-codex-a.json")
@@ -141,7 +142,7 @@ struct CodexSwitchTokenLossRegression {
         let liveBak = dotCodex.appendingPathComponent("auth.json.bak")
 
         try aStale.data.write(to: managedA)
-        try cpaPayload(account: "acct-A", user: "user-A", email: "nhntrong@example.invalid", ownerCredentialId: "cred-A", refresh: "rt-A-cpa-consumed", iat: now - 700, lastRefresh: "2026-11-10T00:00:00Z")
+        try cpaPayload(account: "acct-A", user: "user-A", email: "nhntrong@example.invalid", ownerCredentialId: "cred-A", refresh: "rt-A-cpa-consumed", iat: now - 700, lastRefresh: iso(now - 700))
             .write(to: cpaA)
         try bCurrent.data.write(to: managedB)
         try aFresh.data.write(to: liveAuth)
@@ -170,9 +171,16 @@ struct CodexSwitchTokenLossRegression {
         let identityB = CodexAccountIdentity(credential: credB)
 
         // Step 1: User clicks Switch Account from A -> B.
-        try harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
 
         try check(try refreshToken(at: managedA) == "rt-A-live-fresh", "Switch A->B must flush live A refresh_token to managed AuthImports before overwriting ~/.codex/auth.json")
+        func fileMode(_ url: URL) throws -> Int {
+            ((try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        }
+        try check(try fileMode(managedA) == 0o600, "Flushed managed copy must retain 0600 permissions")
+        try check(try fileMode(cpaA) == 0o600, "Flushed CPA copy must retain 0600 permissions")
+        try check(try fileMode(liveAuth) == 0o600, "Switched live auth.json must retain 0600 permissions")
+        try check(try fileMode(liveBak) == 0o600, "Backup auth.json.bak must retain 0600 permissions")
         let healedCPA = try readJSON(cpaA)
         check(healedCPA["type"] as? String == "codex", "Linked CPA copy must retain type")
         check(healedCPA["aiusage_credential_id"] as? String == "cred-A", "Linked CPA copy must retain aiusage_credential_id")
@@ -206,7 +214,7 @@ struct CodexSwitchTokenLossRegression {
         let managedBPadded = root.appendingPathComponent("managed-B-padded.json")
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T06:30:00Z",
+            "last_refresh": iso(now - 5),
             "tokens": [
                 "account_id": "acct-B",
                 "access_token": oversizedAccessB,
@@ -239,11 +247,173 @@ struct CodexSwitchTokenLossRegression {
                   "Failed Restart write must leave preserved foreign A intact in auth.json.bak")
 
         // Step 3: Same-account restart when .bak ALREADY holds same account B still refreshes .bak.
-        let liveBNewer = try authPayload(account: "acct-B", user: "user-B", email: "chunganhhao@example.invalid", refresh: "rt-B-rotated", iat: now, lastRefresh: "2026-11-12T07:00:00Z")
+        let liveBNewer = try authPayload(account: "acct-B", user: "user-B", email: "chunganhhao@example.invalid", refresh: "rt-B-rotated", iat: now, lastRefresh: iso(now))
         try bCurrent.data.write(to: liveBak)
         try liveBNewer.data.write(to: liveAuth)
         try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
         try check(try refreshToken(at: liveBak) == "rt-B-rotated", "Same-identity backup updates normally when .bak belongs to the same account")
+        try check(try fileMode(managedB) == 0o600, "Healed managed B copy after restart must retain 0600 permissions")
+
+        // Step 4: Restart Codex (reapply B) while live ~/.codex/auth.json holds externally-rotated foreign account A must flush A back to managed A before overwriting.
+        let aRotatedAgain = try authPayload(account: "acct-A", user: "user-A", email: "nhntrong@example.invalid", refresh: "rt-A-reapply-flush", iat: now + 60, lastRefresh: iso(now + 60))
+        try aRotatedAgain.data.write(to: liveAuth)
+        try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        try check(try refreshToken(at: managedA) == "rt-A-reapply-flush", "Restart Codex reapply must flush live foreign outgoing A to managed AuthImports before overwriting auth.json")
+        try check(try fileMode(managedA) == 0o600, "Reapply-flushed managed A must retain 0600 permissions")
+
+        // Step 5: Post-await TOCTOU guard refuses write when Codex Desktop relaunches before entering the locked critical section.
+        let liveBeforeBlocked = try Data(contentsOf: liveAuth)
+        harness.simulateCodexDesktopRunning = true
+        var activateBlockedCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedA, expectedIdentity: identityA), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            activateBlockedCode = error.code
+        }
+        var reapplyBlockedCode: String?
+        do {
+            try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedA, expectedIdentity: identityA), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            reapplyBlockedCode = error.code
+        }
+        harness.simulateCodexDesktopRunning = false
+        check(activateBlockedCode == "codex_still_running" && reapplyBlockedCode == "codex_still_running",
+              "Locked critical section must re-check isCodexDesktopRunning() and throw codex_still_running")
+        try check(try Data(contentsOf: liveAuth) == liveBeforeBlocked, "Blocked TOCTOU switch/reapply must not modify live auth.json")
+
+        // Step 6: codexSwitchLockKeys derives ws:<accountId>:<userId> from sourcePath JSON even when expectedIdentity.userId is nil.
+        let partialIdentity = CodexAccountIdentity(accountId: "acct-B", userId: nil, email: "chunganhhao@example.invalid")
+        let derivedKeys = harness.resolvedSwitchLockKeys(expectedIdentity: partialIdentity, sourcePath: managedB.path, liveAuthPath: liveAuth.path)
+        check(derivedKeys.contains("ws:acct-b:user-b"), "codexSwitchLockKeys must resolve ws:<accountId>:<userId> from sourcePath when expectedIdentity.userId is nil (got \(derivedKeys))")
+
+        // Step 7a: In-flight proxy enable (busy, active ID not yet published) refuses teardown -> switch fails closed before lock/restore/write.
+        let liveBeforeProxyRace = try Data(contentsOf: liveAuth)
+        CodexConfigManager.shared.restoreCount = 0
+        var proxyEnabledFlag = false
+        var proxyBusyInEnable = true
+        var disableAttempts = 0
+        harness.deactivateCodexProxyBeforeSwitch = {
+            disableAttempts += 1
+            // Mirrors GlobalProxyManager.disable() / ProxyViewModel.deactivateConfiguration() bailing out while busy.
+            if proxyBusyInEnable { return }
+            proxyEnabledFlag = false
+        }
+        harness.isCodexProxyActive = { proxyEnabledFlag }
+        harness.isCodexProxyBusy = { proxyBusyInEnable }
+        var inFlightBusyCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedA, expectedIdentity: identityA), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            inFlightBusyCode = error.code
+        }
+        check(inFlightBusyCode == "proxy_deactivation_failed"
+              && disableAttempts == 1
+              && !harness.isCodexSwitching
+              && CodexConfigManager.shared.restoreCount == 0,
+              "In-flight proxy enable (busy before active ID published) must fail closed before lock/restore (code=\(String(describing: inFlightBusyCode)))")
+        try check(try Data(contentsOf: liveAuth) == liveBeforeProxyRace, "In-flight proxy busy rejection must leave live auth.json untouched")
+
+        // Step 7b: Proxy reactivating while switch waits on flock fails closed inside the lock without calling restore() or overwriting auth.json,
+        // and switch holds isCodexSwitching == true throughout the lock wait so proxy enable/restore gates see it immediately.
+        let lockPath = dotCodex.appendingPathComponent("auth.json.lock").path
+        let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        check(lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) == 0, "Test must acquire real flock on auth.json.lock")
+        proxyBusyInEnable = false
+        proxyEnabledFlag = false
+        let switchTask = Task { @MainActor in
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedA, expectedIdentity: identityA), testCodexDir: dotCodex.path)
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+        check(harness.isCodexSwitching, "Switch must hold isCodexSwitching == true across flock wait so proxy enable gates refuse")
+        try check(try Data(contentsOf: liveAuth) == liveBeforeProxyRace && CodexConfigManager.shared.restoreCount == 0,
+                  "Switch must not touch config or auth.json while flock is held")
+        proxyEnabledFlag = true
+        _ = flock(lockFD, LOCK_UN)
+        _ = Darwin.close(lockFD)
+        var proxyRaceCode: String?
+        do {
+            try await switchTask.value
+        } catch let error as ProviderError {
+            proxyRaceCode = error.code
+        }
+        check(proxyRaceCode == "proxy_deactivation_failed"
+              && !harness.isCodexSwitching
+              && CodexConfigManager.shared.restoreCount == 0,
+              "Switch must fail closed with proxy_deactivation_failed inside lock when proxy becomes active/busy during flock wait (code=\(String(describing: proxyRaceCode)), restores=\(CodexConfigManager.shared.restoreCount))")
+        try check(try Data(contentsOf: liveAuth) == liveBeforeProxyRace, "Live auth.json must remain untouched when proxy re-activates during lock wait")
+
+        var reapplyProxyCode: String?
+        do {
+            try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedA, expectedIdentity: identityA), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            reapplyProxyCode = error.code
+        }
+        check(reapplyProxyCode == "proxy_deactivation_failed" && CodexConfigManager.shared.restoreCount == 0,
+              "reapplySlice must also fail closed inside lock when proxy is active/busy")
+
+        // Step 7c (§7.2): Opening MenuBar (detectActiveCodexAccount) while proxy enable is hung/busy (not yet owning route)
+        // must preserve active ID, persisted value, and restart target if enable later fails;
+        // once proxy genuinely acquires the route, subscription loses active badge & restart target.
+        harness.testAuthPath = liveAuth.path
+        let targetB = ActivationHarness.CodexRestartTargetCandidate(
+            activeKey: identityB.key,
+            authFileURL: managedB,
+            expectedIdentity: identityB,
+            email: identityB.email,
+            accountId: identityB.accountId
+        )
+        harness.activeProviderAccountIds["codex"] = identityB.key
+        harness.persistActiveIds()
+        harness.lastActivatedCodexTarget = targetB
+        proxyEnabledFlag = false
+        proxyBusyInEnable = true
+        harness.detectActiveCodexAccount()
+        let restartWhileBusy = ActivationHarness.selectCodexRestartTarget(
+            lastActivated: harness.lastActivatedCodexTarget,
+            currentActiveKey: harness.activeProviderAccountIds["codex"],
+            fallback: nil
+        )
+        check(harness.activeProviderAccountIds["codex"] == identityB.key
+              && harness.persistedActiveIds["codex"] == identityB.key
+              && harness.lastActivatedCodexTarget == targetB
+              && restartWhileBusy == targetB,
+              "Busy-not-active proxy must preserve active ID, persisted state, and restart target during detectActiveCodexAccount")
+        // Enable fails -> proxy returns to idle (not enabled, not busy); selection & restart target stay intact without re-detecting.
+        proxyBusyInEnable = false
+        let restartAfterFailedEnable = ActivationHarness.selectCodexRestartTarget(
+            lastActivated: harness.lastActivatedCodexTarget,
+            currentActiveKey: harness.activeProviderAccountIds["codex"],
+            fallback: nil
+        )
+        check(harness.activeProviderAccountIds["codex"] == identityB.key
+              && harness.persistedActiveIds["codex"] == identityB.key
+              && restartAfterFailedEnable == targetB,
+              "Failed proxy enable must leave active subscription ID, persisted value, and restart target intact")
+        // Proxy genuinely owns route -> clears active badge, persisted value, and restart target.
+        proxyEnabledFlag = true
+        harness.detectActiveCodexAccount()
+        let restartWhileProxyOwns = ActivationHarness.selectCodexRestartTarget(
+            lastActivated: harness.lastActivatedCodexTarget,
+            currentActiveKey: harness.activeProviderAccountIds["codex"],
+            fallback: nil
+        )
+        check(harness.activeProviderAccountIds["codex"] == nil
+              && harness.persistedActiveIds["codex"] == nil
+              && harness.lastActivatedCodexTarget == nil
+              && restartWhileProxyOwns == nil,
+              "Once proxy truly owns the Codex route, detectActiveCodexAccount must clear active ID, persisted state, and restart target")
+        // Also verify markCodexSubscriptionInactiveForProxy clears state immediately on proxy ownership transfer.
+        harness.activeProviderAccountIds["codex"] = identityB.key
+        harness.persistActiveIds()
+        harness.lastActivatedCodexTarget = targetB
+        harness.markCodexSubscriptionInactiveForProxy()
+        check(harness.activeProviderAccountIds["codex"] == nil
+              && harness.persistedActiveIds["codex"] == nil
+              && harness.lastActivatedCodexTarget == nil,
+              "markCodexSubscriptionInactiveForProxy must clear active ID, persisted value, and restart target on proxy takeover")
+        harness.deactivateCodexProxyBeforeSwitch = nil
+        harness.isCodexProxyActive = nil
+        harness.isCodexProxyBusy = nil
     }
 
     /// 3a: Ephemeral login temp dirs are never persisted in sourcePath, stale temp paths are stripped, durable sourcePath is kept across re-login.
@@ -376,10 +546,11 @@ struct CodexSwitchTokenLossRegression {
         let usageURL = "https://chatgpt.com/backend-api/wham/usage"
         let oauthURL = "https://auth.openai.com/oauth/token"
         let now = Int(Date().timeIntervalSince1970)
+        let iso: (Int) -> String = { SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: Double($0))) }
 
-        let aStale = try authPayload(account: "ws-recovery", user: "user-A", email: "a@example.invalid", refresh: "rt-stale", iat: now - 500, lastRefresh: "2026-11-11T00:00:00Z")
-        let aFresh = try authPayload(account: "ws-recovery", user: "user-A", email: "a@example.invalid", refresh: "rt-live-bak", iat: now - 10, lastRefresh: "2026-11-12T06:00:00Z")
-        let bForeign = try authPayload(account: "ws-recovery", user: "user-B", email: "b@example.invalid", refresh: "rt-foreign-B", iat: now, lastRefresh: "2026-11-12T06:05:00Z")
+        let aStale = try authPayload(account: "ws-recovery", user: "user-A", email: "a@example.invalid", refresh: "rt-stale", iat: now - 500, lastRefresh: iso(now - 500))
+        let aFresh = try authPayload(account: "ws-recovery", user: "user-A", email: "a@example.invalid", refresh: "rt-live-bak", iat: now - 10, lastRefresh: iso(now - 10))
+        let bForeign = try authPayload(account: "ws-recovery", user: "user-B", email: "b@example.invalid", refresh: "rt-foreign-B", iat: now, lastRefresh: iso(now))
 
         let managedA = home.appendingPathComponent("managed-a.json")
         let cpaA = cpaDir.appendingPathComponent("aiusage-codex-a.json")
@@ -387,7 +558,7 @@ struct CodexSwitchTokenLossRegression {
         let liveBak = dotCodex.appendingPathComponent("auth.json.bak")
 
         try aStale.data.write(to: managedA)
-        try cpaPayload(account: "ws-recovery", user: "user-A", email: "a@example.invalid", ownerCredentialId: "cred-rec-A", refresh: "rt-cpa-stale", iat: now - 600, lastRefresh: "2026-11-10T00:00:00Z")
+        try cpaPayload(account: "ws-recovery", user: "user-A", email: "a@example.invalid", ownerCredentialId: "cred-rec-A", refresh: "rt-cpa-stale", iat: now - 600, lastRefresh: iso(now - 600))
             .write(to: cpaA)
         try bForeign.data.write(to: liveAuth)
         try aFresh.data.write(to: liveBak)
@@ -434,7 +605,7 @@ struct CodexSwitchTokenLossRegression {
         ])
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T05:59:00Z",
+            "last_refresh": iso(now - 500),
             "tokens": [
                 "account_id": "ws-recovery",
                 "access_token": noRefreshAccess,
@@ -465,7 +636,7 @@ struct CodexSwitchTokenLossRegression {
         let sameSecondExplicit = home.appendingPathComponent("same-second-explicit.json")
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T06:00:00Z",
+            "last_refresh": iso(now - 10),
             "tokens": [
                 "account_id": "ws-recovery",
                 "access_token": sameSecondNoRefresh,
@@ -475,7 +646,7 @@ struct CodexSwitchTokenLossRegression {
         let tiedManaged = home.appendingPathComponent("managed-tied.json")
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T05:59:00Z",
+            "last_refresh": iso(now - 500),
             "tokens": [
                 "account_id": "ws-recovery",
                 "access_token": noRefreshAccess,
@@ -525,7 +696,7 @@ struct CodexSwitchTokenLossRegression {
         let revManaged = home.appendingPathComponent("managed-rev-tied.json")
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T06:00:00Z",
+            "last_refresh": iso(equalIat),
             "tokens": [
                 "account_id": "ws-recovery",
                 "access_token": rejectedAccess,
@@ -535,7 +706,7 @@ struct CodexSwitchTokenLossRegression {
         let revExplicit = home.appendingPathComponent("explicit-good-no-rt.json")
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T06:00:00Z",
+            "last_refresh": iso(equalIat),
             "tokens": [
                 "account_id": "ws-recovery",
                 "access_token": goodAccessNoRT,
@@ -546,7 +717,7 @@ struct CodexSwitchTokenLossRegression {
         defer { try? savedLiveBak.write(to: liveBak, options: .atomic) }
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T06:00:00Z",
+            "last_refresh": iso(equalIat),
             "tokens": [
                 "account_id": "ws-recovery",
                 "access_token": rejectedAccess,
@@ -588,7 +759,7 @@ struct CodexSwitchTokenLossRegression {
         )
         try JSONSerialization.data(withJSONObject: [
             "auth_mode": "chatgpt",
-            "last_refresh": "2026-11-12T05:59:00Z",
+            "last_refresh": iso(now - 500),
             "tokens": [
                 "account_id": "ws-recovery",
                 "access_token": noRefreshAccess,

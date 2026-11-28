@@ -65,7 +65,6 @@ final class ProviderActivationManager: ObservableObject {
     let settings = Settings()
     @Published var isCodexRestarting = false
     var isCodexAppInstalled: Bool { Boundary.installed }
-    var codexGlobalStateReconcileTask: Task<Void, Never>?
     static let codexBundleIdentifier = "fixture-only"
     static func resolveInstalledCodexAppURL() -> URL? { Boundary.installed ? URL(fileURLWithPath: "/tmp/fixture-only.app") : nil }
     static func isCodexChildHelperRunning(appBundlePath: String) -> Bool { Boundary.helpers }
@@ -75,7 +74,7 @@ final class ProviderActivationManager: ObservableObject {
             Boundary.helpers = false
         }
     }
-    func activateCodexAccount(entry: ProviderAccountEntry) throws { Boundary.reapplied = true }
+    func activateCodexAccount(entry: ProviderAccountEntry) async throws { Boundary.reapplied = true }
     func reapplyCodexAccountForRestart(fallbackEntry: ProviderAccountEntry?) async throws {
         Boundary.reapplied = true
         if Boundary.reapplyFails { throw NSError(domain: "fixture-secret-domain", code: 41, userInfo: [NSLocalizedDescriptionKey: "fixture-secret-token"]) }

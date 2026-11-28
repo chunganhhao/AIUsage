@@ -160,4 +160,63 @@ final class CodexAccountIsolationTests: XCTestCase {
         XCTAssertEqual(recovered.count, 1)
         XCTAssertTrue(recovered[0].ok)
     }
+
+    func testForbiddenAndRateLimitedUsageNeverTriggersOAuthRefresh() async throws {
+        StubURLProtocol.install(hosts: ["chatgpt.com", "auth.openai.com"])
+        defer { StubURLProtocol.uninstall() }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let path = dir.appendingPathComponent("auth.json")
+        try auth(account: "ws-403", user: "user-403", email: "member@example.invalid", access: "acc-1", refresh: "rt-1").write(to: path)
+        let credential = AccountCredential(
+            id: "cred-403",
+            providerId: "codex",
+            accountLabel: "member@example.invalid",
+            authMethod: .authFile,
+            credential: path.path,
+            metadata: ["accountId": "ws-403", "workspaceUserId": "user-403"]
+        )
+        var provider = CodexProvider(homeDirectory: dir.path)
+        provider.desktopIsRunning = { false }
+        provider.externalCLIIsRunning = { false }
+
+        StubURLProtocol.respond("https://chatgpt.com/backend-api/wham/usage", status: 403, body: #"{"error":{"code":"account_deactivated"}}"#)
+        do {
+            _ = try await provider.fetchUsage(with: credential)
+            XCTFail("Expected HTTP 403 account_deactivated to throw")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "account_disabled")
+        }
+        XCTAssertFalse(StubURLProtocol.requestedURLs.contains("https://auth.openai.com/oauth/token"))
+
+        StubURLProtocol.respond(
+            "https://chatgpt.com/backend-api/wham/usage",
+            status: 403,
+            body: #"{"error":{"code":"policy_temporarily_unavailable","message":"Try again"},"diagnostics":{"suspended":false}}"#
+        )
+        do {
+            _ = try await provider.fetchUsage(with: credential)
+            XCTFail("Expected transient HTTP 403 to throw")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "forbidden")
+        }
+        XCTAssertFalse(StubURLProtocol.requestedURLs.contains("https://auth.openai.com/oauth/token"))
+
+        XCTAssertEqual(
+            CodexCredentialPolicy.usageForbiddenError(data: Data("<html>account suspended</html>".utf8)).code,
+            "forbidden"
+        )
+
+        StubURLProtocol.respond("https://chatgpt.com/backend-api/wham/usage", status: 429, body: "{}")
+        do {
+            _ = try await provider.fetchUsage(with: credential)
+            XCTFail("Expected HTTP 429 to throw")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "rate_limited")
+        }
+        XCTAssertFalse(StubURLProtocol.requestedURLs.contains("https://auth.openai.com/oauth/token"))
+    }
 }

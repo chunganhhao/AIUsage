@@ -1070,7 +1070,7 @@ final class ProviderRefreshCoordinator: ObservableObject {
 
     func isTerminalStopFailure(_ provider: ProviderData) -> Bool {
         guard provider.status == .error else { return false }
-        let terminalCodes: Set<String> = ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in"]
+        let terminalCodes: Set<String> = ["tos_violation", "account_disabled", "unsupported_client", "not_logged_in", "auth_persist_failed"]
         return terminalCodes.contains(provider.errorCode ?? "")
     }
 

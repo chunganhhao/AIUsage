@@ -109,11 +109,15 @@ public actor CodexResetCreditsOperations {
             throw ProviderError("reset_card_unavailable", "The selected reset card is no longer available.")
         }
         let path = NSString(string: credential.credential).expandingTildeInPath
-        try provider.validateResetIdentity(provider.loadCredentials(from: path), identity: identity)
+        let verifiedCreds = try await provider.verifyResetGuardBeforeConsume(
+            fallbackCreds: context.creds,
+            credentialPath: path,
+            identity: identity
+        )
         try Task.checkCancellation()
         let journalKey = key + ":credit:" + creditID
         let requestID = try requestID(for: journalKey)
-        let outcome = try await provider.submitResetCredit(creds: context.creds, creditID: creditID, requestID: requestID)
+        let outcome = try await provider.submitResetCredit(creds: verifiedCreds, creditID: creditID, requestID: requestID)
         pending?.removeValue(forKey: journalKey)
         // 已知服务端结果必须保留；清理失败只会让下次仍使用安全的旧 ID。
         try? saveJournal()

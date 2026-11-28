@@ -198,6 +198,7 @@ class ProxyViewModel: ObservableObject {
     /// Prevents a stale throttle event from triggering a redundant `objectWillChange` after
     /// a synchronous flush already refreshed the UI.
     private var logsDirty = false
+    var isRestoringCodexProxyRoute = false
     /// Throttle window for coalescing log-driven UI refreshes. Individual log writes still hit
     /// storage immediately; only the SwiftUI invalidation is batched.
     static let logsPublishInterval: TimeInterval = 0.5
@@ -251,6 +252,28 @@ class ProxyViewModel: ObservableObject {
     /// 互斥：监听 Codex 订阅账号激活通知。账号写 ~/.codex/auth.json 前，先停用正在运行的
     /// Codex 代理并还原 config.toml，避免两条轨道同时改 ~/.codex 造成冲突与统计串台。
     private func observeCodexAccountActivation() {
+        ProviderActivationManager.shared.deactivateCodexProxyBeforeSwitch = { [weak self] in
+            if GlobalProxyManager.codex.isEnabled {
+                await GlobalProxyManager.codex.disable()
+            }
+            guard let self, let id = self.activatedCodexConfigId else { return }
+            await self.deactivateConfiguration(id)
+        }
+        ProviderActivationManager.shared.isCodexProxyActive = { [weak self] in
+            if GlobalProxyManager.codex.isEnabled {
+                return true
+            }
+            guard let self else { return false }
+            return self.activatedCodexConfigId != nil
+        }
+        ProviderActivationManager.shared.isCodexProxyBusy = { [weak self] in
+            if GlobalProxyManager.codex.isBusy {
+                return true
+            }
+            guard let self else { return false }
+            return self.isRestoringCodexProxyRoute
+                || self.operationInProgressConfigIds.contains(where: { self.nodeIsCodex($0) })
+        }
         NotificationCenter.default.addObserver(
             forName: .codexSubscriptionAccountActivating,
             object: nil,
@@ -834,6 +857,14 @@ class ProxyViewModel: ObservableObject {
         }
 
         let isCodex = config.nodeType.isCodex
+        if isCodex, ProviderActivationManager.shared.isCodexSwitchInProgress {
+            throw ProxyRuntimeError.proxyStartFailed(
+                AppSettings.shared.t(
+                    "A Codex account switch is in progress. Wait for it to finish before activating a Codex proxy node.",
+                    "正在切换 Codex 账号，请等待完成后再启用 Codex 代理节点。"
+                )
+            )
+        }
 
         // Codex 全局代理开着时，节点列表的「接入」就是热切换上游，不要抛 Claude 文案、也不要再写一份直连 config.toml。
         if isCodex, GlobalProxyManager.codex.isEnabled {
@@ -865,6 +896,14 @@ class ProxyViewModel: ObservableObject {
             proxyOnlyRunningIds.remove(id)
             saveProxyOnlyIds()
             do {
+                if isCodex, ProviderActivationManager.shared.isCodexSwitchInProgress {
+                    throw ProxyRuntimeError.proxyStartFailed(
+                        AppSettings.shared.t(
+                            "A Codex account switch started while activating this node. Proxy activation was rolled back.",
+                            "启用节点期间开始了 Codex 账号切换，已回滚代理激活。"
+                        )
+                    )
+                }
                 try persistActivationSelection(config.id, touchLastUsedAt: true, isCodex: isCodex)
             } catch {
                 do {

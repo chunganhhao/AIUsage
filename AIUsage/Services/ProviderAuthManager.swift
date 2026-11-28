@@ -376,6 +376,9 @@ enum ProviderAuthManager {
                 return try validateLocalAuthFileMetadata(credential: credential)
             }
         }
+        if let codex = provider as? CodexProvider, credential.authMethod == .authFile {
+            return try await codex.fetchUsageForReconnect(with: credential)
+        }
         return try await provider.fetchUsage(with: credential)
     }
 
@@ -514,15 +517,20 @@ enum ProviderAuthManager {
         } else {
             data = try Data(contentsOf: sourceURL)
         }
-        try data.write(to: destinationURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
+        try CodexCredentialPolicy.writePrivateAuthData(data, to: destinationURL)
         return destinationURL.path
     }
 
     private static func managedImportDirectory(for providerId: String) throws -> URL {
-        let directory = try ProviderManagedImportStore.managedImportsRootDirectory()
-            .appendingPathComponent(providerId, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let root = try ProviderManagedImportStore.managedImportsRootDirectory()
+        let directory = root.appendingPathComponent(providerId, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         return directory
     }
 }
