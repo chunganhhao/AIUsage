@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import Darwin.membership
 import Foundation
@@ -4246,6 +4247,633 @@ private actor Attempts {
                         && ((try? fm.contentsOfDirectory(atPath: r6NonInhDenyDeleteLeaf.path)) ?? ["nonempty"]).isEmpty,
                       "[R6-P2-1] non-inheritable deny-delete 0700 leaf positive control hosts 0700/0600 snapshots and cleans up to 0 files/dirs")
         }
+
+        // [PerfFixRound2] Performance & CPU Lag Optimization Round 2 checks
+        let plistData = try Data(contentsOf: repoRoot.appendingPathComponent("AIUsage/Info.plist"))
+        let plistDict = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] ?? [:]
+        try check(
+            (plistDict["SUAllowsAutomaticUpdates"] as? Bool) == false
+                && (plistDict["SUAutomaticallyUpdate"] as? Bool) == false
+                && (plistDict["SUEnableAutomaticChecks"] as? Bool) == false
+                && (plistDict["CFBundleShortVersionString"] as? String) == "0.16.1"
+                && (plistDict["CFBundleVersion"] as? String) == "0.16.1",
+            "[PerfFixRound2 §6.1] Info.plist hard-disables Sparkle automatic updates (SUAllowsAutomaticUpdates=false) and defaults checks/updates off while preserving 0.16.1"
+        )
+
+        let aiUsageAppSrc = try String(contentsOf: repoRoot.appendingPathComponent("AIUsage/AIUsageApp.swift"), encoding: .utf8)
+        try check(
+            aiUsageAppSrc.contains("func checkForUpdates() {\n        updaterController?.updater.checkForUpdates()\n    }"),
+            "[PerfFixRound2 §6.1] Manual checkForUpdates remains ungated"
+        )
+        try check(
+            aiUsageAppSrc.contains("mainWindows.forEach { $0.orderOut(nil) }\n            ProviderRefreshCoordinator.shared.handleSurfaceVisibilityOrWake()"),
+            "[PerfFixRound2 §8.2] Silent launch orderOut notifies ProviderRefreshCoordinator of visibility transition"
+        )
+
+        // Sparkle 2.6.0 SUHost + SPUUpdaterSettings precedence model:
+        // - `SUAllowsAutomaticUpdates` is Info.plist-only (`objectForInfoDictionaryKey:`).
+        // - `SUEnableAutomaticChecks` & `SUAutomaticallyUpdate` resolve UserDefaults first, then Info.plist.
+        // - `SPUUpdater.automaticallyDownloadsUpdates` = allowsAutomaticUpdates && automaticallyDownloadsUpdatesSetting.
+        func sparkleHostBool(_ key: String, defaults: [String: Bool], plistDict: [String: Any]) -> Bool {
+            if let persisted = defaults[key] { return persisted }
+            return (plistDict[key] as? Bool) ?? false
+        }
+        let allowsAutomaticUpdates = (plistDict["SUAllowsAutomaticUpdates"] as? Bool) ?? true
+        let probeBase = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let freshAutoChecks = sparkleHostBool("SUEnableAutomaticChecks", defaults: [:], plistDict: plistDict)
+        let freshAutoDownloads = allowsAutomaticUpdates && sparkleHostBool("SUAutomaticallyUpdate", defaults: [:], plistDict: plistDict)
+        try check(
+            !allowsAutomaticUpdates
+                && !freshAutoChecks
+                && !freshAutoDownloads
+                && !SparkleUpdateProbeFixture.shouldRunAutomaticUpdateProbe(
+                    automaticallyChecksForUpdates: freshAutoChecks,
+                    lastProbeAt: nil,
+                    now: probeBase
+                ),
+            "[PerfFixRound2 §6.1] Fresh personal build blocks automatic checks, automatic downloads, and launch probe"
+        )
+
+        let upgradeDefaults = ["SUEnableAutomaticChecks": true, "SUAutomaticallyUpdate": true]
+        let upgradeAutoChecks = sparkleHostBool("SUEnableAutomaticChecks", defaults: upgradeDefaults, plistDict: plistDict)
+        let upgradeAutoDownloads = allowsAutomaticUpdates && sparkleHostBool("SUAutomaticallyUpdate", defaults: upgradeDefaults, plistDict: plistDict)
+        try check(
+            !allowsAutomaticUpdates
+                && upgradeAutoChecks
+                && !upgradeAutoDownloads,
+            "[PerfFixRound2 §6.1] Upgrade with persisted SUAutomaticallyUpdate=true & SUEnableAutomaticChecks=true still blocks automatic download/install while keeping check-only opt-in"
+        )
+        try check(
+            SparkleUpdateProbeFixture.shouldRunAutomaticUpdateProbe(
+                automaticallyChecksForUpdates: true,
+                lastProbeAt: nil,
+                now: probeBase
+            ) && !SparkleUpdateProbeFixture.shouldRunAutomaticUpdateProbe(
+                automaticallyChecksForUpdates: true,
+                lastProbeAt: probeBase,
+                now: probeBase.addingTimeInterval(899)
+            ) && SparkleUpdateProbeFixture.shouldRunAutomaticUpdateProbe(
+                automaticallyChecksForUpdates: true,
+                lastProbeAt: probeBase,
+                now: probeBase.addingTimeInterval(900)
+            ),
+            "[PerfFixRound2] automatic update probe honors 900s throttle when enabled"
+        )
+
+        let contentViewSrc = try String(contentsOf: repoRoot.appendingPathComponent("AIUsage/Views/ContentView.swift"), encoding: .utf8)
+        let sidebarFooterSection = contentViewSrc.components(separatedBy: "private struct SidebarFooterView: View").last ?? ""
+        let contentViewMainSection = contentViewSrc.components(separatedBy: "private struct UnusedNodeRuntimeAlertHost: View").first ?? ""
+        try check(
+            !sidebarFooterSection.contains("repeatForever")
+                && !sidebarFooterSection.contains("@State private var pulse")
+                && !contentViewMainSection.contains("@ObservedObject private var proxyVM")
+                && contentViewSrc.contains("UnusedNodeRuntimeAlertHost")
+                && contentViewSrc.contains("$unusedNodeRuntimePrompt.removeDuplicates()"),
+            "[PerfFixRound2] ContentView removes repeatForever update pulse and isolates ProxyViewModel prompt observer"
+        )
+
+        // Heatmap cell hit-testing
+        let hitOrigin = HeatmapCellHitTestFixture.cellIndex(at: CGPoint(x: 0, y: 0), visibleWeeks: 26, cellSide: 10, spacing: 3)
+        let hitLast = HeatmapCellHitTestFixture.cellIndex(at: CGPoint(x: 25 * 13 + 10, y: 6 * 13 + 10), visibleWeeks: 26, cellSide: 10, spacing: 3)
+        try check(
+            hitOrigin?.week == 0 && hitOrigin?.day == 0
+                && hitLast?.week == 25 && hitLast?.day == 6
+                && HeatmapCellHitTestFixture.cellIndex(at: CGPoint(x: 11.5, y: 5), visibleWeeks: 26, cellSide: 10, spacing: 3) == nil
+                && HeatmapCellHitTestFixture.cellIndex(at: CGPoint(x: 5, y: 11.5), visibleWeeks: 26, cellSide: 10, spacing: 3) == nil
+                && HeatmapCellHitTestFixture.cellIndex(at: CGPoint(x: -1, y: 0), visibleWeeks: 26, cellSide: 10, spacing: 3) == nil
+                && HeatmapCellHitTestFixture.cellIndex(at: CGPoint(x: 26 * 13, y: 0), visibleWeeks: 26, cellSide: 10, spacing: 3) == nil
+                && HeatmapCellHitTestFixture.cellIndex(at: CGPoint(x: 0, y: 0), visibleWeeks: 0, cellSide: 10, spacing: 3) == nil,
+            "[PerfFixRound2] Heatmap Canvas cellIndex handles cells, gaps, edges, and bounds accurately"
+        )
+
+        let heatmapFileSrc = try String(contentsOf: repoRoot.appendingPathComponent("AIUsage/Views/DashboardView+Heatmap.swift"), encoding: .utf8)
+        let dashboardFileSrc = try String(contentsOf: repoRoot.appendingPathComponent("AIUsage/Views/DashboardView.swift"), encoding: .utf8)
+        let proxyStatsFileSrc = try String(contentsOf: repoRoot.appendingPathComponent("AIUsage/Views/ProxyStatsView.swift"), encoding: .utf8)
+        try check(
+            heatmapFileSrc.contains("Canvas {")
+                && heatmapFileSrc.contains(".onContinuousHover(coordinateSpace: .local)")
+                && heatmapFileSrc.contains("guard nextCell != hoveredCell else { return }")
+                && dashboardFileSrc.contains("HeatmapFloatingTooltipHost")
+                && !dashboardFileSrc.contains("activeHeatmapTooltip")
+                && proxyStatsFileSrc.contains("HeatmapFloatingTooltipHost")
+                && !proxyStatsFileSrc.contains("activeHeatmapTooltip"),
+            "[PerfFixRound2] Heatmap uses single Canvas + continuous hover and isolates tooltip state from parent views"
+        )
+
+        // HeatmapTooltipController deduplication and source-scoped clearing
+        let tooltipOk = await MainActor.run { () -> Bool in
+            let tooltipCtrl = HeatmapTooltipController()
+            var tooltipEmitCount = 0
+            let tooltipSub = tooltipCtrl.objectWillChange.sink { _ in tooltipEmitCount += 1 }
+            let anchorA = CGRect(x: 10, y: 20, width: 10, height: 10)
+            tooltipCtrl.update(HeatmapTooltipPresentation(sourceID: "claude", anchor: anchorA, identity: "claude|1"), for: "claude")
+            tooltipCtrl.update(HeatmapTooltipPresentation(sourceID: "claude", anchor: anchorA, identity: "claude|1"), for: "claude")
+            tooltipCtrl.update(nil, for: "codex")
+            let firstOk = tooltipEmitCount == 1 && tooltipCtrl.presentation?.sourceID == "claude"
+            tooltipCtrl.update(nil, for: "claude")
+            let secondOk = tooltipEmitCount == 2 && tooltipCtrl.presentation == nil
+            tooltipSub.cancel()
+            return firstOk && secondOk
+        }
+        try check(tooltipOk, "[PerfFixRound2] HeatmapTooltipController deduplicates identical updates, ignores unrelated clears, and clears on matching exit")
+
+        // SingleDeadlineTimelineSchedule
+        let deadline = Date(timeIntervalSince1970: 1_700_000_500)
+        let schedule = SingleDeadlineTimelineSchedule(deadline: deadline)
+        let beforeEntries = schedule.entries(from: deadline.addingTimeInterval(-60), mode: .normal)
+        let atEntries = schedule.entries(from: deadline, mode: .normal)
+        let afterEntries = schedule.entries(from: deadline.addingTimeInterval(10), mode: .normal)
+        try check(
+            beforeEntries == [deadline.addingTimeInterval(-60), deadline]
+                && atEntries == [deadline]
+                && afterEntries == [deadline.addingTimeInterval(10)],
+            "[PerfFixRound2] SingleDeadlineTimelineSchedule schedules only start and deadline without 1Hz polling"
+        )
+
+        // AppState objectWillChange coalescer (burst 5 -> 1, immediate dirty flag, re-entrant schedule)
+        final class CoalescerProbeBox: @unchecked Sendable {
+            var coalescer: AppStateCoalescerFixture?
+            var flushes = 0
+            var didReenter = false
+            var sub: AnyCancellable?
+        }
+        let coalescerBox = CoalescerProbeBox()
+        let syncDirtyOk = await MainActor.run { () -> Bool in
+            let coalescer = AppStateCoalescerFixture()
+            coalescerBox.coalescer = coalescer
+            coalescerBox.sub = coalescer.objectWillChange.sink { _ in
+                coalescerBox.flushes += 1
+                if !coalescerBox.didReenter {
+                    coalescerBox.didReenter = true
+                    coalescer.triggerUpstreamBurst()
+                }
+            }
+            for _ in 0..<5 {
+                coalescer.triggerUpstreamBurst()
+            }
+            return coalescer.providerGroupsCacheDirty && coalescerBox.flushes == 0
+        }
+        try check(syncDirtyOk, "[PerfFixRound2] AppState coalescer marks cache dirty synchronously and defers objectWillChange flush")
+        try await Task.sleep(for: .milliseconds(80))
+        let flushesAfterDrain = await MainActor.run { () -> Int in
+            coalescerBox.sub?.cancel()
+            coalescerBox.coalescer = nil
+            return coalescerBox.flushes
+        }
+        try check(
+            flushesAfterDrain == 2,
+            "[PerfFixRound2] AppState coalescer batches 5 bursts into 1 flush and honors re-entrant trigger"
+        )
+
+        // ProviderCard & ProviderRefreshCoordinator source invariants
+        let cardShadowSection = providerCardSrc.components(separatedBy: ".overlay(").first ?? ""
+        try check(
+            !providerCardSrc.contains("@ObservedObject private var cpaGateway")
+                && cardShadowSection.contains(".shadow(color: cardShadowColor"),
+            "[PerfFixRound2] ProviderCard removes unused cpaGateway observation and places shadow inside background"
+        )
+        let coordSrc = try String(contentsOf: repoRoot.appendingPathComponent("AIUsage/ViewModels/ProviderRefreshCoordinator.swift"), encoding: .utf8)
+        try check(
+            coordSrc.contains("setupCallAnalyticsAutoSync(now: now, forceReschedule: isWake)\n        }\n        guard becameVisible || isWake")
+                && coordSrc.contains("func setupCallAnalyticsAutoSync(now: Date = Date(), forceReschedule: Bool = false)")
+                && coordSrc.contains("guard let interval = effectiveTimerInterval(configuredSeconds: settings.autoRefreshInterval)"),
+            "[PerfFixRound2] ProviderRefreshCoordinator enforces hidden-window interval floor and deadline anchoring on callAnalyticsSyncTimer"
+        )
+
+        // [PerfFixRound2 §6.2] Call Analytics virtual-clock scheduler gates
+        let (sc1Offsets, sc2Offsets, sc3Offsets, sc4Offsets, sc5DisabledOK, sc5HiddenOK, sc5MidHideOK, sc6BackwardOffsets) = await MainActor.run {
+            // 1. Default 300s, hidden main window, popover toggled open/close every 120s over 1200s -> 4 fires at [300, 600, 900, 1200]
+            let sc1 = CallAnalyticsTimerFixture(autoRefreshInterval: 300)
+            for step in 1...9 {
+                sc1.advance(to: TimeInterval(step * 120))
+                sc1.togglePopover(step % 2 == 1)
+            }
+            sc1.advance(to: 1200)
+
+            // 2. Default 300s, non-overdue wakes at t=100 & t=200 + sleep (300->700) + wake at 700 (overdue catch-up without double-fire)
+            let sc2 = CallAnalyticsTimerFixture(autoRefreshInterval: 300)
+            sc2.advance(to: 100); sc2.wake()
+            sc2.advance(to: 200); sc2.wake()
+            sc2.advance(to: 300)
+            sc2.sleepWithoutFiring(to: 700); sc2.wake()
+            sc2.advance(to: 1000)
+
+            // 3. 60s configured, steady hidden over 1200s -> 300s hidden floor [300, 600, 900, 1200]
+            let sc3 = CallAnalyticsTimerFixture(autoRefreshInterval: 60)
+            sc3.advance(to: 1200)
+
+            // 4. 60s configured, alternating 60s <-> 300s transitions honor anchor without starvation
+            let sc4 = CallAnalyticsTimerFixture(autoRefreshInterval: 60)
+            sc4.advance(to: 40); sc4.togglePopover(true)
+            sc4.advance(to: 45); sc4.togglePopover(false)
+            sc4.advance(to: 80); sc4.togglePopover(true)
+            sc4.advance(to: 82); sc4.togglePopover(false)
+            sc4.advance(to: 84); sc4.togglePopover(true)
+            sc4.advance(to: 90); sc4.togglePopover(false)
+            sc4.advance(to: 380)
+
+            // 5. Disabled / hidden callAnalytics / mid-run hiding -> 0 fires & timer invalidated
+            let sc5Disabled = CallAnalyticsTimerFixture(autoRefreshInterval: 0)
+            sc5Disabled.advance(to: 1200)
+            let sc5Hidden = CallAnalyticsTimerFixture(autoRefreshInterval: 60, hiddenSidebarSections: [AppSection.callAnalytics.rawValue])
+            sc5Hidden.advance(to: 1200)
+            let sc5MidHide = CallAnalyticsTimerFixture(autoRefreshInterval: 300)
+            sc5MidHide.advance(to: 100)
+            sc5MidHide.settings.hiddenSidebarSections = [AppSection.callAnalytics.rawValue]
+            sc5MidHide.reconfigureCallAnalytics()
+            sc5MidHide.advance(to: 1200)
+
+            // 6. Backward clock jump re-anchors cleanly without stalling > interval
+            let sc6 = CallAnalyticsTimerFixture(autoRefreshInterval: 300)
+            sc6.advance(to: 100)
+            sc6.stepClockBackward(to: -200)
+            sc6.advance(to: 100)
+
+            return (
+                sc1.syncOffsets,
+                sc2.syncOffsets,
+                sc3.syncOffsets,
+                sc4.syncOffsets,
+                sc5Disabled.syncOffsets.isEmpty && sc5Disabled.callAnalyticsSyncTimer == nil,
+                sc5Hidden.syncOffsets.isEmpty && sc5Hidden.callAnalyticsSyncTimer == nil,
+                sc5MidHide.syncOffsets.isEmpty && sc5MidHide.callAnalyticsSyncTimer == nil,
+                sc6.syncOffsets
+            )
+        }
+        try check(sc1Offsets == [300, 600, 900, 1200], "[PerfFixRound2 §6.2] 300s default with 120s popover toggles fires 4 times at 300/600/900/1200s (0 starvation)")
+        try check(sc2Offsets == [300, 700, 1000], "[PerfFixRound2 §6.2] Wakes keep deadline without losing tick and sleep catch-up fires once without double-fire")
+        try check(sc3Offsets == [300, 600, 900, 1200], "[PerfFixRound2 §6.2] 60s configured while hidden enforces 300s background floor")
+        try check(sc4Offsets == [80, 380], "[PerfFixRound2 §6.2] Alternating 60s <-> 300s visibility preserves anchor and catches overdue sync")
+        try check(sc5DisabledOK && sc5HiddenOK && sc5MidHideOK, "[PerfFixRound2 §6.2] autoRefreshInterval=0 and hidden callAnalytics invalidate timer with 0 syncs")
+        try check(sc6BackwardOffsets == [100], "[PerfFixRound2 §6.2] Backward clock skew re-anchors cleanly and fires after one interval")
+
+        // [PerfFixRound2 §8.2] Unobserved hide & silent-launch orderOut visibility gates
+        let (sc7Offsets, sc7LastSurfaceVisible, sc8Offsets, sc9EarlyOffsets, sc9FinalOffsets) = await MainActor.run {
+            // 7. Unobserved hide at t=50 (no hide event before 60s timer fires) -> defers to [300], heals lastSurfaceVisible
+            let sc7 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, isMainWindowVisible: true)
+            sc7.advance(to: 50)
+            sc7.isMainWindowVisible = false
+            sc7.advance(to: 300)
+
+            // 8. Explicit hide reported after orderOut at t=50, reopen at t=70 -> [70, 130, 190]
+            let sc8 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, isMainWindowVisible: true)
+            sc8.advance(to: 50)
+            sc8.isMainWindowVisible = false
+            sc8.handleSurfaceVisibilityOrWake(isWake: false, now: sc8.clock)
+            sc8.advance(to: 70)
+            sc8.isMainWindowVisible = true
+            sc8.handleSurfaceVisibilityOrWake(isWake: false, now: sc8.clock)
+            sc8.advance(to: 190)
+
+            // 9. Unobserved hide at t=50 -> t=60 defer heals lastSurfaceVisible -> reopen at t=70 -> [70, 130, 190]
+            let sc9 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, isMainWindowVisible: true)
+            sc9.advance(to: 50)
+            sc9.isMainWindowVisible = false
+            sc9.advance(to: 70)
+            let sc9Early = sc9.syncOffsets
+            sc9.isMainWindowVisible = true
+            sc9.handleSurfaceVisibilityOrWake(isWake: false, now: sc9.clock)
+            sc9.advance(to: 190)
+
+            return (sc7.syncOffsets, sc7.lastSurfaceVisible, sc8.syncOffsets, sc9Early, sc9.syncOffsets)
+        }
+        try check(
+            sc7Offsets == [300] && !sc7LastSurfaceVisible,
+            "[PerfFixRound2 §8.2] Unobserved hide at t=50 suppresses premature 60s sync, defers to 300s, and heals lastSurfaceVisible"
+        )
+        try check(
+            sc8Offsets == [70, 130, 190],
+            "[PerfFixRound2 §8.2] Explicit hide after orderOut at t=50 and reopen at t=70 restores [70, 130, 190] cadence"
+        )
+        try check(
+            sc9EarlyOffsets.isEmpty && sc9FinalOffsets == [70, 130, 190],
+            "[PerfFixRound2 §8.2] Unobserved hide healed at t=60 recognizes t=70 reopen transition [70, 130, 190]"
+        )
+
+        // [PerfFixRound2 §10.2 + §12.2] Async Task/flush scheduler gates across timer & handler orders
+        let (
+            sc10Analytics, sc10Local, sc10Visible, sc10AutoInterval,
+            sc11Analytics, sc11Local, sc11Visible, sc11AutoInterval,
+            sc12Analytics, sc12Local, sc12Visible, sc12AutoInterval,
+            sc13Analytics, sc13Local, sc13PreDrain, sc13At300, sc13Visible, sc13AutoInterval,
+            sc14Analytics, sc14Local, sc14PreDrain, sc14At300, sc14Visible, sc14AutoInterval,
+            sc15Analytics, sc15Local, sc15Visible, sc15AutoInterval,
+            sc16ManualFlushes, sc16EmptyFlushes, sc16EmptyStamp
+        ) = await Task { @MainActor () -> (
+            [TimeInterval], [TimeInterval], Bool, TimeInterval?,
+            [TimeInterval], [TimeInterval], Bool, TimeInterval?,
+            [TimeInterval], [TimeInterval], Bool, TimeInterval?,
+            [TimeInterval], [TimeInterval], [TimeInterval], [TimeInterval], Bool, TimeInterval?,
+            [TimeInterval], [TimeInterval], [TimeInterval], [TimeInterval], Bool, TimeInterval?,
+            [TimeInterval], [TimeInterval], Bool, TimeInterval?,
+            [TimeInterval], [TimeInterval], Date?
+        ) in
+            // 10. Codex §10.2 race: Analytics 60s + local 180s, hide at 59.75, Analytics fires at 60, late hide handler at 60.25 -> Analytics [300], local [360]
+            let sc10 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, claudeCodeRefreshInterval: 180, isMainWindowVisible: true)
+            await sc10.advanceAsync(to: 59.75)
+            sc10.isMainWindowVisible = false
+            await sc10.advanceAsync(to: 60.25)
+            await sc10.deliverVisibilityAndDrain()
+            await sc10.advanceAsync(to: 550)
+
+            // 11. Unobserved hide with no visibility handler arriving -> Analytics [300], local [360]
+            let sc11 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, claudeCodeRefreshInterval: 180, isMainWindowVisible: true)
+            await sc11.advanceAsync(to: 59.75)
+            sc11.isMainWindowVisible = false
+            await sc11.advanceAsync(to: 550)
+
+            // 12. Control: hide handler arrives at 59.875 before Analytics timer fires -> Analytics [300], local [359.875]
+            let sc12 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, claudeCodeRefreshInterval: 180, isMainWindowVisible: true)
+            await sc12.advanceAsync(to: 59.75)
+            sc12.isMainWindowVisible = false
+            await sc12.advanceAsync(to: 59.875)
+            await sc12.deliverVisibilityAndDrain()
+            await sc12.advanceAsync(to: 550)
+
+            // 13. §12.2 Show tie at t=300, Analytics-first (queued local Task held until after both callbacks)
+            let sc13 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, claudeCodeRefreshInterval: 180, isMainWindowVisible: false)
+            await sc13.advanceAsync(to: 299.75, preferLocalOnTie: false)
+            sc13.isMainWindowVisible = true
+            sc13.stepSyncCallbacks(at: 300.0, preferLocalOnTie: false)
+            let sc13BeforeDrain = sc13.localStatsOffsets
+            await sc13.drainPendingLocalTasks()
+            let sc13AfterDrainAt300 = sc13.localStatsOffsets
+            await sc13.advanceAsync(to: 300.25, preferLocalOnTie: false)
+            await sc13.deliverVisibilityAndDrain()
+            await sc13.advanceAsync(to: 550, preferLocalOnTie: false)
+
+            // 14. §12.2 Exact repro: Show tie at t=300, Local-first (queued local Task held until after BOTH callbacks -> single flush [300])
+            let sc14 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, claudeCodeRefreshInterval: 180, isMainWindowVisible: false)
+            await sc14.advanceAsync(to: 299.75, preferLocalOnTie: true)
+            sc14.isMainWindowVisible = true
+            sc14.stepSyncCallbacks(at: 300.0, preferLocalOnTie: true)
+            let sc14BeforeDrain = sc14.localStatsOffsets
+            await sc14.drainPendingLocalTasks()
+            let sc14AfterDrainAt300 = sc14.localStatsOffsets
+            await sc14.advanceAsync(to: 300.25, preferLocalOnTie: true)
+            await sc14.deliverVisibilityAndDrain()
+            await sc14.advanceAsync(to: 550, preferLocalOnTie: true)
+
+            // 15. §12.2 Control: show visibility handler arrives FIRST at 299.875 before either 300.0 timer
+            let sc15 = CallAnalyticsTimerFixture(autoRefreshInterval: 60, claudeCodeRefreshInterval: 180, isMainWindowVisible: false)
+            await sc15.advanceAsync(to: 299.75)
+            sc15.isMainWindowVisible = true
+            await sc15.advanceAsync(to: 299.875)
+            await sc15.deliverVisibilityAndDrain()
+            await sc15.advanceAsync(to: 550)
+
+            // 16. Manual refresh remains unblocked; empty active local providers do not dirty lastLocalStatsRefreshAt
+            let sc16Manual = CallAnalyticsTimerFixture(autoRefreshInterval: 60, claudeCodeRefreshInterval: 180, isMainWindowVisible: true)
+            sc16Manual.refreshLocalTokenStatsOnly(now: sc16Manual.clock)
+            sc16Manual.refreshLocalTokenStatsOnly(now: sc16Manual.clock)
+            await sc16Manual.drainPendingLocalTasks()
+
+            let sc16Empty = CallAnalyticsTimerFixture(
+                autoRefreshInterval: 60,
+                claudeCodeRefreshInterval: 180,
+                selectedLocalProviders: [],
+                isMainWindowVisible: true
+            )
+            await sc16Empty.advanceAsync(to: 180)
+
+            return (
+                sc10.syncOffsets, sc10.localStatsOffsets, sc10.lastSurfaceVisible, sc10.lastAutoRefreshEffectiveInterval,
+                sc11.syncOffsets, sc11.localStatsOffsets, sc11.lastSurfaceVisible, sc11.lastAutoRefreshEffectiveInterval,
+                sc12.syncOffsets, sc12.localStatsOffsets, sc12.lastSurfaceVisible, sc12.lastAutoRefreshEffectiveInterval,
+                sc13.syncOffsets, sc13.localStatsOffsets, sc13BeforeDrain, sc13AfterDrainAt300, sc13.lastSurfaceVisible, sc13.lastAutoRefreshEffectiveInterval,
+                sc14.syncOffsets, sc14.localStatsOffsets, sc14BeforeDrain, sc14AfterDrainAt300, sc14.lastSurfaceVisible, sc14.lastAutoRefreshEffectiveInterval,
+                sc15.syncOffsets, sc15.localStatsOffsets, sc15.lastSurfaceVisible, sc15.lastAutoRefreshEffectiveInterval,
+                sc16Manual.localStatsOffsets, sc16Empty.localStatsOffsets, sc16Empty.lastLocalStatsRefreshAt
+            )
+        }.value
+        try check(
+            sc10Analytics == [300] && sc10Local == [360] && !sc10Visible && sc10AutoInterval == 300,
+            "[PerfFixRound2 §10.2] Timer-before-hide-handler race keeps Analytics [300] and rearms local stats to 300s hidden cadence ([360])"
+        )
+        try check(
+            sc11Analytics == [300] && sc11Local == [360] && !sc11Visible && sc11AutoInterval == 300,
+            "[PerfFixRound2 §10.2] Unobserved hide without handler still enforces 300s floor on both Analytics ([300]) and local stats ([360])"
+        )
+        try check(
+            sc12Analytics == [300] && sc12Local == [359.875] && !sc12Visible && sc12AutoInterval == 300,
+            "[PerfFixRound2 §10.2] Control hide-handler-before-timer enforces 300s floor (Analytics [300], local [359.875])"
+        )
+        try check(
+            sc13PreDrain.isEmpty && sc13At300 == [300] && sc13Analytics == [300, 360, 420, 480, 540] && sc13Local == [300, 480] && sc13Visible && sc13AutoInterval == 60,
+            "[PerfFixRound2 §12.2] Show tie Analytics-first produces single flush [300] and foreground cadence"
+        )
+        try check(
+            sc14PreDrain.isEmpty && sc14At300 == [300] && sc14Analytics == [300, 360, 420, 480, 540] && sc14Local == [300, 480] && sc14Visible && sc14AutoInterval == 60,
+            "[PerfFixRound2 §12.2] Show tie Local-first with pending Task held produces single flush [300] (no duplicate) and foreground cadence"
+        )
+        try check(
+            sc15Analytics == [299.875, 359.875, 419.875, 479.875, 539.875] && sc15Local == [299.875, 479.875] && sc15Visible && sc15AutoInterval == 60,
+            "[PerfFixRound2 §12.2] Control show visibility-handler-before-timer triggers single catch-up at 299.875"
+        )
+        try check(
+            sc16ManualFlushes == [0, 0] && sc16EmptyFlushes.isEmpty && sc16EmptyStamp == nil,
+            "[PerfFixRound2 §12.2] Manual local refresh stays unblocked and empty active local providers leave lastLocalStatsRefreshAt nil"
+        )
+
+        // [PerfFixRound2 §14.2] Task-start eligibility recheck and non-empty-only enqueue stamping
+        let (
+            sc17DeselectFlushes, sc17DeselectStamp,
+            sc17HideFlushes, sc17HideStamp,
+            sc18StampAt300, sc18FlushesAt300, sc18FinalFlushes
+        ) = await Task { @MainActor () -> (
+            [TimeInterval], Date?,
+            [TimeInterval], Date?,
+            Date?, [TimeInterval], [TimeInterval]
+        ) in
+            // 17a. Deselecting last local source after enqueue but before queued Task runs -> 0 flushes & stamp restored
+            let sc17Deselect = CallAnalyticsTimerFixture(
+                autoRefreshInterval: 60,
+                claudeCodeRefreshInterval: 180,
+                selectedLocalProviders: ["claude"],
+                isMainWindowVisible: true
+            )
+            sc17Deselect.stepSyncCallbacks(at: 180.0)
+            sc17Deselect.selectedProviderIds = { [] }
+            await sc17Deselect.drainPendingLocalTasks()
+
+            // 17b. Hiding last local source in sidebar after enqueue but before queued Task runs -> 0 flushes & stamp restored
+            let sc17Hide = CallAnalyticsTimerFixture(
+                autoRefreshInterval: 60,
+                claudeCodeRefreshInterval: 180,
+                selectedLocalProviders: ["claude"],
+                isMainWindowVisible: true
+            )
+            sc17Hide.stepSyncCallbacks(at: 180.0)
+            sc17Hide.settings.hiddenSidebarSections = [AgentKind.claude.section.rawValue]
+            await sc17Hide.drainPendingLocalTasks()
+
+            // 18. Empty catch-up reopen at t=300 leaves lastLocalStatsRefreshAt nil so enabling claude and reopening at t=305 flushes [305]
+            let sc18 = CallAnalyticsTimerFixture(
+                autoRefreshInterval: 60,
+                claudeCodeRefreshInterval: 180,
+                selectedLocalProviders: [],
+                isMainWindowVisible: false
+            )
+            await sc18.advanceAsync(to: 299.75)
+            sc18.isMainWindowVisible = true
+            await sc18.advanceAsync(to: 300.0)
+            let stampAt300 = sc18.lastLocalStatsRefreshAt
+            let flushesAt300 = sc18.localStatsOffsets
+
+            sc18.isMainWindowVisible = false
+            await sc18.deliverVisibilityAndDrain()
+            sc18.selectedProviderIds = { ["claude"] }
+            await sc18.advanceAsync(to: 305.0)
+            sc18.isMainWindowVisible = true
+            await sc18.deliverVisibilityAndDrain()
+
+            return (
+                sc17Deselect.localStatsOffsets, sc17Deselect.lastLocalStatsRefreshAt,
+                sc17Hide.localStatsOffsets, sc17Hide.lastLocalStatsRefreshAt,
+                stampAt300, flushesAt300, sc18.localStatsOffsets
+            )
+        }.value
+        try check(
+            sc17DeselectFlushes.isEmpty && sc17DeselectStamp == nil && sc17HideFlushes.isEmpty && sc17HideStamp == nil,
+            "[PerfFixRound2 §14.2] Deselecting or hiding last local source before queued Task runs suppresses flush and restores stamp"
+        )
+        try check(
+            sc18StampAt300 == nil && sc18FlushesAt300.isEmpty && sc18FinalFlushes == [305],
+            "[PerfFixRound2 §14.2] Empty catch-up leaves lastLocalStatsRefreshAt nil so subsequent eligible reopen at 305s flushes [305]"
+        )
+
+        // [PerfFixRound2 §16.2] Two overlapping abandoned tasks must not resurrect a phantom stamp
+        let (
+            sc19NilStampPending, sc19NilFlushesAfterDrain, sc19NilStampAfterDrain,
+            sc19NilFinalFlushes, sc19NilFinalStamp,
+            sc19PriorFlushesAfterDrain, sc19PriorStampAfterDrain,
+            sc19PriorFinalFlushes, sc19PriorFinalStamp, sc19BaseDate
+        ) = await Task { @MainActor () -> (
+            Date?, [TimeInterval], Date?,
+            [TimeInterval], Date?,
+            [TimeInterval], Date?,
+            [TimeInterval], Date?, Date
+        ) in
+            // 19a. Overlapping timer (180.0) + manual (180.25) both abandoned from nil baseline -> nil stamp, reopen at 185 flushes [185]
+            let sc19Nil = CallAnalyticsTimerFixture(
+                autoRefreshInterval: 60,
+                claudeCodeRefreshInterval: 180,
+                selectedLocalProviders: ["claude"],
+                isMainWindowVisible: true
+            )
+            await sc19Nil.advanceAsync(to: 179.75)
+            sc19Nil.stepSyncCallbacks(at: 180.0)
+            sc19Nil.sleepWithoutFiring(to: 180.25)
+            sc19Nil.refreshLocalTokenStatsOnly(now: sc19Nil.clock)
+            let sc19NilStampPending = sc19Nil.lastLocalStatsRefreshAt
+            sc19Nil.selectedProviderIds = { [] }
+            await sc19Nil.drainPendingLocalTasks()
+            let sc19NilFlushesAfterDrain = sc19Nil.localStatsOffsets
+            let sc19NilStampAfterDrain = sc19Nil.lastLocalStatsRefreshAt
+
+            sc19Nil.isMainWindowVisible = false
+            await sc19Nil.deliverVisibilityAndDrain()
+            sc19Nil.selectedProviderIds = { ["claude"] }
+            sc19Nil.sleepWithoutFiring(to: 185.0)
+            sc19Nil.isMainWindowVisible = true
+            await sc19Nil.deliverVisibilityAndDrain()
+
+            // 19b. Overlapping timer (180.0) + manual (180.25) both abandoned after prior flush at 50 -> preserves t=50 watermark, reopen at 185 flushes [50, 185]
+            let sc19Prior = CallAnalyticsTimerFixture(
+                autoRefreshInterval: 60,
+                claudeCodeRefreshInterval: 180,
+                selectedLocalProviders: ["claude"],
+                isMainWindowVisible: true
+            )
+            await sc19Prior.advanceAsync(to: 50.0)
+            sc19Prior.refreshLocalTokenStatsOnly(now: sc19Prior.clock)
+            await sc19Prior.drainPendingLocalTasks()
+            await sc19Prior.advanceAsync(to: 179.75)
+            sc19Prior.stepSyncCallbacks(at: 180.0)
+            sc19Prior.sleepWithoutFiring(to: 180.25)
+            sc19Prior.refreshLocalTokenStatsOnly(now: sc19Prior.clock)
+            sc19Prior.selectedProviderIds = { [] }
+            await sc19Prior.drainPendingLocalTasks()
+            let sc19PriorFlushesAfterDrain = sc19Prior.localStatsOffsets
+            let sc19PriorStampAfterDrain = sc19Prior.lastLocalStatsRefreshAt
+
+            sc19Prior.isMainWindowVisible = false
+            await sc19Prior.deliverVisibilityAndDrain()
+            sc19Prior.selectedProviderIds = { ["claude"] }
+            sc19Prior.sleepWithoutFiring(to: 185.0)
+            sc19Prior.isMainWindowVisible = true
+            await sc19Prior.deliverVisibilityAndDrain()
+
+            return (
+                sc19NilStampPending, sc19NilFlushesAfterDrain, sc19NilStampAfterDrain,
+                sc19Nil.localStatsOffsets, sc19Nil.lastLocalStatsRefreshAt,
+                sc19PriorFlushesAfterDrain, sc19PriorStampAfterDrain,
+                sc19Prior.localStatsOffsets, sc19Prior.lastLocalStatsRefreshAt, sc19Nil.baseDate
+            )
+        }.value
+        try check(
+            sc19NilStampPending == sc19BaseDate.addingTimeInterval(180.25)
+                && sc19NilFlushesAfterDrain.isEmpty
+                && sc19NilStampAfterDrain == nil
+                && sc19NilFinalFlushes == [185]
+                && sc19NilFinalStamp == sc19BaseDate.addingTimeInterval(185),
+            "[PerfFixRound2 §16.2] Two overlapping abandoned tasks from nil baseline clear pending stamp and reopen at 185s flushes [185]"
+        )
+        try check(
+            sc19PriorFlushesAfterDrain == [50]
+                && sc19PriorStampAfterDrain == sc19BaseDate.addingTimeInterval(50)
+                && sc19PriorFinalFlushes == [50, 185]
+                && sc19PriorFinalStamp == sc19BaseDate.addingTimeInterval(185),
+            "[PerfFixRound2 §16.2] Two overlapping abandoned tasks after prior flush at 50s preserve watermark 50s and reopen at 185s flushes [50, 185]"
+        )
+
+        // [PerfFixRound2 §18.2] Backward wall clock followed by an eligible refresh must advance watermark by token order
+        let (
+            sc20FlushesAt110, sc20StampAt110, sc20FlushesAt115,
+            sc20FinalFlushes, sc20FinalStamp, sc20BaseDate
+        ) = await Task { @MainActor () -> (
+            [TimeInterval], Date?, [TimeInterval],
+            [TimeInterval], Date?, Date
+        ) in
+            let sc20 = CallAnalyticsTimerFixture(
+                autoRefreshInterval: 60,
+                claudeCodeRefreshInterval: 180,
+                selectedLocalProviders: ["claude"],
+                isMainWindowVisible: false
+            )
+            await sc20.advanceAsync(to: 300.0)
+            sc20.sleepWithoutFiring(to: 100.0)
+            sc20.sleepWithoutFiring(to: 110.0)
+            sc20.refreshLocalTokenStatsOnly(now: sc20.clock)
+            await sc20.drainPendingLocalTasks()
+            let sc20FlushesAt110 = sc20.localStatsOffsets
+            let sc20StampAt110 = sc20.lastLocalStatsRefreshAt
+
+            sc20.sleepWithoutFiring(to: 115.0)
+            sc20.isMainWindowVisible = true
+            await sc20.deliverVisibilityAndDrain()
+            let sc20FlushesAt115 = sc20.localStatsOffsets
+
+            sc20.isMainWindowVisible = false
+            await sc20.deliverVisibilityAndDrain()
+            sc20.sleepWithoutFiring(to: 125.0)
+            sc20.isMainWindowVisible = true
+            await sc20.deliverVisibilityAndDrain()
+
+            return (
+                sc20FlushesAt110, sc20StampAt110, sc20FlushesAt115,
+                sc20.localStatsOffsets, sc20.lastLocalStatsRefreshAt, sc20.baseDate
+            )
+        }.value
+        try check(
+            sc20FlushesAt110 == [300, 110]
+                && sc20StampAt110 == sc20BaseDate.addingTimeInterval(110)
+                && sc20FlushesAt115 == [300, 110]
+                && sc20FinalFlushes == [300, 110, 125]
+                && sc20FinalStamp == sc20BaseDate.addingTimeInterval(125),
+            "[PerfFixRound2 §18.2] Backward wall clock followed by eligible refresh at 110s updates watermark to 110s, debounces 115s reopen, and flushes once at 125s"
+        )
     }
 
 }

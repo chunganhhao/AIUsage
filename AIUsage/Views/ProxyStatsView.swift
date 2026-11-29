@@ -20,7 +20,7 @@ struct ProxyStatsView: View {
     @State var contentWidth: CGFloat = 0
     @State var expandedModels: Set<String> = []
     @State var selectedModels: Set<String> = []
-    @State var activeHeatmapTooltip: HeatmapTooltipPresentation?
+    @State var tooltipHolder = HeatmapTooltipController.Holder()
 
     // MARK: - Types
 
@@ -178,24 +178,20 @@ struct ProxyStatsView: View {
                     }
                 }
 
-                if let activeHeatmapTooltip {
-                    HeatmapFloatingTooltipLayer(
-                        presentation: activeHeatmapTooltip,
-                        containerSize: viewport.size
-                    )
-                    .id(activeHeatmapTooltip.identity)
-                    .zIndex(10_000)
-                }
+                HeatmapFloatingTooltipHost(
+                    controller: tooltipHolder.controller,
+                    containerSize: viewport.size
+                )
             }
             .coordinateSpace(name: HeatmapTooltipCoordinateSpace.name)
         }
         .appPageChrome(colorScheme)
         .onChange(of: familyRaw) { _, _ in
-            activeHeatmapTooltip = nil
+            tooltipHolder.controller.clear()
             pruneSelectedModels()
         }
         .onChange(of: trackRaw) { _, _ in
-            activeHeatmapTooltip = nil
+            tooltipHolder.controller.clear()
             pruneSelectedModels()
         }
         .onPreferenceChange(StatsContentWidthKey.self) { newWidth in
@@ -380,13 +376,7 @@ struct ProxyStatsView: View {
                     brandAsset: "claude",
                     accent: HeatmapBrandColor.claude(colorScheme),
                     track: effectiveTrack,
-                    onTooltipChange: { presentation in
-                        if let presentation {
-                            activeHeatmapTooltip = presentation
-                        } else if activeHeatmapTooltip?.sourceID == "claude" {
-                            activeHeatmapTooltip = nil
-                        }
-                    }
+                    onTooltipChange: { tooltipHolder.controller.update($0, for: "claude") }
                 )
             }
             if showCodex && !codexLocalProviders.isEmpty {
@@ -396,13 +386,7 @@ struct ProxyStatsView: View {
                     brandAsset: "codex",
                     accent: HeatmapBrandColor.codex(colorScheme),
                     track: effectiveTrack,
-                    onTooltipChange: { presentation in
-                        if let presentation {
-                            activeHeatmapTooltip = presentation
-                        } else if activeHeatmapTooltip?.sourceID == "codex" {
-                            activeHeatmapTooltip = nil
-                        }
-                    }
+                    onTooltipChange: { tooltipHolder.controller.update($0, for: "codex") }
                 )
             }
             if showOpenCode && !opencodeLocalProviders.isEmpty {
@@ -411,13 +395,7 @@ struct ProxyStatsView: View {
                     brandLabel: "OpenCode",
                     brandAsset: "opencode",
                     accent: HeatmapBrandColor.openCode(colorScheme),
-                    onTooltipChange: { presentation in
-                        if let presentation {
-                            activeHeatmapTooltip = presentation
-                        } else if activeHeatmapTooltip?.sourceID == "opencode" {
-                            activeHeatmapTooltip = nil
-                        }
-                    }
+                    onTooltipChange: { tooltipHolder.controller.update($0, for: "opencode") }
                 )
             }
             if showAntigravity && !antigravityLocalProviders.isEmpty {
@@ -426,13 +404,7 @@ struct ProxyStatsView: View {
                     brandLabel: "Antigravity",
                     brandAsset: "antigravity",
                     accent: HeatmapBrandColor.antigravity(colorScheme),
-                    onTooltipChange: { presentation in
-                        if let presentation {
-                            activeHeatmapTooltip = presentation
-                        } else if activeHeatmapTooltip?.sourceID == "antigravity" {
-                            activeHeatmapTooltip = nil
-                        }
-                    }
+                    onTooltipChange: { tooltipHolder.controller.update($0, for: "antigravity") }
                 )
             }
         }

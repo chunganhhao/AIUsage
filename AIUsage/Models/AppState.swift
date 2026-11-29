@@ -131,6 +131,19 @@ class AppState: ObservableObject {
     // 变更即置脏，读取命中缓存直接返回。internal 以便同模块的 AppState+ProviderGrouping 扩展读写。
     var cachedProviderAccountGroups: [ProviderAccountGroup]?
     var providerGroupsCacheDirty = true
+    private var pendingUpstreamForward = false
+
+    private func scheduleForwardedObjectWillChange() {
+        providerGroupsCacheDirty = true
+        guard !pendingUpstreamForward else { return }
+        pendingUpstreamForward = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingUpstreamForward = false
+            self.providerGroupsCacheDirty = true
+            self.objectWillChange.send()
+        }
+    }
 
     private init() {
         settings.onRemoteSettingsChanged = { url in
@@ -166,38 +179,23 @@ class AppState: ObservableObject {
         activationManager.detectActiveGeminiAccount()
         activationManager.detectActiveAntigravityAccount()
 
-        // 任一上游源变更都可能改变 providerAccountGroups 的输入，先置脏再转发 objectWillChange。
-        activationManager.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.providerGroupsCacheDirty = true
-                self?.objectWillChange.send()
+        // 任一上游源变更都可能改变 providerAccountGroups 的输入，先置脏再合批转发 objectWillChange。
+        Publishers.Merge4(
+            activationManager.objectWillChange,
+            accountStore.objectWillChange,
+            settings.objectWillChange,
+            refreshCoordinator.objectWillChange
+        )
+        .sink { [weak self] _ in
+            if Thread.isMainThread {
+                self?.scheduleForwardedObjectWillChange()
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.scheduleForwardedObjectWillChange()
+                }
             }
-            .store(in: &cancellables)
-
-        accountStore.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.providerGroupsCacheDirty = true
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
-
-        settings.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.providerGroupsCacheDirty = true
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
-
-        refreshCoordinator.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.providerGroupsCacheDirty = true
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
+        }
+        .store(in: &cancellables)
     }
 
     func registerMainWindowPresenter(_ presenter: @escaping (AppSection) -> Void) {

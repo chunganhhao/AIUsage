@@ -626,6 +626,14 @@ final class TokenSaverSettingsController: ObservableObject {
 
 // MARK: - Token Saver updates section
 
+struct SingleDeadlineTimelineSchedule: TimelineSchedule {
+    let deadline: Date
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> [Date] {
+        startDate < deadline ? [startDate, deadline] : [startDate]
+    }
+}
+
 struct TokenSaverUpdatesSection: View {
     @ObservedObject private var manager: TokenSaverReleaseManager
     @State private var pendingInstall: TokenSaverReleaseTool?
@@ -652,7 +660,7 @@ struct TokenSaverUpdatesSection: View {
                 }.accessibilityIdentifier("token-saver-open-runtime")
             }
             if let retry = manager.retryAfter {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
+                TimelineView(SingleDeadlineTimelineSchedule(deadline: retry)) { context in
                     releaseToolsSection(coolingDown: retry > context.date, retry: retry)
                 }
             } else {

@@ -69,7 +69,6 @@ struct ContentView: View {
     @EnvironmentObject var sparkle: SparkleController
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var proxyVM = ProxyViewModel.shared
     @State private var selectionRelay = SidebarSelectionRelay()
     private var sectionBinding: Binding<AppSection> {
         selectionRelay.binding(
@@ -323,26 +322,38 @@ struct ContentView: View {
                 .environmentObject(appState)
                 .interactiveDismissDisabled(mode == .initialSetup)
         }
-        .alert(
-            L("Node is no longer in use", "节点已不再使用"),
-            isPresented: Binding(
-                get: { proxyVM.unusedNodeRuntimePrompt != nil },
-                set: { if !$0 { proxyVM.unusedNodeRuntimePrompt = nil } }
-            ),
-            presenting: proxyVM.unusedNodeRuntimePrompt
-        ) { _ in
-            Button(L("Stop Node", "关闭节点"), role: .destructive) {
-                proxyVM.resolveUnusedNodeRuntimePrompt(keepRunning: false)
+        .background(UnusedNodeRuntimeAlertHost())
+    }
+}
+
+private struct UnusedNodeRuntimeAlertHost: View {
+    @State private var prompt: UnusedNodeRuntimePrompt? = ProxyViewModel.shared.unusedNodeRuntimePrompt
+
+    var body: some View {
+        Color.clear
+            .onReceive(ProxyViewModel.shared.$unusedNodeRuntimePrompt.removeDuplicates()) { updated in
+                prompt = updated
             }
-            Button(L("Keep Running", "保持运行")) {
-                proxyVM.resolveUnusedNodeRuntimePrompt(keepRunning: true)
+            .alert(
+                L("Node is no longer in use", "节点已不再使用"),
+                isPresented: Binding(
+                    get: { prompt != nil },
+                    set: { if !$0 { ProxyViewModel.shared.unusedNodeRuntimePrompt = nil } }
+                ),
+                presenting: prompt
+            ) { _ in
+                Button(L("Stop Node", "关闭节点"), role: .destructive) {
+                    ProxyViewModel.shared.resolveUnusedNodeRuntimePrompt(keepRunning: false)
+                }
+                Button(L("Keep Running", "保持运行")) {
+                    ProxyViewModel.shared.resolveUnusedNodeRuntimePrompt(keepRunning: true)
+                }
+            } message: { prompt in
+                Text(L(
+                    "Code, Desktop and Science have all disconnected from \"\(prompt.nodeName)\". Turn off this node?",
+                    "Code、Desktop 与 Science 均已断开“\(prompt.nodeName)”。是否关闭该节点？"
+                ))
             }
-        } message: { prompt in
-            Text(L(
-                "Code, Desktop and Science have all disconnected from \"\(prompt.nodeName)\". Turn off this node?",
-                "Code、Desktop 与 Science 均已断开“\(prompt.nodeName)”。是否关闭该节点？"
-            ))
-        }
     }
 }
 
@@ -354,7 +365,6 @@ private struct SidebarFooterView: View {
     @EnvironmentObject var sparkle: SparkleController
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
-    @State private var pulse = false
 
     private var appVersion: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
@@ -416,26 +426,23 @@ private struct SidebarFooterView: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                LinearGradient(
-                    colors: [Color.blue, Color.indigo],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.blue, Color.indigo],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .shadow(color: Color.blue.opacity(0.28), radius: 5, y: 2)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(.white.opacity(0.18), lineWidth: 0.5)
             )
-            .shadow(color: Color.blue.opacity(pulse ? 0.45 : 0.2), radius: pulse ? 8 : 4, y: 2)
         }
         .buttonStyle(.plain)
         .help(L("A new version is ready. Click to view release notes and install.", "已检测到新版本，点击查看更新内容并安装。", key: "update.available.help"))
-        .onAppear {
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                pulse = true
-            }
-        }
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }

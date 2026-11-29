@@ -4,7 +4,7 @@ struct DashboardView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var refreshCoordinator: ProviderRefreshCoordinator
     @Environment(\.colorScheme) private var colorScheme
-    @State private var activeHeatmapTooltip: HeatmapTooltipPresentation?
+    @State private var tooltipHolder = HeatmapTooltipController.Holder()
 
     var body: some View {
         GeometryReader { proxy in
@@ -31,14 +31,10 @@ struct DashboardView: View {
                     .padding()
                 }
 
-                if let activeHeatmapTooltip {
-                    HeatmapFloatingTooltipLayer(
-                        presentation: activeHeatmapTooltip,
-                        containerSize: proxy.size
-                    )
-                    .id(activeHeatmapTooltip.identity)
-                    .zIndex(10_000)
-                }
+                HeatmapFloatingTooltipHost(
+                    controller: tooltipHolder.controller,
+                    containerSize: proxy.size
+                )
             }
             .coordinateSpace(name: HeatmapTooltipCoordinateSpace.name)
             .background(AppSurface.page(colorScheme))
@@ -158,11 +154,7 @@ struct DashboardView: View {
             accent: spec.accent,
             weeks: dashboardHeatmapWeeks,
             onTooltipChange: { presentation in
-                if let presentation {
-                    activeHeatmapTooltip = presentation
-                } else if activeHeatmapTooltip?.sourceID == spec.asset {
-                    activeHeatmapTooltip = nil
-                }
+                tooltipHolder.controller.update(presentation, for: spec.asset)
             }
         )
     }

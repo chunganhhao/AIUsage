@@ -64,15 +64,32 @@ final class SparkleController: NSObject, ObservableObject, SPUUpdaterDelegate, S
         }
     }
 
+    static func shouldRunAutomaticUpdateProbe(
+        automaticallyChecksForUpdates: Bool,
+        lastProbeAt: Date?,
+        now: Date,
+        minInterval: TimeInterval = launchProbeMinInterval
+    ) -> Bool {
+        guard automaticallyChecksForUpdates else { return false }
+        if let last = lastProbeAt, now.timeIntervalSince(last) < minInterval {
+            return false
+        }
+        return true
+    }
+
     /// 启动 / 主窗口重新可见 / 应用切回前台时调用：不弹任何 UI，发现新版本则点亮更新按钮。
     /// 距离上次探测不足 `launchProbeMinInterval` 时直接跳过。
     func startLaunchUpdateProbeIfNeeded() {
         guard let updaterController else { return }
-        if let last = lastLaunchProbeAt,
-           Date().timeIntervalSince(last) < Self.launchProbeMinInterval {
+        let now = Date()
+        guard Self.shouldRunAutomaticUpdateProbe(
+            automaticallyChecksForUpdates: updaterController.updater.automaticallyChecksForUpdates,
+            lastProbeAt: lastLaunchProbeAt,
+            now: now
+        ) else {
             return
         }
-        lastLaunchProbeAt = Date()
+        lastLaunchProbeAt = now
         sparkleLog.info("Launch probe firing")
         updaterController.updater.checkForUpdateInformation()
     }
@@ -84,6 +101,10 @@ final class SparkleController: NSObject, ObservableObject, SPUUpdaterDelegate, S
 
     func setAutoCheckEnabled(_ enabled: Bool) {
         updaterController?.updater.automaticallyChecksForUpdates = enabled
+        if !enabled {
+            availableUpdateVersion = nil
+            lastLaunchProbeAt = nil
+        }
     }
 
     // MARK: - SPUStandardUserDriverDelegate (温和提醒)
@@ -285,6 +306,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let mainWindows = NSApp.windows.filter { !($0 is NSPanel) && $0.canBecomeMain }
         if !mainWindows.isEmpty {
             mainWindows.forEach { $0.orderOut(nil) }
+            ProviderRefreshCoordinator.shared.handleSurfaceVisibilityOrWake()
             return
         }
         guard attempt < 50 else { return }

@@ -799,6 +799,7 @@ struct StubDashboardResponse {{
     let accountStore = AccountStoreStub()
     var setupAutoRefreshCalls = 0
     var setupClaudeCalls = 0
+    var setupCallAnalyticsCalls = 0
     var refreshAllCalls: [Bool] = []
     var localStatsCalls = 0
     var isAnyAppSurfaceVisible: Bool {{ isPopoverVisible }}
@@ -807,8 +808,9 @@ struct StubDashboardResponse {{
     func providerCatalogIds() -> [String] {{ catalog }}
     func setupAutoRefresh() {{ setupAutoRefreshCalls += 1 }}
     func setupClaudeCodeAutoRefresh() {{ setupClaudeCalls += 1 }}
+    func setupCallAnalyticsAutoSync(now _: Date = Date(), forceReschedule _: Bool = false) {{ setupCallAnalyticsCalls += 1 }}
     func refreshAllProviders(automatic: Bool) {{ refreshAllCalls.append(automatic) }}
-    func refreshLocalTokenStatsOnly() {{ localStatsCalls += 1 }}
+    func refreshLocalTokenStatsOnly(now _: Date = Date()) {{ localStatsCalls += 1 }}
     func syncExcludedAccountsToEngine() async {{}}
     func syncUnifiedManagedAccounts(for _: [String]) async {{}}
     func reconcileResetProtectedAccountRegistry(_ _: [ProviderData], since _: Int) async {{}}
@@ -1506,6 +1508,8 @@ enum ProviderAuthManager {{
         debCoord.handleSurfaceVisibilityOrWake(isWake: false, now: Date(timeIntervalSince1970: 1011))
         precondition(debCoord.refreshAllCalls.count == 2,
                      "[§6.8] transition after >=10s dispatches next visibility catch-up")
+        precondition(debCoord.setupCallAnalyticsCalls == debCoord.setupAutoRefreshCalls && debCoord.setupCallAnalyticsCalls > 0,
+                     "[PerfFixRound2] visibility/wake updates callAnalyticsSyncTimer cadence alongside refreshTimer")
         print("PASS: [§6.8] Visibility catch-up 10s attempt debounce verified")
 
         // 6. [§9.5] Reopened menu bar popover still receives async switch failure & stay-closed shows modal

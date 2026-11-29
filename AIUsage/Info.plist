@@ -41,10 +41,12 @@
 	<string>AIUsage</string>
 	<key>ProjectRepositoryURL</key>
 	<string>https://github.com/sylearn/AIUsage</string>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
 	<key>SUAutomaticallyUpdate</key>
-	<true/>
+	<false/>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>
+	<false/>
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/sylearn/AIUsage/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>

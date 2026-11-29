@@ -400,6 +400,23 @@ struct LocalTokenUsageHeatmap: View {
         }
     }
 
+    static func cellIndex(
+        at point: CGPoint,
+        visibleWeeks: Int,
+        cellSide: CGFloat,
+        spacing: CGFloat
+    ) -> (week: Int, day: Int)? {
+        let pitch = cellSide + spacing
+        guard visibleWeeks > 0, cellSide > 0, pitch > 0, point.x >= 0, point.y >= 0 else { return nil }
+        let week = Int(floor(point.x / pitch))
+        let day = Int(floor(point.y / pitch))
+        guard week >= 0, week < visibleWeeks, day >= 0, day < 7 else { return nil }
+        let localX = point.x - CGFloat(week) * pitch
+        let localY = point.y - CGFloat(day) * pitch
+        guard localX <= cellSide, localY <= cellSide else { return nil }
+        return (week, day)
+    }
+
     private func gridColumns(
         cellSide: CGFloat,
         spacing: CGFloat,
@@ -410,73 +427,128 @@ struct LocalTokenUsageHeatmap: View {
     ) -> some View {
         let tokens = snap.tokens
         let computedThresholds = snap.thresholds
-        let today = Calendar.current.startOfDay(for: Date())
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let baseStart = startDate
+        let gridWidth = CGFloat(visibleWeeks) * cellSide + CGFloat(max(0, visibleWeeks - 1)) * spacing
+        let gridHeight = cellSide * 7 + spacing * 6
+        let bleed: CGFloat = 5
+        let pitch = cellSide + spacing
+        let cornerRadius = max(2, min(4, cellSide * 0.24))
 
-        return HStack(alignment: .top, spacing: spacing) {
-            ForEach(0..<visibleWeeks, id: \.self) { week in
-                VStack(spacing: spacing) {
-                    ForEach(0..<7, id: \.self) { day in
-                        let cellDate = date(forWeek: week + weekOffset, day: day)
-                        let isActive = cellDate <= today
-                        let count = isActive ? (tokens[cellDate] ?? 0) : 0
-                        let binIndex = bin(for: count, thresholds: computedThresholds)
-                        let isToday = isActive && cellDate == today
-                        let isHovered = hoveredCell?.week == week && hoveredCell?.day == day
-                        let cornerRadius = max(2, min(4, cellSide * 0.24))
+        return Color.clear
+            .frame(width: gridWidth, height: gridHeight)
+            .overlay {
+                Canvas { context, _ in
+                    context.translateBy(x: bleed, y: bleed)
+                    let activeBase = cellBaseColor(active: true)
+                    let inactiveBase = cellBaseColor(active: false)
+                    var hoveredPayload: (week: Int, day: Int, isActive: Bool, binIndex: Int)?
 
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(cellBaseColor(active: isActive))
-                            .frame(width: cellSide, height: cellSide)
-                            .overlay {
-                                if binIndex > 0 {
-                                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                        .fill(accent.opacity(accentOpacity(for: binIndex)))
-                                }
+                    for week in 0..<visibleWeeks {
+                        for day in 0..<7 {
+                            let cellDate = calendar.date(byAdding: .day, value: (week + weekOffset) * 7 + day, to: baseStart) ?? .distantPast
+                            let isActive = cellDate <= today
+                            let count = isActive ? (tokens[cellDate] ?? 0) : 0
+                            let binIndex = bin(for: count, thresholds: computedThresholds)
+                            let isToday = isActive && cellDate == today
+                            let isHovered = hoveredCell?.week == week && hoveredCell?.day == day
+                            if isHovered {
+                                hoveredPayload = (week, day, isActive, binIndex)
+                                continue
                             }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                    .stroke(
-                                        isHovered
-                                            ? AppContent.primary(colorScheme).opacity(0.92)
-                                            : (isToday ? accent : Color.clear),
-                                        lineWidth: isHovered ? 1.5 : (isToday ? 1.2 : 0)
-                                    )
+
+                            let rect = CGRect(
+                                x: CGFloat(week) * pitch,
+                                y: CGFloat(day) * pitch,
+                                width: cellSide,
+                                height: cellSide
                             )
-                            .shadow(color: isHovered ? accent.opacity(0.50) : .clear, radius: 3)
-                            .scaleEffect(isHovered && !reduceMotion ? 1.16 : 1.0)
-                            .zIndex(isHovered ? 10 : 0)
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
-                            .onHover { hovering in
-                                let cell = HeatmapCellID(week: week, day: day)
-                                if hovering {
-                                    let gridTopY = Self.monthLabelHeight + Self.monthToGridSpacing
-                                    let anchor = CGRect(
-                                        x: containerFrame.minX + Self.weekdayLabelWidth + CGFloat(week) * (cellSide + spacing),
-                                        y: containerFrame.minY + gridTopY + CGFloat(day) * (cellSide + spacing),
-                                        width: cellSide,
-                                        height: cellSide
-                                    )
-                                    let models = (isActive && count > 0) ? modelBreakdown(for: cellDate) : []
-                                    updateHoveredCell(
-                                        cell,
-                                        presentation: HeatmapTooltipPresentation(
-                                            sourceID: brandAsset ?? brandLabel ?? "local-token-usage",
-                                            date: cellDate,
-                                            isActive: isActive,
-                                            tokens: count,
-                                            models: models,
-                                            accent: accent,
-                                            anchor: anchor
-                                        )
-                                    )
-                                } else if hoveredCell == cell {
-                                    updateHoveredCell(nil, presentation: nil)
-                                }
+                            let path = Path(roundedRect: rect, cornerRadius: cornerRadius, style: .continuous)
+                            context.fill(path, with: .color(isActive ? activeBase : inactiveBase))
+                            if binIndex > 0 {
+                                context.fill(path, with: .color(accent.opacity(accentOpacity(for: binIndex))))
                             }
+                            if isToday {
+                                context.stroke(path, with: .color(accent), lineWidth: 1.2)
+                            }
+                        }
+                    }
+
+                    if let hovered = hoveredPayload {
+                        let scale: CGFloat = reduceMotion ? 1.0 : 1.16
+                        let scaledSide = cellSide * scale
+                        let inset = (cellSide - scaledSide) / 2
+                        let rect = CGRect(
+                            x: CGFloat(hovered.week) * pitch + inset,
+                            y: CGFloat(hovered.day) * pitch + inset,
+                            width: scaledSide,
+                            height: scaledSide
+                        )
+                        let path = Path(roundedRect: rect, cornerRadius: cornerRadius * scale, style: .continuous)
+                        let baseColor = hovered.isActive ? activeBase : inactiveBase
+                        context.drawLayer { layer in
+                            layer.addFilter(.shadow(color: accent.opacity(0.50), radius: 3))
+                            layer.fill(path, with: .color(baseColor))
+                        }
+                        if hovered.binIndex > 0 {
+                            context.fill(path, with: .color(accent.opacity(accentOpacity(for: hovered.binIndex))))
+                        }
+                        context.stroke(
+                            path,
+                            with: .color(AppContent.primary(colorScheme).opacity(0.92)),
+                            lineWidth: 1.5
+                        )
+                    }
+                }
+                .frame(width: gridWidth + bleed * 2, height: gridHeight + bleed * 2)
+                .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let location):
+                    let hit = Self.cellIndex(at: location, visibleWeeks: visibleWeeks, cellSide: cellSide, spacing: spacing)
+                    let nextCell = hit.map { HeatmapCellID(week: $0.week, day: $0.day) }
+                    guard nextCell != hoveredCell else { return }
+                    guard let cell = nextCell else {
+                        updateHoveredCell(nil, presentation: nil)
+                        return
+                    }
+                    let cellDate = calendar.date(byAdding: .day, value: (cell.week + weekOffset) * 7 + cell.day, to: baseStart) ?? .distantPast
+                    let isActive = cellDate <= today
+                    let count = isActive ? (tokens[cellDate] ?? 0) : 0
+                    let gridTopY = Self.monthLabelHeight + Self.monthToGridSpacing
+                    let anchor = CGRect(
+                        x: containerFrame.minX + Self.weekdayLabelWidth + CGFloat(cell.week) * pitch,
+                        y: containerFrame.minY + gridTopY + CGFloat(cell.day) * pitch,
+                        width: cellSide,
+                        height: cellSide
+                    )
+                    let models = (isActive && count > 0) ? modelBreakdown(for: cellDate) : []
+                    updateHoveredCell(
+                        cell,
+                        presentation: HeatmapTooltipPresentation(
+                            sourceID: brandAsset ?? brandLabel ?? "local-token-usage",
+                            date: cellDate,
+                            isActive: isActive,
+                            tokens: count,
+                            models: models,
+                            accent: accent,
+                            anchor: anchor
+                        )
+                    )
+                case .ended:
+                    if hoveredCell != nil {
+                        updateHoveredCell(nil, presentation: nil)
                     }
                 }
             }
-        }
+            .onChange(of: visibleWeeks) { _, newCount in
+                if let hoveredCell, hoveredCell.week >= newCount {
+                    updateHoveredCell(nil, presentation: nil)
+                }
+            }
     }
 
     // MARK: - Footer
@@ -633,6 +705,49 @@ struct HeatmapTooltipPresentation {
 
     var identity: String {
         "\(sourceID)|\(date.timeIntervalSinceReferenceDate)"
+    }
+}
+
+@MainActor
+final class HeatmapTooltipController: ObservableObject {
+    struct Holder {
+        let controller = HeatmapTooltipController()
+    }
+
+    @Published private(set) var presentation: HeatmapTooltipPresentation?
+
+    nonisolated init() {}
+
+    func update(_ newValue: HeatmapTooltipPresentation?, for sourceID: String) {
+        if let newValue {
+            if presentation?.identity != newValue.identity || presentation?.anchor != newValue.anchor {
+                presentation = newValue
+            }
+        } else if presentation?.sourceID == sourceID {
+            presentation = nil
+        }
+    }
+
+    func clear() {
+        if presentation != nil {
+            presentation = nil
+        }
+    }
+}
+
+struct HeatmapFloatingTooltipHost: View {
+    @ObservedObject var controller: HeatmapTooltipController
+    let containerSize: CGSize
+
+    var body: some View {
+        if let presentation = controller.presentation {
+            HeatmapFloatingTooltipLayer(
+                presentation: presentation,
+                containerSize: containerSize
+            )
+            .id(presentation.identity)
+            .zIndex(10_000)
+        }
     }
 }
 

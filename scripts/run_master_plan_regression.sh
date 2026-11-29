@@ -29,6 +29,11 @@ distributor = (root / "AIUsage/ViewModels/APIProviderDistributor.swift").read_te
 cards = (root / "AIUsage/Views/DashboardStateCards.swift").read_text()
 flash = (root / "AIUsage/Views/AppFlashBanner.swift").read_text()
 content_view = (root / "AIUsage/Views/ContentView.swift").read_text()
+aiusage_app_src = (root / "AIUsage/AIUsageApp.swift").read_text()
+heatmap_src = (root / "AIUsage/Views/DashboardView+Heatmap.swift").read_text()
+token_saver_src = (root / "AIUsage/Views/TokenSaverSettingsView.swift").read_text()
+app_state_src = (root / "AIUsage/Models/AppState.swift").read_text()
+coord_src = (root / "AIUsage/ViewModels/ProviderRefreshCoordinator.swift").read_text()
 sidebar_nav = (root / "AIUsage/Views/SidebarNavigation.swift").read_text().replace("import SwiftUI\n", "")
 api_src = (root / "AIUsage/Services/APIService.swift").read_text()
 for imp in ("import Darwin\n", "import Foundation\n", "import QuotaBackend\n"):
@@ -51,9 +56,27 @@ app_flash_struct = declaration(flash, "struct AppFlash: Equatable, Identifiable"
 relay_src = declaration(content_view, "@MainActor\nfinal class SidebarSelectionRelay", indent="")
 visibility_src = visibility.replace("import Foundation\nimport QuotaBackend\n", "")
 app_section_src = declaration(settings, "enum AppSection:", indent="")
+sparkle_probe_fn = declaration(aiusage_app_src, "static func shouldRunAutomaticUpdateProbe(")
+heatmap_cell_index_fn = declaration(heatmap_src, "static func cellIndex(")
+tooltip_controller_cls = declaration(heatmap_src, "@MainActor\nfinal class HeatmapTooltipController: ObservableObject", indent="")
+deadline_schedule_struct = declaration(token_saver_src, "struct SingleDeadlineTimelineSchedule: TimelineSchedule", indent="")
+appstate_schedule_fn = declaration(app_state_src, "private func scheduleForwardedObjectWillChange()")
+normalized_auto_refresh_fn = declaration(settings, "static func normalizedAutoRefreshInterval(")
+normalized_claude_code_refresh_fn = declaration(settings, "static func normalizedClaudeCodeRefreshInterval(")
+coord_visibility_fn = declaration(coord_src, "func handleSurfaceVisibilityOrWake(")
+coord_effective_interval_fn = declaration(coord_src, "private func effectiveTimerInterval(")
+coord_setup_claude_fn = declaration(coord_src, "func setupClaudeCodeAutoRefresh(")
+coord_setup_call_analytics_fn = declaration(coord_src, "func setupCallAnalyticsAutoSync(")
+coord_invalidate_call_analytics_fn = declaration(coord_src, "private func invalidateCallAnalyticsAutoSync(")
+coord_fired_call_analytics_fn = declaration(coord_src, "private func handleCallAnalyticsTimerFired(")
+coord_fired_claude_fn = declaration(coord_src, "private func handleClaudeCodeRefreshTimerFired(")
+coord_active_local_fn = declaration(coord_src, "private func activeLocalTokenProviderIds(")
+coord_refresh_local_fn = declaration(coord_src, "func refreshLocalTokenStatsOnly(")
+coord_last_local_prop = declaration(coord_src, "var lastLocalStatsRefreshAt: Date? {")
 
 (temp / "AppRegressionFixture.swift").write_text(f"""
 import AppKit
+import Combine
 import Darwin
 import Foundation
 import SwiftUI
@@ -88,7 +111,13 @@ enum QuotaShareTokenStore {{
 
 final class AppSettings {{
     static let shared = AppSettings()
+    static let supportedAutoRefreshIntervals: [Int] = [30, 60, 180, 300, 600, 900, 1800, 3600, 0]
+    static let defaultAutoRefreshInterval = 300
+    static let supportedClaudeCodeRefreshIntervals: [Int] = [10, 30, 60, 180, 300, 600, 0]
+    static let defaultClaudeCodeRefreshInterval = 30
     var hiddenSidebarSections: Set<String> = []
+{normalized_auto_refresh_fn}
+{normalized_claude_code_refresh_fn}
     static func remoteBaseURL(host: String, port: Int) -> String {{
         AppSettingsAddressFixture.remoteBaseURL(host: host, port: port)
     }}
@@ -257,6 +286,10 @@ final class ProxyViewModel {{
     var profiles: [String: NodeProfile] = [:]
     var failingIDs: Set<String> = []
     var updateCalls: [String] = []
+    var onFlushPersistence: (() -> Void)?
+    func flushPersistenceAsync() async {{
+        onFlushPersistence?()
+    }}
     func applyModelCatalogUpdate(nodeID: String, catalog: ProxyConfiguration.ModelCatalog) -> Bool {{
         updateCalls.append(nodeID)
         guard !failingIDs.contains(nodeID), var profile = profiles[nodeID] else {{ return false }}
@@ -394,6 +427,269 @@ final class ModelSyncHarness {{
 {sync_provider_fn}
 
 {sync_opencode_fn}
+}}
+
+enum SparkleUpdateProbeFixture {{
+    static let launchProbeMinInterval: TimeInterval = 900
+{sparkle_probe_fn}
+}}
+
+enum HeatmapCellHitTestFixture {{
+{heatmap_cell_index_fn}
+}}
+
+struct HeatmapTooltipPresentation {{
+    let sourceID: String
+    let anchor: CGRect
+    var identity: String
+}}
+
+{tooltip_controller_cls}
+
+{deadline_schedule_struct}
+
+final class AppStateCoalescerFixture: ObservableObject {{
+    var providerGroupsCacheDirty = false
+    private var pendingUpstreamForward = false
+
+{appstate_schedule_fn}
+
+    func triggerUpstreamBurst() {{
+        scheduleForwardedObjectWillChange()
+    }}
+}}
+
+@MainActor
+final class CallAnalyticsTimerFixture {{
+    @MainActor
+    final class Timer {{
+        var isValid = true
+        var dueDate: Date
+        let interval: TimeInterval
+        let repeats: Bool
+        let block: (Timer) -> Void
+        init(dueDate: Date, interval: TimeInterval = 0, repeats: Bool = false, block: @escaping (Timer) -> Void = {{ _ in }}) {{
+            self.dueDate = dueDate
+            self.interval = interval
+            self.repeats = repeats
+            self.block = block
+        }}
+        func invalidate() {{ isValid = false }}
+        static weak var activeFixture: CallAnalyticsTimerFixture?
+        static func scheduledTimer(withTimeInterval interval: TimeInterval, repeats: Bool, block: @escaping (Timer) -> Void) -> Timer {{
+            let now = activeFixture?.clock ?? Date()
+            return Timer(dueDate: now.addingTimeInterval(interval), interval: interval, repeats: repeats, block: block)
+        }}
+    }}
+
+    final class SettingsStub {{
+        var hiddenSidebarSections: Set<String> = []
+        var autoRefreshInterval: Int = 300
+        var claudeCodeRefreshInterval: Int = 0
+    }}
+
+    static let hiddenBackgroundMinimumInterval: TimeInterval = 300
+    static let wakeVisibilityDebounceSeconds: TimeInterval = 10
+
+    let settings = SettingsStub()
+    let baseDate: Date
+    var clock: Date
+    var isMainWindowVisible = false
+    var isPopoverVisible = false
+    var lastSurfaceVisible = false
+    var isAnyAppSurfaceVisible: Bool {{ isMainWindowVisible || isPopoverVisible }}
+    private var lastStartedLocalStatsRefresh: (token: UInt64, date: Date)?
+    private var nextLocalStatsRefreshToken: UInt64 = 0
+    private var pendingLocalStatsRefreshes: [UInt64: Date] = [:]
+{coord_last_local_prop}
+    var lastVisibilityCatchUpAttemptAt: Date?
+    var lastRefreshTime: Date?
+    private(set) var claudeCodeRefreshTimer: Timer?
+    private(set) var callAnalyticsSyncTimer: Timer?
+    private var callAnalyticsScheduledInterval: TimeInterval?
+    private var callAnalyticsAnchorDate: Date?
+    private(set) var syncOffsets: [TimeInterval] = []
+    private(set) var localStatsOffsets: [TimeInterval] = []
+    private(set) var setupAutoRefreshCalls = 0
+    private(set) var lastAutoRefreshEffectiveInterval: TimeInterval?
+    var selectedProviderIds: () -> Set<String> = {{ ["claude"] }}
+
+    init(
+        baseDate: Date = Date(timeIntervalSince1970: 1_700_000_000),
+        autoRefreshInterval: Int = 300,
+        claudeCodeRefreshInterval: Int = 0,
+        selectedLocalProviders: Set<String> = ["claude"],
+        isMainWindowVisible: Bool = false,
+        isPopoverVisible: Bool = false,
+        hiddenSidebarSections: Set<String> = []
+    ) {{
+        self.baseDate = baseDate
+        self.clock = baseDate
+        self.settings.autoRefreshInterval = autoRefreshInterval
+        self.settings.claudeCodeRefreshInterval = claudeCodeRefreshInterval
+        self.selectedProviderIds = {{ selectedLocalProviders }}
+        self.isMainWindowVisible = isMainWindowVisible
+        self.isPopoverVisible = isPopoverVisible
+        self.lastSurfaceVisible = isMainWindowVisible || isPopoverVisible
+        self.settings.hiddenSidebarSections = hiddenSidebarSections
+        activate()
+        setupAutoRefresh()
+        setupClaudeCodeAutoRefresh()
+        setupCallAnalyticsAutoSync(now: baseDate)
+    }}
+
+    private func activate() {{
+        Timer.activeFixture = self
+        ProxyViewModel.shared.onFlushPersistence = {{ [weak self] in self?.recordLocalFlush() }}
+    }}
+
+    private func recordLocalFlush() {{
+        localStatsOffsets.append(clock.timeIntervalSince(baseDate))
+    }}
+
+    func setupAutoRefresh() {{
+        activate()
+        setupAutoRefreshCalls += 1
+        lastAutoRefreshEffectiveInterval = effectiveTimerInterval(configuredSeconds: settings.autoRefreshInterval)
+    }}
+    func refreshProviderNow(_ _: String) async {{}}
+    func checkClaudeDailyThreshold() {{}}
+    func refreshAllProviders(automatic _: Bool) {{}}
+
+    private func syncCallAnalytics() {{
+        syncOffsets.append(clock.timeIntervalSince(baseDate))
+    }}
+
+    private func armCallAnalyticsTimer(delay: TimeInterval, interval: TimeInterval) {{
+        callAnalyticsSyncTimer?.invalidate()
+        callAnalyticsScheduledInterval = interval
+        callAnalyticsSyncTimer = Timer(dueDate: clock.addingTimeInterval(max(0.01, delay)))
+    }}
+
+    private func fireLocalTimer(_ l: Timer) {{
+        let firedAt = l.dueDate
+        if l.repeats {{
+            l.dueDate = firedAt.addingTimeInterval(l.interval)
+        }} else {{
+            l.invalidate()
+        }}
+        handleClaudeCodeRefreshTimerFired(now: firedAt)
+    }}
+
+    private func earliestValidDueDate(notAfter targetDate: Date) -> Date? {{
+        let aDue = (callAnalyticsSyncTimer?.isValid == true && callAnalyticsSyncTimer!.dueDate <= targetDate) ? callAnalyticsSyncTimer!.dueDate : nil
+        let lDue = (claudeCodeRefreshTimer?.isValid == true && claudeCodeRefreshTimer!.dueDate <= targetDate) ? claudeCodeRefreshTimer!.dueDate : nil
+        switch (aDue, lDue) {{
+        case let (a?, l?): return min(a, l)
+        case let (a?, nil): return a
+        case let (nil, l?): return l
+        case (nil, nil): return nil
+        }}
+    }}
+
+    func stepSyncCallbacks(at targetOffset: TimeInterval, preferLocalOnTie: Bool = false) {{
+        activate()
+        let due = baseDate.addingTimeInterval(targetOffset)
+        clock = due
+        while true {{
+            let analyticsTimer = (callAnalyticsSyncTimer?.isValid == true && callAnalyticsSyncTimer!.dueDate <= due) ? callAnalyticsSyncTimer : nil
+            let localTimer = (claudeCodeRefreshTimer?.isValid == true && claudeCodeRefreshTimer!.dueDate <= due) ? claudeCodeRefreshTimer : nil
+            switch (analyticsTimer, localTimer) {{
+            case let (a?, l?):
+                let fireLocal = (l.dueDate < a.dueDate) || (preferLocalOnTie && l.dueDate == a.dueDate)
+                if fireLocal {{
+                    clock = l.dueDate
+                    fireLocalTimer(l)
+                }} else {{
+                    clock = a.dueDate
+                    handleCallAnalyticsTimerFired(now: a.dueDate)
+                }}
+            case let (a?, nil):
+                clock = a.dueDate
+                handleCallAnalyticsTimerFired(now: a.dueDate)
+            case let (nil, l?):
+                clock = l.dueDate
+                fireLocalTimer(l)
+            case (nil, nil):
+                return
+            }}
+        }}
+    }}
+
+    func drainPendingLocalTasks() async {{
+        await Task {{ @MainActor in }}.value
+        await Task {{ @MainActor in }}.value
+    }}
+
+    func advance(to targetOffset: TimeInterval) {{
+        activate()
+        let targetDate = baseDate.addingTimeInterval(targetOffset)
+        while let nextDue = earliestValidDueDate(notAfter: targetDate) {{
+            stepSyncCallbacks(at: nextDue.timeIntervalSince(baseDate))
+        }}
+        clock = targetDate
+    }}
+
+    func advanceAsync(to targetOffset: TimeInterval, preferLocalOnTie: Bool = false) async {{
+        activate()
+        let targetDate = baseDate.addingTimeInterval(targetOffset)
+        while let nextDue = earliestValidDueDate(notAfter: targetDate) {{
+            stepSyncCallbacks(at: nextDue.timeIntervalSince(baseDate), preferLocalOnTie: preferLocalOnTie)
+            await drainPendingLocalTasks()
+        }}
+        clock = targetDate
+        await drainPendingLocalTasks()
+    }}
+
+    func deliverVisibilityAndDrain(isWake: Bool = false) async {{
+        activate()
+        handleSurfaceVisibilityOrWake(isWake: isWake, now: clock)
+        await drainPendingLocalTasks()
+    }}
+
+    func sleepWithoutFiring(to targetOffset: TimeInterval) {{
+        clock = baseDate.addingTimeInterval(targetOffset)
+    }}
+
+    func togglePopover(_ visible: Bool) {{
+        activate()
+        isPopoverVisible = visible
+        handleSurfaceVisibilityOrWake(isWake: false, now: clock)
+    }}
+
+    func wake() {{
+        activate()
+        handleSurfaceVisibilityOrWake(isWake: true, now: clock)
+    }}
+
+    func stepClockBackward(to targetOffset: TimeInterval) {{
+        activate()
+        clock = baseDate.addingTimeInterval(targetOffset)
+        setupCallAnalyticsAutoSync(now: clock)
+    }}
+
+    func reconfigureCallAnalytics() {{
+        activate()
+        setupCallAnalyticsAutoSync(now: clock)
+    }}
+
+{coord_visibility_fn}
+
+{coord_effective_interval_fn}
+
+{coord_setup_claude_fn}
+
+{coord_fired_claude_fn}
+
+{coord_setup_call_analytics_fn}
+
+{coord_invalidate_call_analytics_fn}
+
+{coord_fired_call_analytics_fn}
+
+{coord_active_local_fn}
+
+{coord_refresh_local_fn}
 }}
 """)
 PY

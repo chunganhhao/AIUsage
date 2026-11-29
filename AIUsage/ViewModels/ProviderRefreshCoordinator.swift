@@ -48,6 +48,8 @@ final class ProviderRefreshCoordinator: ObservableObject {
     private var refreshTimer: Timer?
     private var claudeCodeRefreshTimer: Timer?
     private var callAnalyticsSyncTimer: Timer?
+    private var callAnalyticsScheduledInterval: TimeInterval?
+    private var callAnalyticsAnchorDate: Date?
     private var warmupTimer: Timer?
     private var weeklyResetSyncTask: Task<Void, Never>?
     private let weeklyResetWorker = WeeklyResetPriorityWorker()
@@ -59,7 +61,18 @@ final class ProviderRefreshCoordinator: ObservableObject {
     static let wakeVisibilityDebounceSeconds: TimeInterval = 10
     private(set) var isPopoverVisible = false
     private var lastSurfaceVisible = true
-    var lastLocalStatsRefreshAt: Date?
+    private var lastStartedLocalStatsRefresh: (token: UInt64, date: Date)?
+    private var nextLocalStatsRefreshToken: UInt64 = 0
+    private var pendingLocalStatsRefreshes: [UInt64: Date] = [:]
+    var lastLocalStatsRefreshAt: Date? {
+        let newestPending = pendingLocalStatsRefreshes.max { $0.key < $1.key }
+        switch (lastStartedLocalStatsRefresh, newestPending) {
+        case let (started?, pending?): return pending.key > started.token ? pending.value : started.date
+        case let (started?, nil): return started.date
+        case let (nil, pending?): return pending.value
+        case (nil, nil): return nil
+        }
+    }
     var lastVisibilityCatchUpAttemptAt: Date?
 
     var isAnyAppSurfaceVisible: Bool {
@@ -259,14 +272,14 @@ final class ProviderRefreshCoordinator: ObservableObject {
             lastSurfaceVisible = nowVisible
             setupAutoRefresh()
             setupClaudeCodeAutoRefresh()
+            setupCallAnalyticsAutoSync(now: now, forceReschedule: isWake)
         }
         guard becameVisible || isWake else { return }
 
         if settings.claudeCodeRefreshInterval > 0 {
             let localElapsed = lastLocalStatsRefreshAt.map { now.timeIntervalSince($0) } ?? .greatestFiniteMagnitude
             if localElapsed >= Self.wakeVisibilityDebounceSeconds {
-                lastLocalStatsRefreshAt = now
-                refreshLocalTokenStatsOnly()
+                refreshLocalTokenStatsOnly(now: now)
             }
         }
         if settings.autoRefreshInterval > 0 {
@@ -318,15 +331,18 @@ final class ProviderRefreshCoordinator: ObservableObject {
 
         if let interval = effectiveTimerInterval(configuredSeconds: settings.claudeCodeRefreshInterval) {
             claudeCodeRefreshTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-                self?.refreshLocalTokenStatsOnly()
+                self?.handleClaudeCodeRefreshTimerFired()
             }
         }
     }
 
-    func setupCallAnalyticsAutoSync() {
-        callAnalyticsSyncTimer?.invalidate()
-        callAnalyticsSyncTimer = nil
+    private func handleClaudeCodeRefreshTimerFired(now: Date = Date()) {
+        refreshLocalTokenStatsOnly(now: now)
+    }
+
+    func setupCallAnalyticsAutoSync(now: Date = Date(), forceReschedule: Bool = false) {
         guard !settings.hiddenSidebarSections.contains(AppSection.callAnalytics.rawValue) else {
+            invalidateCallAnalyticsAutoSync()
             return
         }
         let normalized = AppSettings.normalizedAutoRefreshInterval(settings.autoRefreshInterval)
@@ -334,11 +350,55 @@ final class ProviderRefreshCoordinator: ObservableObject {
             settings.autoRefreshInterval = normalized
         }
 
-        if settings.autoRefreshInterval > 0 {
-            callAnalyticsSyncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(settings.autoRefreshInterval), repeats: true) { [weak self] _ in
-                self?.syncCallAnalytics()
-            }
+        guard let interval = effectiveTimerInterval(configuredSeconds: settings.autoRefreshInterval) else {
+            invalidateCallAnalyticsAutoSync()
+            return
         }
+
+        let clockMovedBackward = callAnalyticsAnchorDate.map { now < $0 } ?? false
+        if callAnalyticsAnchorDate == nil || clockMovedBackward {
+            callAnalyticsAnchorDate = now
+        }
+        let elapsed = now.timeIntervalSince(callAnalyticsAnchorDate!)
+        if elapsed >= interval {
+            callAnalyticsAnchorDate = now
+            syncCallAnalytics()
+            armCallAnalyticsTimer(delay: interval, interval: interval)
+            return
+        }
+        if !forceReschedule,
+           !clockMovedBackward,
+           callAnalyticsSyncTimer?.isValid == true,
+           callAnalyticsScheduledInterval == interval {
+            return
+        }
+        armCallAnalyticsTimer(delay: interval - elapsed, interval: interval)
+    }
+
+    private func invalidateCallAnalyticsAutoSync() {
+        callAnalyticsSyncTimer?.invalidate()
+        callAnalyticsSyncTimer = nil
+        callAnalyticsScheduledInterval = nil
+        callAnalyticsAnchorDate = nil
+    }
+
+    private func armCallAnalyticsTimer(delay: TimeInterval, interval: TimeInterval) {
+        callAnalyticsSyncTimer?.invalidate()
+        callAnalyticsScheduledInterval = interval
+        callAnalyticsSyncTimer = Timer.scheduledTimer(withTimeInterval: max(0.01, delay), repeats: false) { [weak self] _ in
+            self?.handleCallAnalyticsTimerFired()
+        }
+    }
+
+    private func handleCallAnalyticsTimerFired(now: Date = Date()) {
+        callAnalyticsSyncTimer?.invalidate()
+        callAnalyticsSyncTimer = nil
+        callAnalyticsScheduledInterval = nil
+        if isAnyAppSurfaceVisible != lastSurfaceVisible {
+            handleSurfaceVisibilityOrWake(now: now)
+            return
+        }
+        setupCallAnalyticsAutoSync(now: now)
     }
 
     private func syncCallAnalytics() {
@@ -371,14 +431,26 @@ final class ProviderRefreshCoordinator: ObservableObject {
         }
     }
 
-    func refreshLocalTokenStatsOnly() {
+    private func activeLocalTokenProviderIds() -> [String] {
+        let hidden = settings.hiddenSidebarSections
+        let selected = selectedProviderIds()
+        return ["claude", "codex-cost", "opencode", "antigravity-cost"].filter {
+            selected.contains($0) && !AgentVisibility.isProviderHidden($0, hidden: hidden)
+        }
+    }
+
+    func refreshLocalTokenStatsOnly(now: Date = Date()) {
+        guard !activeLocalTokenProviderIds().isEmpty else { return }
+        nextLocalStatsRefreshToken += 1
+        let token = nextLocalStatsRefreshToken
+        pendingLocalStatsRefreshes[token] = now
         Task { @MainActor in
-            let hidden = settings.hiddenSidebarSections
-            let active = ["claude", "codex-cost", "opencode", "antigravity-cost"].filter {
-                selectedProviderIds().contains($0) && !AgentVisibility.isProviderHidden($0, hidden: hidden)
-            }
+            pendingLocalStatsRefreshes.removeValue(forKey: token)
+            let active = activeLocalTokenProviderIds()
             guard !active.isEmpty else { return }
-            lastLocalStatsRefreshAt = Date()
+            if lastStartedLocalStatsRefresh.map({ token > $0.token }) ?? true {
+                lastStartedLocalStatsRefresh = (token: token, date: now)
+            }
             // Claude（及 Codex 代理轨）统计读取代理用量永久归档；先把待写入的脏日期
             // 入档落盘（异步等待后台写盘完成），确保引擎随后读到的归档反映最新请求。
             await ProxyViewModel.shared.flushPersistenceAsync()

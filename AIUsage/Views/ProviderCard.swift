@@ -15,7 +15,6 @@ struct ProviderCard: View {
     @EnvironmentObject var activationManager: ProviderActivationManager
     @EnvironmentObject var settings: AppSettings
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var cpaGateway = CLIProxyGatewayManager.shared
     @State private var isHovered = false
     @State private var showingDetail = false
     @State private var showingNoteEditor = false
@@ -208,12 +207,12 @@ struct ProviderCard: View {
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(cardBackgroundColor)
+                .shadow(color: cardShadowColor, radius: isHovered ? 10 : 3, x: 0, y: isHovered ? 4 : 1)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(cardBorderColor, lineWidth: 1)
         )
-        .shadow(color: cardShadowColor, radius: isHovered ? 10 : 3, x: 0, y: isHovered ? 4 : 1)
         .animation(.easeInOut(duration: 0.18), value: isHovered)
         .onHover { hovering in
             isHovered = hovering
@@ -275,6 +274,7 @@ struct ProviderCard: View {
 
             if let candidate = cpaSyncCandidate {
                 Divider()
+                let cpaGateway = CLIProxyGatewayManager.shared
                 if cpaGateway.runtime.state.isRunning, case .compatible = candidate.compatibility {
                     Button {
                         Task { await cpaGateway.syncAccount(candidate) }
@@ -474,7 +474,7 @@ struct ProviderCard: View {
     private var cpaSyncCandidate: CLIProxyAccountSyncCandidate? {
         guard let entry = accountEntry,
               let credentialID = entry.storedAccount?.credentialId else { return nil }
-        return cpaGateway.syncCandidate(
+        return CLIProxyGatewayManager.shared.syncCandidate(
             providerId: entry.providerId,
             label: entry.accountPrimaryLabel,
             credentialId: credentialID
