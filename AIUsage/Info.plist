@@ -47,8 +47,6 @@
 	<false/>
 	<key>SUEnableAutomaticChecks</key>
 	<false/>
-	<key>SUFeedURL</key>
-	<string>https://raw.githubusercontent.com/sylearn/AIUsage/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>f5UoF4I5VmGyR0qdyj/hBdkX8tsTuiqR3uIbWG9yAdU=</string>
 	<key>SUScheduledCheckInterval</key>

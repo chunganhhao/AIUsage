@@ -4262,6 +4262,11 @@ private actor Attempts {
 
         let aiUsageAppSrc = try String(contentsOf: repoRoot.appendingPathComponent("AIUsage/AIUsageApp.swift"), encoding: .utf8)
         try check(
+            plistDict["SUFeedURL"] == nil
+                && aiUsageAppSrc.contains("Bundle.main.object(forInfoDictionaryKey: \"SUFeedURL\")"),
+            "[AntiBan] Info.plist omits upstream SUFeedURL and SparkleController stays disabled when SUFeedURL is absent"
+        )
+        try check(
             aiUsageAppSrc.contains("func checkForUpdates() {\n        updaterController?.updater.checkForUpdates()\n    }"),
             "[PerfFixRound2 §6.1] Manual checkForUpdates remains ungated"
         )

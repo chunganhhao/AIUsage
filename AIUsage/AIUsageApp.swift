@@ -35,6 +35,12 @@ final class SparkleController: NSObject, ObservableObject, SPUUpdaterDelegate, S
             sparkleLog.notice("Sparkle disabled for debug bundle")
             return
         }
+        guard let feedURL = (Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !feedURL.isEmpty else {
+            sparkleLog.notice("Sparkle disabled: no SUFeedURL configured")
+            return
+        }
         updaterController = SPUStandardUpdaterController(
             startingUpdater: true,
             updaterDelegate: self,
