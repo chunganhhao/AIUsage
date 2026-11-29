@@ -18,6 +18,25 @@ final class CodexAccountIsolationTests: XCTestCase {
         ])
     }
 
+    private func auth(account: String, user: String, email: String, access: String, refresh: String) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "tokens": [
+                "account_id": account,
+                "access_token": access,
+                "refresh_token": refresh,
+                "id_token": jwt([
+                    "email": email,
+                    "https://api.openai.com/auth": [
+                        "chatgpt_account_id": account,
+                        "chatgpt_user_id": user,
+                        "chatgpt_plan_type": "business"
+                    ]
+                ])
+            ],
+            "last_refresh": SharedFormatters.iso8601String(from: Date())
+        ])
+    }
+
     func testNativeAndFlatAuthKeepWorkspaceAndUserSeparate() throws {
         let native = try JSONSerialization.jsonObject(with: auth()) as! [String: Any]
         let flat = native["tokens"] as! [String: Any]
