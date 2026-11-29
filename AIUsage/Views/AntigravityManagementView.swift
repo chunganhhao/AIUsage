@@ -61,6 +61,7 @@ struct AntigravityManagementView: View {
     @State private var isRestartingAGY = false
     @State private var statusBannerMessage: String?
     @State private var statusBannerIsError = false
+    @State private var insightsReloadToken = UUID()
 
     static let brand = Color(red: 0.20, green: 0.75, blue: 0.95)
 
@@ -85,6 +86,7 @@ struct AntigravityManagementView: View {
                 }
                 summaryStrip
                 poolProtectionCard
+                AntigravityTelemetryInsightsCard(reloadToken: insightsReloadToken)
                 GatewayCard { AgentConfigToolsView(platform: .antigravity) }
                 tokenSaverCard
                 AntigravitySubscriptionSection(
@@ -234,6 +236,7 @@ struct AntigravityManagementView: View {
             AntigravityAccountSwitcher.openAntigravityApp()
             refreshCoordinator.refreshProvider("antigravity")
             refreshCoordinator.refreshProvider("antigravity-cost")
+            insightsReloadToken = UUID()
         }
         .disabled(refreshing)
     }

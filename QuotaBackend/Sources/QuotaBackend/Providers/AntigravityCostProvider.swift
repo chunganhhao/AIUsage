@@ -31,7 +31,7 @@ public struct AntigravityCostProvider: ProviderFetcher {
 
     public init(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        timeZone: TimeZone = .current,
+        timeZone: TimeZone = .autoupdatingCurrent,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.homeDirectory = homeDirectory
@@ -39,20 +39,51 @@ public struct AntigravityCostProvider: ProviderFetcher {
         self.environment = environment
     }
 
+    private static func snapshotLiveTimeZone() -> TimeZone {
+        let live = TimeZone.autoupdatingCurrent
+        return TimeZone(identifier: live.identifier)
+            ?? TimeZone(secondsFromGMT: live.secondsFromGMT())
+            ?? TimeZone.current
+    }
+
     public func fetchUsage() async throws -> ProviderUsage {
+        if timeZone == .autoupdatingCurrent {
+            let snapshot = Self.snapshotLiveTimeZone()
+            if snapshot != .autoupdatingCurrent {
+                let pinned = AntigravityCostProvider(
+                    homeDirectory: homeDirectory,
+                    timeZone: snapshot,
+                    environment: environment
+                )
+                return try await pinned.fetchUsage()
+            }
+        }
         let now = Date()
         let todayKey = dayKey(now)
         let proxyDays = loadProxyArchive()
 
         let shouldImportFullHistory = await Self.nonProxyArchive.consumeFullHistoryImportRequest(homeDirectory: homeDirectory)
         let scanWindowCutoff: Date? = shouldImportFullHistory ? nil : calendar().date(byAdding: .day, value: -1, to: calendar().startOfDay(for: now))
+        let pendingRetryKeys = await Self.nonProxyArchive.pendingCheckpointRetryKeys(homeDirectory: homeDirectory)
 
-        let brainDir = resolveBrainDirectory()
-        let files = brainDir.flatMap { collectTranscriptFiles(brainDirectory: $0, scanWindowCutoff: scanWindowCutoff) } ?? []
+        let brainDirs = resolveBrainDirectories()
+        let brainDir = brainDirs.first
+        let files = brainDirs.isEmpty ? [] : collectTranscriptFiles(brainDirectories: brainDirs, scanWindowCutoff: scanWindowCutoff)
 
-        let scannedByFile = (files.isEmpty && brainDir == nil)
-            ? [:]
-            : await scanFilesByPathCached(files, brainDirectory: brainDir)
+        let scanResult = (files.isEmpty && brainDirs.isEmpty)
+            ? (bucketsByPath: [String: [String: CodexAggregateBucket]](),
+               scannedByFile: [String: AntigravityScannedTranscript](),
+               scannedConvKeys: Set<String>())
+            : await scanFilesByPathWithStepsCached(files, brainDirectory: brainDir)
+        let scannedByFile = scanResult.bucketsByPath
+        let alwaysIncludeConvKeys = pendingRetryKeys.union(scanResult.scannedConvKeys)
+
+        let checkpointScan = await AntigravityTelemetryInsightsReader.shared.readCheckpointBucketsByConversation(
+            homeDirectory: homeDirectory,
+            timeZone: timeZone,
+            scanWindowCutoff: scanWindowCutoff,
+            alwaysIncludeKeys: alwaysIncludeConvKeys
+        )
         var computedNonProxy: [String: CodexAggregateBucket] = [:]
         for fileBuckets in scannedByFile.values {
             for (dKey, bucket) in fileBuckets {
@@ -64,6 +95,12 @@ public struct AntigravityCostProvider: ProviderFetcher {
             homeDirectory: homeDirectory,
             computed: computedNonProxy,
             scannedByFile: scannedByFile,
+            scannedTranscripts: scanResult.scannedByFile,
+            checkpointUpdatesByConvKey: checkpointScan.updatesByConvKey,
+            checkpointFailedRetryKeys: checkpointScan.failedRetryKeys,
+            checkpointResolvedRetryKeys: checkpointScan.resolvedRetryKeys,
+            checkpointDiscoveredConvKeys: checkpointScan.discoveredConvKeys,
+            alwaysIncludedRetryKeys: pendingRetryKeys,
             todayKey: todayKey,
             completedFullHistory: shouldImportFullHistory
         )

@@ -2206,7 +2206,8 @@ enum AntigravityAccountSwitcher {
         let normalizedModel: String
         let lowerTarget = rawTarget.lowercased()
         if lowerTarget.contains("orchestrator") {
-            if effort == "CARBON" || lowerTarget.contains("carbon") { normalizedModel = "gemini-4-carbon" }
+            if effort == "NEON" || lowerTarget.contains("neon") { normalizedModel = "gemini-4-neon" }
+            else if effort == "CARBON" || lowerTarget.contains("carbon") { normalizedModel = "gemini-4-carbon" }
             else if effort == "HYDROGEN" || lowerTarget.contains("hydrogen") { normalizedModel = "gemini-4-hydrogen" }
             else if effort == "FLASH" || lowerTarget.contains("flash") { normalizedModel = "gemini-3.8-flash" }
             else { normalizedModel = "gemini-4-argon" }

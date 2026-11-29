@@ -63,10 +63,10 @@ extension AntigravityCostProvider {
         var totalRead = 0
         var totalCreate = 0
         for m in bucket.models.values {
-            totalIn += m.inputTokens
-            totalOut += m.outputTokens
-            totalRead += m.cacheReadTokens
-            totalCreate += m.cacheCreateTokens
+            totalIn = AntigravityWireReader.saturatingAdd(totalIn, m.inputTokens)
+            totalOut = AntigravityWireReader.saturatingAdd(totalOut, m.outputTokens)
+            totalRead = AntigravityWireReader.saturatingAdd(totalRead, m.cacheReadTokens)
+            totalCreate = AntigravityWireReader.saturatingAdd(totalCreate, m.cacheCreateTokens)
         }
         return (
             bucket.estimatedCostUsd,

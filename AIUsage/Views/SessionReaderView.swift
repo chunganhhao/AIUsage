@@ -10,12 +10,28 @@ struct SessionReaderView: View {
     @ObservedObject var store: SessionCenterStore
     let session: SessionSummary
     @Environment(\.colorScheme) private var colorScheme
+    @State private var agyTelemetry: AntigravitySessionTelemetry?
 
     var body: some View {
         VStack(spacing: 0) {
             header
+            if session.tool == .antigravity, let agyTelemetry {
+                AntigravitySessionTelemetryStrip(telemetry: agyTelemetry)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 10)
+            }
             Divider().opacity(0.6)
             content
+        }
+        .task(id: "\(session.id)|\(session.updatedAt.timeIntervalSince1970)") {
+            guard session.tool == .antigravity else {
+                agyTelemetry = nil
+                return
+            }
+            let convId = session.sessionID
+            let loaded = await AntigravityTelemetryInsightsReader.shared.readSession(conversationId: convId)
+            guard !Task.isCancelled, session.sessionID == convId else { return }
+            agyTelemetry = loaded
         }
     }
 

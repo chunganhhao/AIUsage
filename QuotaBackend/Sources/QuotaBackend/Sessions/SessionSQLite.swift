@@ -28,14 +28,17 @@ final class SessionSQLite {
         return SessionSQLite(handle: handle)
     }
 
-    init?(path: String) {
+    init?(path: String, strictNoImmutable: Bool = false) {
         guard FileManager.default.fileExists(atPath: path),
               let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
-        for query in ["mode=ro", "mode=ro&immutable=1"] {
+        let hasWAL = FileManager.default.fileExists(atPath: path + "-wal")
+        // Active WAL databases must not silently fall back to ?immutable=1 stale reads.
+        let queries = (strictNoImmutable || hasWAL) ? ["mode=ro"] : ["mode=ro", "mode=ro&immutable=1"]
+        for query in queries {
             var handle: OpaquePointer?
             let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
             if sqlite3_open_v2("file:\(encoded)?\(query)", &handle, flags, nil) == SQLITE_OK,
-               sqlite3_exec(handle, "SELECT count(*) FROM sqlite_master", nil, nil, nil) == SQLITE_OK {
+               sqlite3_exec(handle, "PRAGMA query_only=ON; SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK {
                 db = handle
                 sqlite3_busy_timeout(db, 1_000)
                 return
@@ -130,6 +133,16 @@ final class SessionSQLite {
                 return nil
             }
             return sqlite3_column_double(statement, index)
+        }
+
+        func data(_ column: String) -> Data? {
+            guard let index = indexByName[column], sqlite3_column_type(statement, index) != SQLITE_NULL else {
+                return nil
+            }
+            let count = Int(sqlite3_column_bytes(statement, index))
+            guard count > 0 else { return count == 0 ? Data() : nil }
+            guard let bytes = sqlite3_column_blob(statement, index) else { return nil }
+            return Data(bytes: bytes, count: count)
         }
     }
 }

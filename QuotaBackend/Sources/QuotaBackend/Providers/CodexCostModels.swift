@@ -160,21 +160,21 @@ struct CodexModelAggregate: Codable, Sendable {
     }
 
     mutating func record(row: CodexRow) {
-        totalTokens += row.totalTokens
-        inputTokens += row.inputTokens
-        outputTokens += row.outputTokens
-        cacheReadTokens += row.cacheReadTokens
-        cacheCreateTokens += row.cacheCreateTokens
+        totalTokens = CodexAggregateBucket.saturatingAdd(totalTokens, row.totalTokens)
+        inputTokens = CodexAggregateBucket.saturatingAdd(inputTokens, row.inputTokens)
+        outputTokens = CodexAggregateBucket.saturatingAdd(outputTokens, row.outputTokens)
+        cacheReadTokens = CodexAggregateBucket.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
+        cacheCreateTokens = CodexAggregateBucket.saturatingAdd(cacheCreateTokens, row.cacheCreateTokens)
         estimatedCostUsd += row.estimatedCostUsd ?? 0
     }
 
     mutating func merge(_ other: CodexModelAggregate) {
-        totalTokens += other.totalTokens
-        inputTokens += other.inputTokens
-        outputTokens += other.outputTokens
-        cacheReadTokens += other.cacheReadTokens
-        cacheCreateTokens += other.cacheCreateTokens
-        unpricedRequests += other.unpricedRequests
+        totalTokens = CodexAggregateBucket.saturatingAdd(totalTokens, other.totalTokens)
+        inputTokens = CodexAggregateBucket.saturatingAdd(inputTokens, other.inputTokens)
+        outputTokens = CodexAggregateBucket.saturatingAdd(outputTokens, other.outputTokens)
+        cacheReadTokens = CodexAggregateBucket.saturatingAdd(cacheReadTokens, other.cacheReadTokens)
+        cacheCreateTokens = CodexAggregateBucket.saturatingAdd(cacheCreateTokens, other.cacheCreateTokens)
+        unpricedRequests = CodexAggregateBucket.saturatingAdd(unpricedRequests, other.unpricedRequests)
         estimatedCostUsd += other.estimatedCostUsd
     }
 }
@@ -187,9 +187,18 @@ struct CodexAggregateBucket: Codable, Sendable {
 
     static var empty: CodexAggregateBucket { CodexAggregateBucket() }
 
+    @inline(__always)
+    static func saturatingAdd(_ lhs: Int, _ rhs: Int) -> Int {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if overflow {
+            return rhs >= 0 ? Int.max : Int.min
+        }
+        return sum
+    }
+
     mutating func record(row: CodexRow) {
-        usageRows += 1
-        totalTokens += row.totalTokens
+        usageRows = Self.saturatingAdd(usageRows, 1)
+        totalTokens = Self.saturatingAdd(totalTokens, row.totalTokens)
         estimatedCostUsd += row.estimatedCostUsd ?? 0
 
         var model = models[row.model] ?? CodexModelAggregate(model: row.model)
@@ -198,8 +207,8 @@ struct CodexAggregateBucket: Codable, Sendable {
     }
 
     mutating func merge(_ other: CodexAggregateBucket) {
-        usageRows += other.usageRows
-        totalTokens += other.totalTokens
+        usageRows = Self.saturatingAdd(usageRows, other.usageRows)
+        totalTokens = Self.saturatingAdd(totalTokens, other.totalTokens)
         estimatedCostUsd += other.estimatedCostUsd
         for (modelName, otherModel) in other.models {
             var model = models[modelName] ?? CodexModelAggregate(model: modelName)
