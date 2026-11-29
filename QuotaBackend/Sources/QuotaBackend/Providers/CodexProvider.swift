@@ -1644,8 +1644,9 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
                     throw CodexCredentialPolicy.refreshTransportFailure(txError)
                 }
 
-                // Ambiguous post-dispatch failure (5xx, unknown HTTP status, timeout, dropped connection, truncated 200 JSON):
-                // server may have rotated refresh_token; fail closed and keep WAL guard active.
+                // Ambiguous post-dispatch failure (5xx, unknown HTTP status, timeout, dropped connection, truncated 200 JSON,
+                // or cross-account OAuth mismatch): server may have rotated refresh_token; fail closed and keep WAL guard active.
+                let mismatchError = (txError as? ProviderError).flatMap { $0.code == "account_mismatch" ? $0 : nil }
                 let ambiguousMessage = "Codex OAuth refresh returned an ambiguous server or network failure after sending the request; token state is unknown. Sign in again or replace the auth file before refreshing."
                 if let consumedFilePath {
                     CredentialWriteRecorder.current?.recordDecisive(
@@ -1669,12 +1670,15 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
                         consumedTokenFingerprint: consumedTokenFP,
                         credentialTokenFingerprints: copyFingerprints,
                         burnedChain: guardChainRecord,
-                        errorCode: "auth_persist_failed",
-                        errorMessage: ambiguousMessage,
+                        errorCode: mismatchError?.code ?? "auth_persist_failed",
+                        errorMessage: mismatchError?.message ?? ambiguousMessage,
                         suppressCacheProjection: Task.isCancelled
                     )
                 }
                 try Task.checkCancellation()
+                if let mismatchError {
+                    throw mismatchError
+                }
                 throw ProviderError("auth_persist_failed", ambiguousMessage)
             }
         }
