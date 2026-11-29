@@ -358,6 +358,7 @@ final class CodexCredentialPolicyTests: XCTestCase {
         XCTAssertEqual(doc.schemaVersion, 1)
         XCTAssertEqual(doc.entriesByIdentity["workspace|user"]?.burnedChains, [chain])
         XCTAssertEqual(doc.entriesByIdentity["workspace|user"]?.unpersistedStop?.consumedTokenFingerprint, "fp-consumed-1")
+        let preservedGuardData = try Data(contentsOf: guardURL)
 
         // Corrupt JSON fails closed.
         try Data("{corrupt".utf8).write(to: guardURL)
@@ -396,6 +397,8 @@ final class CodexCredentialPolicyTests: XCTestCase {
         // Restore permissions and verify >64 burned chains use exact 128-bit archive (0% FP),
         // compact safely on verified recovery without losing old chains, and preserve other identities.
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDir.path)
+        try preservedGuardData.write(to: guardURL)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: guardURL.path)
         let firstChain = CodexRefreshGuardStore.BurnedChainRecord(
             refreshTokenDigest: CodexCredentialPolicy.tokenDigest("rt-cap-0"),
             accessTokenDigest: CodexCredentialPolicy.tokenDigest("at-cap-0"),

@@ -393,14 +393,16 @@ final class CodexUpstreamIntegrationTests: XCTestCase {
 
     func testOAuthPairNamespaceFixRetainsCrossAccountAndNativeUserGuards() async throws {
         let now = Int(Date().timeIntervalSince1970)
-        let provider = CodexProvider(homeDirectory: directory.path)
         let valid = try token("new", issuedAt: now)
         let legacy = try jwt(["sub": "auth0-legacy"])
         let otherAccount = try jwt(["https://api.openai.com/auth": ["chatgpt_account_id": "other-workspace", "chatgpt_user_id": "member-a"]])
         let otherUser = try token("other", issuedAt: now, user: "member-b")
         for (index, responseTokens) in [(valid, legacy), (otherAccount, legacy), (otherUser, legacy),
                                          (valid, otherUser), (valid, otherAccount)].enumerated() {
-            let own = try write("refresh-\(index).json", access: token("old-\(index)", issuedAt: now - 100), refresh: "old-refresh")
+            let iterHome = directory.appendingPathComponent("iter-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: iterHome, withIntermediateDirectories: true)
+            let provider = CodexProvider(homeDirectory: iterHome.path)
+            let own = try write("refresh-\(index).json", access: token("old-\(index)", issuedAt: now - 100), refresh: "old-refresh-\(index)")
             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: own)) as? [String: Any])
             json["last_refresh"] = "2020-01-01T00:00:00Z"
             json["id_token"] = legacy
@@ -410,7 +412,7 @@ final class CodexUpstreamIntegrationTests: XCTestCase {
             StubURLProtocol.respond(oauth, body: String(decoding: response, as: UTF8.self))
             let creds = try provider.loadCredentials(from: own.path)
             do {
-                let refreshed = try await provider.performSerializedRefresh(creds, fallbackRefreshToken: "old-refresh", persistTo: [own.path])
+                let refreshed = try await provider.performSerializedRefresh(creds, fallbackRefreshToken: "old-refresh-\(index)", persistTo: [own.path])
                 XCTAssertEqual(index, 0, "Cross-account/member refresh must not succeed")
                 XCTAssertEqual(refreshed.jwtUserId, "member-a")
                 XCTAssertEqual(try provider.loadCredentials(from: own.path).accessToken, valid)
