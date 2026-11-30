@@ -124,6 +124,10 @@ extension ProviderRefreshCoordinator {
 
         for providerId in uniqueProviderIDs {
             await Task.yield()
+            // Policy compliance: never auto-import Antigravity IDE sessions or persist OAuth tokens in background.
+            if providerId == "antigravity" {
+                continue
+            }
             let candidates = ProviderAuthManager.unmanagedCandidates(for: providerId)
             guard !candidates.isEmpty else { continue }
 

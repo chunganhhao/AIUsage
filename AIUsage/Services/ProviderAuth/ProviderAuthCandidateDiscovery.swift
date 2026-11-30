@@ -177,19 +177,13 @@ extension ProviderAuthManager {
         do {
             try applyMode(stageDir.path, 0o700)
 
-            let expiredISO = payload.expiryDate.map { ISO8601DateFormatter().string(from: $0) } ?? "2000-01-01T00:00:00Z"
+            // Policy compliance: Antigravity reads quota exclusively via local 127.0.0.1 IDE RPC.
+            // Never persist OAuth access_token, refresh_token, or id_token to disk.
             var authJSON: [String: Any] = [
-                "access_token": payload.accessToken,
-                "token_type": "Bearer",
-                "expired": expiredISO
+                "auth_mode": "local_loopback_only",
+                "local_only": true
             ]
             if let email = payload.email { authJSON["email"] = email }
-            if let refreshToken = payload.refreshToken, !refreshToken.isEmpty {
-                authJSON["refresh_token"] = refreshToken
-            }
-            if let idToken = payload.idToken, !idToken.isEmpty {
-                authJSON["id_token"] = idToken
-            }
             if let projectId = payload.projectId?.trimmingCharacters(in: .whitespacesAndNewlines),
                normalizedAntigravityWorkspaceId(projectId) != nil {
                 authJSON["project_id"] = projectId

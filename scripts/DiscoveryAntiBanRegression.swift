@@ -30,7 +30,11 @@ enum GeminiCredentialBridge {
 
 enum ProviderAuthManager {
     static var injected: ProviderAuthCandidate!
+    nonisolated(unsafe) static var onWritePrivateAuthData: ((Data, URL) -> Void)?
     static func unmanagedCandidates(for _: String) -> [ProviderAuthCandidate] { [injected] }
+    static func probeValidateLocalMetadata(_ credential: AccountCredential) throws -> ProviderUsage {
+        try validateLocalAuthFileMetadata(credential: credential)
+    }
     // PRODUCTION_AUTHENTICATE_CANDIDATE
     // PRODUCTION_NORMALIZED_AGY_WORKSPACE
     // PRODUCTION_RESOLVED_AGY_WORKSPACE
@@ -111,7 +115,7 @@ actor ConcurrentImportGate {
         defer { try? FileManager.default.removeItem(at: home); StubURLProtocol.uninstall() }
 
         let source = home.appendingPathComponent("ide-import.json")
-        try Data(#"{"email":"fixture@example.invalid","access_token":"fixture","refresh_token":"fixture-refresh","expired":"2099-01-01T00:00:00Z"}"#.utf8).write(to: source)
+        try Data(#"{"type":"antigravity","email":"fixture@example.invalid","access_token":"fixture","refresh_token":"fixture-refresh","expired":"2099-01-01T00:00:00Z"}"#.utf8).write(to: source)
         ProviderAuthManager.injected = ProviderAuthCandidate(sourcePath: source.path, credentialValue: source.path)
 
         let load = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
@@ -136,7 +140,7 @@ actor ConcurrentImportGate {
         precondition(coordinator.registered == 0 && StubURLProtocol.requests.isEmpty,
                      "Passive discovery in randomTrickle also stays localOnly when IDE is closed")
 
-        // 3. When Antigravity IDE is running locally on 127.0.0.1, automatic discovery registers via loopback RPC with STILL 0 Google HTTP requests.
+        // 3. Even when Antigravity IDE is running locally on 127.0.0.1, background syncUnifiedManagedAccounts skips Antigravity auto-import (0 files, 0 HTTP).
         let liveReader = AntigravityLocalQuotaReader(
             listProcesses: { [.init(pid: 1, csrfToken: "csrf")] },
             listPorts: { _ in [60439] },
@@ -149,8 +153,23 @@ actor ConcurrentImportGate {
         )
         ProviderRegistry.injected = AntigravityProvider(homeDirectory: home.path, localQuotaReader: liveReader)
         await coordinator.syncUnifiedManagedAccounts(for: ["antigravity"])
-        precondition(coordinator.registered == 1 && StubURLProtocol.requests.isEmpty,
-                     "Running IDE discovery registers cleanly via 127.0.0.1 RPC with 0 Google HTTP requests")
+        let emptyAfterRunningSync = (try? FileManager.default.contentsOfDirectory(atPath: managedRoot.appendingPathComponent("antigravity").path)) ?? []
+        precondition(coordinator.registered == 0 && emptyAfterRunningSync.isEmpty && StubURLProtocol.requests.isEmpty,
+                     "Background syncUnifiedManagedAccounts must never auto-import Antigravity or persist token files")
+
+        // 3b. Explicit manual connect succeeds via 127.0.0.1 loopback RPC with 0 Google HTTP requests AND strips OAuth tokens on disk.
+        let (manualCred, _) = try await ProviderAuthManager.authenticateCandidate(ProviderAuthManager.injected, localOnly: true)
+        let manualData = try Data(contentsOf: URL(fileURLWithPath: manualCred.credential))
+        let manualJSON = try JSONSerialization.jsonObject(with: manualData) as? [String: Any]
+        precondition(manualJSON?["local_only"] as? Bool == true
+                        && manualJSON?["auth_mode"] as? String == "local_loopback_only"
+                        && manualJSON?["email"] as? String == "fixture@example.invalid"
+                        && manualJSON?["access_token"] == nil
+                        && manualJSON?["refresh_token"] == nil
+                        && manualJSON?["id_token"] == nil
+                        && StubURLProtocol.requests.isEmpty,
+                     "Explicit manual Antigravity connect uses 127.0.0.1 RPC with 0 Google HTTP and stores tokenless local-only metadata")
+        ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [manualCred], referencedBy: [])
 
         // 4. Policy compliance: closed IDE explicit connect refuses remote Google HTTPS fallback, while metadata fallback stays strictly local (0 HTTPS).
         ProviderRegistry.injected = AntigravityProvider(homeDirectory: home.path, localQuotaReader: absent)
@@ -259,6 +278,141 @@ actor ConcurrentImportGate {
                         && FileManager.default.fileExists(atPath: pendingCredential.credential),
                      "R6-F2 Runtime account deletion removes only unreferenced deleted files while preserving retained, shared, and in-flight imports")
 
-        print("Discovery anti-ban workflow regression: PASS (6 assertions)")
+        // 7. [§5.1 Probes A/B/C] Zero-writer-call rejections for malformed/non-object/unrelated JSON and strict explicit-email tokenless check
+        let probeBase = home.appendingPathComponent("ProbeAppSupport")
+        try FileManager.default.createDirectory(at: probeBase, withIntermediateDirectories: true)
+        ProviderManagedImportStore.managedBase = probeBase
+        let probeManagedAgy = try ProviderManagedImportStore.managedImportsRootDirectory().appendingPathComponent("antigravity")
+        var writeCalls = 0
+        ProviderAuthManager.onWritePrivateAuthData = { _, _ in writeCalls += 1 }
+        defer { ProviderAuthManager.onWritePrivateAuthData = nil }
+
+        // Probe A (P1): malformed JSON and non-object JSON root never reach managed writer
+        let malformedFile = home.appendingPathComponent("truncated-token.json")
+        try Data(#"{"access_token":"ya29.partial"#.utf8).write(to: malformedFile)
+        var malformedCode: String?
+        do {
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(sourcePath: malformedFile.path, credentialValue: malformedFile.path),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        } catch let error as ProviderError { malformedCode = error.code }
+        let nonObjectFile = home.appendingPathComponent("array-root.json")
+        try Data(#"["fixture@example.invalid"]"#.utf8).write(to: nonObjectFile)
+        var nonObjectCode: String?
+        do {
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(sourcePath: nonObjectFile.path, credentialValue: nonObjectFile.path),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        } catch let error as ProviderError { nonObjectCode = error.code }
+        precondition(malformedCode == "invalid_auth_file" && nonObjectCode == "invalid_auth_file"
+                        && writeCalls == 0
+                        && !FileManager.default.fileExists(atPath: probeManagedAgy.path),
+                     "Probe A: malformed and non-object JSON fail before managed writer (writeCalls=0)")
+
+        // Probe B (P2): unrelated email-bearing JSON & wrong-provider JSON never turn into Antigravity accounts offline
+        let unrelatedFile = home.appendingPathComponent("contacts-export.json")
+        try Data(#"{"email":"contact@example.invalid","phone":"555-0100"}"#.utf8).write(to: unrelatedFile)
+        var unrelatedCode: String?
+        do {
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(sourcePath: unrelatedFile.path, credentialValue: unrelatedFile.path),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        } catch let error as ProviderError { unrelatedCode = error.code }
+        let wrongTypeFile = home.appendingPathComponent("codex-typed.json")
+        try Data(#"{"type":"codex","email":"codex@example.invalid","access_token":"ya29.wrong"}"#.utf8).write(to: wrongTypeFile)
+        var wrongTypeCode: String?
+        do {
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(sourcePath: wrongTypeFile.path, credentialValue: wrongTypeFile.path),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        } catch let error as ProviderError { wrongTypeCode = error.code }
+        precondition(unrelatedCode == "invalid_auth_file" && wrongTypeCode == "invalid_auth_file"
+                        && writeCalls == 0
+                        && !FileManager.default.fileExists(atPath: probeManagedAgy.path),
+                     "Probe B: unrelated email-bearing and wrong-type JSON reject offline with 0 writer calls")
+
+        // Probe C (P2): tokenless local-only metadata without JSON email fails even when credential.accountLabel is populated
+        let labelOnlyFile = home.appendingPathComponent("label-only.json")
+        try Data(#"{"auth_mode":"local_loopback_only","local_only":true}"#.utf8).write(to: labelOnlyFile)
+        var labelOnlyCode: String?
+        do {
+            _ = try ProviderAuthManager.probeValidateLocalMetadata(
+                AccountCredential(providerId: "antigravity", accountLabel: "Work Caption", authMethod: .authFile, credential: labelOnlyFile.path)
+            )
+        } catch let error as ProviderError { labelOnlyCode = error.code }
+        precondition(labelOnlyCode == "missing_token",
+                     "Probe C: tokenless metadata missing JSON email rejects even with populated accountLabel")
+
+        // Probe D (§5.3 P2 #1 & #2): reject untyped Gemini-native export & numeric local_only:1; accept real JSON Boolean local_only:true
+        let geminiNativeFile = home.appendingPathComponent("gemini-native-export.json")
+        try Data(#"{"email":"gemini-native@example.invalid","access_token":"ya29.gemini","refresh_token":"1//gemini","expiry_date":1893456000000,"token_type":"Bearer","scope":"openid email"}"#.utf8).write(to: geminiNativeFile)
+        var geminiNativeCode: String?
+        do {
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(sourcePath: geminiNativeFile.path, credentialValue: geminiNativeFile.path),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        } catch let error as ProviderError { geminiNativeCode = error.code }
+        precondition(geminiNativeCode == "invalid_auth_file"
+                        && writeCalls == 0
+                        && !FileManager.default.fileExists(atPath: probeManagedAgy.path),
+                     "Probe D1: untyped Gemini-native OAuth export rejects with 0 writer calls")
+
+        for (fileName, payload) in [
+            ("numeric-local-only.json", #"{"local_only":1,"email":"num@example.invalid"}"#),
+            ("numeric-with-mode.json", #"{"auth_mode":"local_loopback_only","local_only":1,"email":"num-mode@example.invalid"}"#)
+        ] {
+            let file = home.appendingPathComponent(fileName)
+            try Data(payload.utf8).write(to: file)
+            var copyErr: String?
+            do {
+                _ = try await ProviderAuthManager.authenticateCandidate(
+                    ProviderAuthCandidate(sourcePath: file.path, credentialValue: file.path),
+                    localOnly: true,
+                    allowLocalMetadataFallback: true
+                )
+            } catch let error as ProviderError { copyErr = error.code }
+            var metaErr: String?
+            do {
+                _ = try ProviderAuthManager.probeValidateLocalMetadata(
+                    AccountCredential(providerId: "antigravity", accountLabel: nil, authMethod: .authFile, credential: file.path)
+                )
+            } catch let error as ProviderError { metaErr = error.code }
+            precondition(copyErr == "invalid_auth_file" && metaErr == "invalid_auth_file"
+                            && writeCalls == 0
+                            && !FileManager.default.fileExists(atPath: probeManagedAgy.path),
+                         "Probe D2: numeric local_only:1 rejected by both importer and metadata validator (\(fileName))")
+        }
+
+        let realBoolFile = home.appendingPathComponent("real-bool-local-only.json")
+        try Data(#"{"local_only":true,"email":"real-bool@example.invalid"}"#.utf8).write(to: realBoolFile)
+        let (realBoolCred, realBoolUsage) = try await ProviderAuthManager.authenticateCandidate(
+            ProviderAuthCandidate(sourcePath: realBoolFile.path, credentialValue: realBoolFile.path),
+            localOnly: true,
+            allowLocalMetadataFallback: true
+        )
+        let realBoolOutData = try Data(contentsOf: URL(fileURLWithPath: realBoolCred.credential))
+        let realBoolOutJSON = try JSONSerialization.jsonObject(with: realBoolOutData) as? [String: Any]
+        let realBoolNumber = realBoolOutJSON?["local_only"] as? NSNumber
+        precondition(writeCalls == 1
+                        && realBoolUsage.accountEmail == "real-bool@example.invalid"
+                        && realBoolNumber != nil
+                        && CFGetTypeID(realBoolNumber!) == CFBooleanGetTypeID()
+                        && realBoolNumber!.boolValue == true
+                        && realBoolOutJSON?["auth_mode"] as? String == "local_loopback_only"
+                        && realBoolOutJSON?["email"] as? String == "real-bool@example.invalid",
+                     "Probe D3: real JSON Boolean local_only:true succeeds and writes strict Boolean metadata")
+        ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [realBoolCred], referencedBy: [])
+
+        print("Discovery anti-ban workflow regression: PASS (8 assertions)")
     }
 }

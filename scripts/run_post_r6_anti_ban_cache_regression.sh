@@ -622,6 +622,8 @@ auth_stage_helper = function(auth_src, '    private static func stageDeferredAut
 )
 assert 'homeDirectory: homeOverride' in auth_stage_helper, 'stageDeferredAuthFileIfNeeded homeDirectory injection failed'
 auth_copy_fn = function(auth_src, '    private static func copyImportedAuthFile(')
+assert 'let sourceURL = URL(fileURLWithPath: sourcePath)' in auth_copy_fn, 'copyImportedAuthFile sourceURL marker missing'
+assert 'try CodexCredentialPolicy.writePrivateAuthData(data, to: destinationURL)' in auth_copy_fn, 'copyImportedAuthFile writer marker missing'
 auth_dir_fn = function(auth_src, '    private static func managedImportDirectory(')
 auth_validate_fn = function(auth_src, '    private static func validate(')
 auth_validate_meta_fn = function(auth_src, '    private static func validateLocalAuthFileMetadata(')
@@ -1051,6 +1053,11 @@ enum ProviderAuthManager {{
     static var homeOverride: String = FileManager.default.homeDirectoryForCurrentUser.path
     static var onBeforeValidate: (@Sendable () async throws -> Void)?
     static var onCopyAuthFile: (() -> Void)?
+    static var onWritePrivateAuthData: ((Data, URL) -> Void)?
+    static func probeValidateLocalMetadata(_ credential: AccountCredential) throws -> ProviderUsage {{
+        try validateLocalAuthFileMetadata(credential: credential)
+    }}
+    static func jwtEmail(from _: String?) -> String? {{ nil }}
 
 {expand_fn}
 {display_path_fn}
@@ -1082,7 +1089,7 @@ enum ProviderAuthManager {{
 {auth_managed_async_fn}
 {auth_cand_fn}
 {auth_stage_helper}
-{auth_copy_fn.replace('let sourceURL = URL(fileURLWithPath: sourcePath)', 'onCopyAuthFile?()\n        let sourceURL = URL(fileURLWithPath: sourcePath)')}
+{auth_copy_fn.replace('let sourceURL = URL(fileURLWithPath: sourcePath)', 'onCopyAuthFile?()\n        let sourceURL = URL(fileURLWithPath: sourcePath)').replace('try CodexCredentialPolicy.writePrivateAuthData(data, to: destinationURL)', 'onWritePrivateAuthData?(data, destinationURL)\n        try CodexCredentialPolicy.writePrivateAuthData(data, to: destinationURL)')}
 {auth_dir_fn}
 {auth_validate_fn.replace('private static func validate(', 'private static func originalValidate(')}
     private static func validate(
@@ -1499,7 +1506,16 @@ enum ProviderAuthManager {{
         let sRootMode = ((try fm.attributesOfItem(atPath: stagingRoot.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
         let sDirMode = ((try fm.attributesOfItem(atPath: stagedProbe.directoryURL.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
         let sFileMode = ((try fm.attributesOfItem(atPath: stagedProbe.fileURL.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
-        precondition(sRootMode == 0o700 && sDirMode == 0o700 && sFileMode == 0o600, "[§6.7] staging root/dir=0700 and file=0600")
+        let stagedData = try Data(contentsOf: stagedProbe.fileURL)
+        let stagedJSON = try JSONSerialization.jsonObject(with: stagedData) as? [String: Any]
+        precondition(sRootMode == 0o700 && sDirMode == 0o700 && sFileMode == 0o600
+                        && stagedJSON?["local_only"] as? Bool == true
+                        && stagedJSON?["auth_mode"] as? String == "local_loopback_only"
+                        && stagedJSON?["email"] as? String == "agy-stage@example.invalid"
+                        && stagedJSON?["access_token"] == nil
+                        && stagedJSON?["refresh_token"] == nil
+                        && stagedJSON?["id_token"] == nil,
+                     "[§6.7] staging root/dir=0700, file=0600, and tokenless local-only metadata")
         try fm.removeItem(at: stagedProbe.directoryURL)
 
         // (d) Validation failure cleans both staging and AuthImports
@@ -1536,21 +1552,270 @@ enum ProviderAuthManager {{
         precondition(cancelled && allFiles(under: stagingRoot).isEmpty && allFiles(under: importsRoot).isEmpty,
                      "[§6.7] cancelled import leaves 0 staging and 0 AuthImports files")
 
-        // (f) Successful import removes stage immediately, clears sourcePath, and account deletion leaves 0 files without touching IDE DB
+        // (f) Successful import removes stage immediately, clears sourcePath, stores tokenless 0600 copy, and account deletion leaves 0 files without touching IDE DB
         let (cred, _) = try await ProviderAuthManager.authenticateCandidate(candidates[0], localOnly: true)
         let authFilesAfterImport = allFiles(under: importsRoot)
         let importedMode = ((try fm.attributesOfItem(atPath: cred.credential)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        let importedData = try Data(contentsOf: URL(fileURLWithPath: cred.credential))
+        let importedJSON = try JSONSerialization.jsonObject(with: importedData) as? [String: Any]
         precondition(allFiles(under: stagingRoot).isEmpty
                         && authFilesAfterImport.count == 1
                         && importedMode == 0o600
                         && (cred.metadata["sourcePath"] ?? "") == ""
+                        && importedJSON?["local_only"] as? Bool == true
+                        && importedJSON?["auth_mode"] as? String == "local_loopback_only"
+                        && importedJSON?["access_token"] == nil
+                        && importedJSON?["refresh_token"] == nil
+                        && importedJSON?["id_token"] == nil
                         && fm.fileExists(atPath: ideDB.path),
-                     "[§6.7] successful import removes staging immediately & stores 0600 managed copy")
+                     "[§6.7] successful import removes staging immediately & stores tokenless 0600 managed copy")
         ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [cred], referencedBy: [])
         precondition(allFiles(under: stagingRoot).isEmpty
                         && allFiles(under: importsRoot).isEmpty
                         && fm.fileExists(atPath: ideDB.path),
                      "[§6.7] deleting account cleans all managed copies and leaves 0 files & intact IDE DB")
+
+        // [§5.1 Probes A/B/C] Zero-writer-call validation for malformed, non-object, unrelated email JSON, and missing-email tokenless metadata
+        var managedWriterCalls = 0
+        ProviderAuthManager.onWritePrivateAuthData = {{ _, _ in managedWriterCalls += 1 }}
+        defer {{ ProviderAuthManager.onWritePrivateAuthData = nil }}
+
+        let badRawFile = agyHome.appendingPathComponent("bad-truncated.json")
+        try Data(#"{{"access_token":"ya29.truncated"#.utf8).write(to: badRawFile)
+        var badRawCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(
+                    id: "antigravity:file:bad-raw",
+                    providerId: "antigravity",
+                    sourceIdentifier: "file:\\(badRawFile.path)",
+                    sessionFingerprint: nil,
+                    title: "bad-raw",
+                    subtitle: nil,
+                    detail: "",
+                    modifiedAt: nil,
+                    authMethod: .authFile,
+                    credentialValue: badRawFile.path,
+                    sourcePath: badRawFile.path,
+                    shouldCopyFile: true,
+                    identityScope: .sharedSource
+                ),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        }} catch let error as ProviderError {{ badRawCode = error.code }}
+
+        let arrayRootFile = agyHome.appendingPathComponent("array-root.json")
+        try Data(#"["agy-stage@example.invalid"]"#.utf8).write(to: arrayRootFile)
+        var arrayRootCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(
+                    id: "antigravity:file:array-root",
+                    providerId: "antigravity",
+                    sourceIdentifier: "file:\\(arrayRootFile.path)",
+                    sessionFingerprint: nil,
+                    title: "array-root",
+                    subtitle: nil,
+                    detail: "",
+                    modifiedAt: nil,
+                    authMethod: .authFile,
+                    credentialValue: arrayRootFile.path,
+                    sourcePath: arrayRootFile.path,
+                    shouldCopyFile: true,
+                    identityScope: .sharedSource
+                ),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        }} catch let error as ProviderError {{ arrayRootCode = error.code }}
+
+        let unrelatedJSONFile = agyHome.appendingPathComponent("unrelated-contact.json")
+        try Data(#"{{"email":"contact@example.invalid","note":"not-auth"}}"#.utf8).write(to: unrelatedJSONFile)
+        var unrelatedJSONCode: String?
+        do {{
+            _ = try await ProviderAuthManager.authenticateCandidate(
+                ProviderAuthCandidate(
+                    id: "antigravity:file:unrelated-json",
+                    providerId: "antigravity",
+                    sourceIdentifier: "file:\\(unrelatedJSONFile.path)",
+                    sessionFingerprint: "contact@example.invalid",
+                    title: "contact@example.invalid",
+                    subtitle: nil,
+                    detail: "",
+                    modifiedAt: nil,
+                    authMethod: .authFile,
+                    credentialValue: unrelatedJSONFile.path,
+                    sourcePath: unrelatedJSONFile.path,
+                    shouldCopyFile: true,
+                    identityScope: .sharedSource
+                ),
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+        }} catch let error as ProviderError {{ unrelatedJSONCode = error.code }}
+        precondition(badRawCode == "invalid_auth_file"
+                        && arrayRootCode == "invalid_auth_file"
+                        && unrelatedJSONCode == "invalid_auth_file"
+                        && managedWriterCalls == 0
+                        && allFiles(under: importsRoot).isEmpty,
+                     "[§5.1 Probes A/B] malformed, array-root, and unrelated email JSON reject offline with 0 writer calls")
+
+        // Positive legacy token-bearing file still imports cleanly as tokenless allowlisted JSON
+        let legacyImportFile = agyHome.appendingPathComponent("legacy-token-import.json")
+        try Data(#"{{"type":"antigravity","email":"legacy-import@example.invalid","access_token":"ya29.legacy","refresh_token":"1//legacy","id_token":"eyJ.legacy","scope":"openid","expired":"2026-11-29T17:22:18Z"}}"#.utf8).write(to: legacyImportFile)
+        let (legacyImportedCred, _) = try await ProviderAuthManager.authenticateCandidate(
+            ProviderAuthCandidate(
+                id: "antigravity:file:legacy-import",
+                providerId: "antigravity",
+                sourceIdentifier: "file:\\(legacyImportFile.path)",
+                sessionFingerprint: "legacy-import@example.invalid",
+                title: "legacy-import@example.invalid",
+                subtitle: nil,
+                detail: "",
+                modifiedAt: nil,
+                authMethod: .authFile,
+                credentialValue: legacyImportFile.path,
+                sourcePath: legacyImportFile.path,
+                shouldCopyFile: true,
+                identityScope: .sharedSource
+            ),
+            localOnly: true,
+            allowLocalMetadataFallback: true
+        )
+        let legacyImportedObj = try JSONSerialization.jsonObject(with: try Data(contentsOf: URL(fileURLWithPath: legacyImportedCred.credential))) as? [String: Any]
+        precondition(managedWriterCalls == 1
+                        && legacyImportedObj?["email"] as? String == "legacy-import@example.invalid"
+                        && legacyImportedObj?["local_only"] as? Bool == true
+                        && legacyImportedObj?["access_token"] == nil
+                        && legacyImportedObj?["refresh_token"] == nil
+                        && legacyImportedObj?["id_token"] == nil,
+                     "[§5.1 Probe E] legacy token-bearing file imports as tokenless allowlisted metadata")
+        ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [legacyImportedCred], referencedBy: [])
+
+        // Probe C: validateLocalAuthFileMetadata rejects tokenless file without JSON email even if accountLabel is set
+        let missingEmailMetaFile = agyHome.appendingPathComponent("missing-email-meta.json")
+        try Data(#"{{"auth_mode":"local_loopback_only","local_only":true}}"#.utf8).write(to: missingEmailMetaFile)
+        var missingEmailMetaCode: String?
+        do {{
+            _ = try ProviderAuthManager.probeValidateLocalMetadata(
+                AccountCredential(providerId: "antigravity", accountLabel: "Caption Label", authMethod: .authFile, credential: missingEmailMetaFile.path)
+            )
+        }} catch let error as ProviderError {{ missingEmailMetaCode = error.code }}
+        precondition(missingEmailMetaCode == "missing_token",
+                     "[§5.1 Probe C] validateLocalAuthFileMetadata rejects tokenless metadata missing JSON email")
+
+        // §5.3 Mixed-folder Batch Import scanner + strict Boolean & typed discriminator regression
+        managedWriterCalls = 0
+        let mixedImportDir = agyHome.appendingPathComponent("mixed-batch-import", isDirectory: true)
+        try fm.createDirectory(at: mixedImportDir, withIntermediateDirectories: true)
+        let geminiNativeMixed = mixedImportDir.appendingPathComponent("gemini-native.json")
+        let numericOnlyMixed = mixedImportDir.appendingPathComponent("numeric-local-only.json")
+        let numericModeMixed = mixedImportDir.appendingPathComponent("numeric-with-mode.json")
+        let typedLegacyMixed = mixedImportDir.appendingPathComponent("legacy-typed-agy.json")
+        let boolTokenlessMixed = mixedImportDir.appendingPathComponent("tokenless-bool-agy.json")
+        try Data(#"{{"email":"gemini-native@example.invalid","access_token":"ya29.g","refresh_token":"1//g","expiry_date":1893456000000,"token_type":"Bearer","scope":"openid email"}}"#.utf8).write(to: geminiNativeMixed)
+        try Data(#"{{"email":"num1@example.invalid","local_only":1}}"#.utf8).write(to: numericOnlyMixed)
+        try Data(#"{{"email":"num2@example.invalid","auth_mode":"local_loopback_only","local_only":1}}"#.utf8).write(to: numericModeMixed)
+        try Data(#"{{"type":"antigravity","email":"typed-agy@example.invalid","access_token":"ya29.agy","refresh_token":"1//agy"}}"#.utf8).write(to: typedLegacyMixed)
+        try Data(#"{{"email":"bool-agy@example.invalid","local_only":true}}"#.utf8).write(to: boolTokenlessMixed)
+
+        let scannedMixed = BatchAuthFileScanner.scanDirectory(at: mixedImportDir, for: "antigravity", recursive: true)
+        precondition(Set(scannedMixed.map(\\.fileName)) == Set(["legacy-typed-agy.json", "tokenless-bool-agy.json"]),
+                     "[§5.3] BatchAuthFileScanner excludes untyped Gemini-native and numeric local_only:1 files from Antigravity scan")
+
+        for blockedURL in [geminiNativeMixed, numericOnlyMixed, numericModeMixed] {{
+            var blockedCode: String?
+            do {{
+                _ = try await ProviderAuthManager.authenticateCandidate(
+                    ProviderAuthCandidate(
+                        id: "antigravity:file:\\(blockedURL.lastPathComponent)",
+                        providerId: "antigravity",
+                        sourceIdentifier: "file:\\(blockedURL.path)",
+                        sessionFingerprint: nil,
+                        title: blockedURL.lastPathComponent,
+                        subtitle: nil,
+                        detail: "",
+                        modifiedAt: nil,
+                        authMethod: .authFile,
+                        credentialValue: blockedURL.path,
+                        sourcePath: blockedURL.path,
+                        shouldCopyFile: true,
+                        identityScope: .sharedSource
+                    ),
+                    localOnly: true,
+                    allowLocalMetadataFallback: true
+                )
+            }} catch let error as ProviderError {{ blockedCode = error.code }}
+            precondition(blockedCode == "invalid_auth_file"
+                            && managedWriterCalls == 0
+                            && allFiles(under: importsRoot).isEmpty,
+                         "[§5.3] offline import rejects \\(blockedURL.lastPathComponent) with 0 writer calls")
+        }}
+
+        for numericMetaURL in [numericOnlyMixed, numericModeMixed] {{
+            var numericMetaCode: String?
+            do {{
+                _ = try ProviderAuthManager.probeValidateLocalMetadata(
+                    AccountCredential(providerId: "antigravity", accountLabel: nil, authMethod: .authFile, credential: numericMetaURL.path)
+                )
+            }} catch let error as ProviderError {{ numericMetaCode = error.code }}
+            precondition(numericMetaCode == "invalid_auth_file",
+                         "[§5.3] validateLocalAuthFileMetadata rejects numeric local_only:1 in \\(numericMetaURL.lastPathComponent)")
+        }}
+
+        let (typedMixedCred, _) = try await ProviderAuthManager.authenticateCandidate(
+            ProviderAuthCandidate(
+                id: "antigravity:file:legacy-typed-agy",
+                providerId: "antigravity",
+                sourceIdentifier: "file:\\(typedLegacyMixed.path)",
+                sessionFingerprint: "typed-agy@example.invalid",
+                title: "typed-agy@example.invalid",
+                subtitle: nil,
+                detail: "",
+                modifiedAt: nil,
+                authMethod: .authFile,
+                credentialValue: typedLegacyMixed.path,
+                sourcePath: typedLegacyMixed.path,
+                shouldCopyFile: true,
+                identityScope: .sharedSource
+            ),
+            localOnly: true,
+            allowLocalMetadataFallback: true
+        )
+        let (boolMixedCred, _) = try await ProviderAuthManager.authenticateCandidate(
+            ProviderAuthCandidate(
+                id: "antigravity:file:tokenless-bool-agy",
+                providerId: "antigravity",
+                sourceIdentifier: "file:\\(boolTokenlessMixed.path)",
+                sessionFingerprint: "bool-agy@example.invalid",
+                title: "bool-agy@example.invalid",
+                subtitle: nil,
+                detail: "",
+                modifiedAt: nil,
+                authMethod: .authFile,
+                credentialValue: boolTokenlessMixed.path,
+                sourcePath: boolTokenlessMixed.path,
+                shouldCopyFile: true,
+                identityScope: .sharedSource
+            ),
+            localOnly: true,
+            allowLocalMetadataFallback: true
+        )
+        for cred in [typedMixedCred, boolMixedCred] {{
+            let obj = try JSONSerialization.jsonObject(with: try Data(contentsOf: URL(fileURLWithPath: cred.credential))) as? [String: Any]
+            let boolNum = obj?["local_only"] as? NSNumber
+            precondition(boolNum != nil
+                            && CFGetTypeID(boolNum!) == CFBooleanGetTypeID()
+                            && boolNum!.boolValue == true
+                            && obj?["auth_mode"] as? String == "local_loopback_only"
+                            && obj?["access_token"] == nil
+                            && obj?["refresh_token"] == nil,
+                         "[§5.3] typed legacy & real-Boolean Antigravity files persist canonical strict-Boolean tokenless metadata")
+        }}
+        precondition(managedWriterCalls == 2, "[§5.3] expected exactly 2 managed writes for allowed files")
+        ProviderManagedImportStore.cleanupManagedImports(forDeletedCredentials: [typedMixedCred, boolMixedCred], referencedBy: [])
+        ProviderAuthManager.onWritePrivateAuthData = nil
 
         // [§9.1] Same-email / different-workspace deferred Antigravity import rejection + same-workspace token rotation allowance
         ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: absentReader)
@@ -1882,7 +2147,7 @@ enum ProviderAuthManager {{
                      "Concrete workspace mismatch against live RPC fails and deletes copied managed file")
 
         let nonDeferredProjectFile = agyHome.appendingPathComponent("non-deferred-proj-b.json")
-        try Data(#"{{"email":"agy-consumer@example.invalid","access_token":"ya29.nd","refresh_token":"1//nd","project_id":"project-b"}}"#.utf8)
+        try Data(#"{{"type":"antigravity","email":"agy-consumer@example.invalid","access_token":"ya29.nd","refresh_token":"1//nd","project_id":"project-b"}}"#.utf8)
             .write(to: nonDeferredProjectFile)
         let nonDeferredNilCandidate = ProviderAuthCandidate(
             id: "antigravity:file:non-deferred",
@@ -1919,7 +2184,7 @@ enum ProviderAuthManager {{
 
         print("PASS: [§6.7 + §9.1] Antigravity staging, consumer nil-project connect, drift rejection & rotation verified")
 
-        // 4b. [§8 #2] End-to-end two-pass discovery/Connect UI convergence for Matrix §2 #7 (nil local storage + live RPC project resolution)
+        // 4b. [§8 #2] Background auto-import disabled + manual Connect UI convergence for Matrix §2 #7 (nil local storage + live RPC project resolution)
         func resetSyncFixtures() {{
             AccountCredentialStore.shared.credentials.removeAll()
             AccountStore.shared.excludedCredentialIDs.removeAll()
@@ -1929,6 +2194,17 @@ enum ProviderAuthManager {{
                     try? fm.removeItem(atPath: importsRoot.appendingPathComponent(item).path)
                 }}
             }}
+        }}
+        @MainActor func manualConnectCandidate(
+            _ candidate: ProviderAuthCandidate,
+            coord: AntigravitySyncCoordinator
+        ) async throws {{
+            let (cred, usage) = try await ProviderAuthManager.authenticateCandidate(
+                candidate,
+                localOnly: true,
+                allowLocalMetadataFallback: true
+            )
+            try coord.registerAuthenticatedCredential(cred, usage: usage, note: nil, providerDisplayTitle: "antigravity")
         }}
         resetSyncFixtures()
         var copyCount = 0
@@ -1948,22 +2224,32 @@ enum ProviderAuthManager {{
         let syncCoord = AntigravitySyncCoordinator()
         syncCoord.settings.backendMode = "local"
 
-        // Pass 1 & Pass 2 via GetUserStatus project resolution ("Live-Proj-42")
+        // Background syncUnifiedManagedAccounts must NOT auto-import Antigravity even when IDE is running
         ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerResolvingReader)
         let uiMonitoredBefore = ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
         let initialUiConnected = await ProviderAuthManager.isCandidateManagedAsync(consumerCandidates[0], monitored: uiMonitoredBefore)
         precondition(!initialUiConnected, "[§8 #2] Unregistered nil-storage candidate starts connectable in UI")
 
         await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
-        let countAfterPass1 = syncCoord.registeredCredentials.count
-        let copiesAfterPass1 = copyCount
-        let filesAfterPass1 = allFiles(under: importsRoot).count
-        precondition(countAfterPass1 == 1
-                        && copiesAfterPass1 == 1
-                        && filesAfterPass1 == 1
-                        && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == "Live-Proj-42"
+        precondition(syncCoord.registeredCredentials.isEmpty
+                        && copyCount == 0
+                        && allFiles(under: importsRoot).isEmpty
+                        && allFiles(under: stagingRoot).isEmpty
                         && syncCoord.discoveryFailureBackoff.isEmpty,
-                     "[§8 #2] Pass 1 registers Live-Proj-42 once from nil-project local storage")
+                     "[§8 #2] Background syncUnifiedManagedAccounts never auto-imports Antigravity or copies tokens")
+
+        // Explicit manual Connect binds Live-Proj-42 via GetUserStatus and stores tokenless metadata
+        try await manualConnectCandidate(consumerCandidates[0], coord: syncCoord)
+        let liveProjData = try Data(contentsOf: URL(fileURLWithPath: syncCoord.registeredCredentials[0].credential.credential))
+        let liveProjJSON = try JSONSerialization.jsonObject(with: liveProjData) as? [String: Any]
+        precondition(syncCoord.registeredCredentials.count == 1
+                        && copyCount == 1
+                        && allFiles(under: importsRoot).count == 1
+                        && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == "Live-Proj-42"
+                        && liveProjJSON?["local_only"] as? Bool == true
+                        && liveProjJSON?["access_token"] == nil
+                        && liveProjJSON?["refresh_token"] == nil,
+                     "[§8 #2] Manual Connect registers Live-Proj-42 once from nil-project local storage without OAuth tokens")
 
         let uiMonitoredAfterPass1 = ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
         let connectedAfterPass1 = await ProviderAuthManager.isCandidateManagedAsync(consumerCandidates[0], monitored: uiMonitoredAfterPass1)
@@ -1974,39 +2260,7 @@ enum ProviderAuthManager {{
                         && copyCount == 1
                         && allFiles(under: importsRoot).count == 1
                         && allFiles(under: stagingRoot).isEmpty,
-                     "[§8 #2] Pass 2 with unchanged nil local storage triggers zero second writes or auth file copies")
-
-        // Post-validation defense-in-depth inside syncUnifiedManagedAccounts when IDE resolves Live-Proj-42 only after precheck
-        let filesBeforeRace = Set(allFiles(under: importsRoot).map(\\.path))
-        let copiesBeforeRace = copyCount
-        let raceCallLock = NSLock()
-        nonisolated(unsafe) var raceStatusCalls = 0
-        let transitioningReader = AntigravityLocalQuotaReader(
-            listProcesses: {{ [.init(pid: 94, csrfToken: "tok-race", preferredPorts: [19094])] }},
-            listPorts: {{ _ in [] }},
-            callRPC: {{ _, method, _, _ in
-                if method.hasSuffix("GetUserStatus") {{
-                    let count = raceCallLock.withLock {{
-                        raceStatusCalls += 1
-                        return raceStatusCalls
-                    }}
-                    // Calls 1..2 happen inside resolveLocalActiveProjectId (precheck sees consumer nil);
-                    // Calls 3+ happen inside authenticateCandidate -> IDE now reports Live-Proj-42 (already saved).
-                    if count >= 3 {{
-                        return ["userStatus": ["email": "agy-consumer@example.invalid", "cloudaicompanionProject": "Live-Proj-42"]]
-                    }}
-                    return ["userStatus": ["email": "agy-consumer@example.invalid", "userTier": ["id": "g1-pro-tier", "name": "Google AI Pro"]]]
-                }}
-                return ["response": ["groups": [["displayName": "Gemini", "buckets": [["bucketId": "g-5h", "remainingFraction": 0.9, "resetTime": "2027-01-01T00:00:00Z"]]]]]]
-            }}
-        )
-        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: transitioningReader)
-        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
-        let filesAfterRaceCleanup = Set(allFiles(under: importsRoot).map(\\.path))
-        precondition(copyCount == copiesBeforeRace + 1
-                        && syncCoord.registeredCredentials.count == 1
-                        && filesAfterRaceCleanup == filesBeforeRace,
-                     "[§8 #2] Post-validation already-managed guard inside syncUnifiedManagedAccounts skips duplicate write and deletes copied file")
+                     "[§8 #2] Subsequent background sync performs zero writes or auth file copies")
 
         // Genuine nil-project consumer beside saved Live-Proj-42 stays connectable & registers separately once
         ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerLiveReader)
@@ -2014,7 +2268,7 @@ enum ProviderAuthManager {{
         let genuineConsumerUiManaged = await ProviderAuthManager.isCandidateManagedAsync(consumerCandidates[0], monitored: genuineConsumerMonitored)
         precondition(!genuineConsumerUiManaged,
                      "[§8 #2] Genuine project-less consumer remains connectable beside saved Live-Proj-42")
-        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        try await manualConnectCandidate(consumerCandidates[0], coord: syncCoord)
         precondition(syncCoord.registeredCredentials.count == 2
                         && allFiles(under: importsRoot).count == 2
                         && syncCoord.registeredCredentials[1].credential.metadata["projectId"] == nil,
@@ -2022,9 +2276,9 @@ enum ProviderAuthManager {{
         let copiesAfterGenuine = copyCount
         await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
         precondition(syncCoord.registeredCredentials.count == 2 && copyCount == copiesAfterGenuine,
-                     "[§8 #2] Second pass for genuine consumer performs zero duplicate writes")
+                     "[§8 #2] Background sync after genuine consumer connect performs zero duplicate writes")
 
-        // RetrieveUserQuotaSummary-only project resolution ("Summary-Proj-99") also converges across 2 passes
+        // RetrieveUserQuotaSummary-only project resolution ("Summary-Proj-99") also converges on manual Connect
         resetSyncFixtures()
         syncCoord.registeredCredentials.removeAll()
         syncCoord.discoveryFailureBackoff.removeAll()
@@ -2047,7 +2301,7 @@ enum ProviderAuthManager {{
             consumerCandidates[0],
             monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
         )
-        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+        try await manualConnectCandidate(consumerCandidates[0], coord: syncCoord)
         let summaryAfterUI = await ProviderAuthManager.isCandidateManagedAsync(
             consumerCandidates[0],
             monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
@@ -2058,28 +2312,6 @@ enum ProviderAuthManager {{
                         && copyCount == 1
                         && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == "Summary-Proj-99",
                      "[§8 #2] RetrieveUserQuotaSummary-only project resolution converges in 1 write")
-
-        // Tombstoned Live-Proj-42 suppresses Live-Proj-42 before copying, and workspace-scoped backoff does NOT block genuine nil consumer
-        resetSyncFixtures()
-        syncCoord.registeredCredentials.removeAll()
-        syncCoord.discoveryFailureBackoff.removeAll()
-        copyCount = 0
-        AccountStore.shared.hiddenEntries = [("antigravity", "agy-consumer@example.invalid", "Live-Proj-42", nil)]
-        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerResolvingReader)
-        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
-        precondition(copyCount == 0
-                        && allFiles(under: importsRoot).isEmpty
-                        && syncCoord.registeredCredentials.isEmpty
-                        && !syncCoord.discoveryFailureBackoff.isEmpty,
-                     "[§8 #2] Tombstoned/hidden Live-Proj-42 is suppressed before staging/copying")
-
-        // Immediate switch to genuine project-less consumer must NOT be poisoned by Live-Proj-42 backoff
-        ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerLiveReader)
-        await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
-        precondition(copyCount == 1
-                        && syncCoord.registeredCredentials.count == 1
-                        && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == nil,
-                     "[§8 #2] Workspace-scoped discovery backoff does not block same-email genuine nil consumer")
 
         // Mismatched live IDE email must not resolve cross-account project
         let mismatchedEmailReader = AntigravityLocalQuotaReader(
@@ -2095,9 +2327,9 @@ enum ProviderAuthManager {{
         ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: mismatchedEmailReader)
         let crossEmailResolved = await ProviderAuthManager.resolvedAntigravityWorkspaceId(for: consumerCandidates[0])
         precondition(crossEmailResolved == nil, "[§8 #2] Cross-email live session never resolves projectId for another account")
-        print("PASS: [§8 #2] Live-resolved Antigravity identity convergence, tombstone isolation & repeat-write prevention verified")
+        print("PASS: [§8 #2] Background auto-import disabled, manual Connect convergence & cross-email guard verified")
 
-        // 4c. [§10 #1] Consumer-first reverse order: saved nil/sentinel consumer must NOT suppress newly live-RPC-resolved same-email workspace
+        // 4c. [§10 #1] Consumer-first reverse order: saved nil/sentinel consumer must NOT suppress newly live-RPC-resolved same-email workspace in UI/Connect
         for savedSentinel in [nil as String?, "aicode-consumers"] {{
             resetSyncFixtures()
             syncCoord.registeredCredentials.removeAll()
@@ -2133,14 +2365,14 @@ enum ProviderAuthManager {{
                             && precheckUnmanaged[0].workspaceId == nil,
                          "[§10 #1] Unresolved nil-storage AGY candidate is deferred from synchronous unmanaged filter despite saved consumer (\\(savedSentinel ?? "nil"))")
 
-            // Genuine consumer & offline IDE still avoid unnecessary staging/copies when already covered by saved consumer
+            // Background sync skips Antigravity for both genuine consumer & offline IDE
             ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerLiveReader)
             await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
             precondition(copyCount == 0
                             && syncCoord.registeredCredentials.isEmpty
                             && allFiles(under: stagingRoot).isEmpty
                             && syncCoord.discoveryFailureBackoff.isEmpty,
-                         "[§10 #1] Recheck at final nil scope skips genuine consumer without copying when consumer already saved (\\(savedSentinel ?? "nil"))")
+                         "[§10 #1] Background sync skips genuine consumer without copying when consumer already saved (\\(savedSentinel ?? "nil"))")
 
             ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: absentReader)
             await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
@@ -2148,9 +2380,9 @@ enum ProviderAuthManager {{
                             && syncCoord.registeredCredentials.isEmpty
                             && allFiles(under: stagingRoot).isEmpty
                             && syncCoord.discoveryFailureBackoff.isEmpty,
-                         "[§10 #1] Recheck at nil scope skips offline IDE without copying or poisoning backoff (\\(savedSentinel ?? "nil"))")
+                         "[§10 #1] Background sync skips offline IDE without copying or poisoning backoff (\\(savedSentinel ?? "nil"))")
 
-            // Live RPC now reports concrete Live-Proj-42 for the same email: Pass 1 registers once, Pass 2 does 0 writes
+            // Live RPC now reports concrete Live-Proj-42 for the same email: Connect UI shows connectable, manual Connect registers once without mutating saved consumer
             ProviderRegistry.agyProvider = AntigravityProvider(homeDirectory: agyHome.path, localQuotaReader: consumerResolvingReader)
             let uiBeforeConcrete = await ProviderAuthManager.isCandidateManagedAsync(
                 consumerCandidates[0],
@@ -2159,7 +2391,7 @@ enum ProviderAuthManager {{
             precondition(!uiBeforeConcrete,
                          "[§10 #1] UI remains connectable when saved consumer (\\(savedSentinel ?? "nil")) coexists with live Live-Proj-42")
 
-            await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
+            try await manualConnectCandidate(consumerCandidates[0], coord: syncCoord)
             precondition(syncCoord.registeredCredentials.count == 1
                             && copyCount == 1
                             && syncCoord.registeredCredentials[0].credential.metadata["projectId"] == "Live-Proj-42"
@@ -2167,7 +2399,7 @@ enum ProviderAuthManager {{
                             && AccountCredentialStore.shared.credentials[0].id == "agy-saved-consumer-first"
                             && (try? String(contentsOf: savedConsumerPath, encoding: .utf8)) == "saved-consumer-first-secret"
                             && allFiles(under: importsRoot).count == 2,
-                         "[§10 #1] Pass 1 registers Live-Proj-42 alongside saved consumer (\\(savedSentinel ?? "nil")) without mutating consumer file")
+                         "[§10 #1] Manual Connect registers Live-Proj-42 alongside saved consumer (\\(savedSentinel ?? "nil")) without mutating consumer file")
 
             let uiAfterConcrete = await ProviderAuthManager.isCandidateManagedAsync(
                 consumerCandidates[0],
@@ -2181,23 +2413,9 @@ enum ProviderAuthManager {{
                             && copyCount == 1
                             && allFiles(under: stagingRoot).isEmpty
                             && (try? String(contentsOf: savedConsumerPath, encoding: .utf8)) == "saved-consumer-first-secret",
-                         "[§10 #1] Pass 2 performs 0 duplicate copies or writes after consumer-first resolution")
-
-            // Saved consumer + tombstoned Live-Proj-42 suppresses Live-Proj-42 before copying and leaves saved consumer intact
-            AccountCredentialStore.shared.credentials = [savedConsumerCred]
-            try? fm.removeItem(atPath: syncCoord.registeredCredentials[0].credential.credential)
-            syncCoord.registeredCredentials.removeAll()
-            syncCoord.discoveryFailureBackoff.removeAll()
-            copyCount = 0
-            AccountStore.shared.hiddenEntries = [("antigravity", "agy-consumer@example.invalid", "Live-Proj-42", nil)]
-            await syncCoord.syncUnifiedManagedAccounts(for: ["antigravity"])
-            precondition(copyCount == 0
-                            && syncCoord.registeredCredentials.isEmpty
-                            && allFiles(under: importsRoot).count == 1
-                            && (try? String(contentsOf: savedConsumerPath, encoding: .utf8)) == "saved-consumer-first-secret",
-                         "[§10 #1] Tombstoned Live-Proj-42 beside saved consumer (\\(savedSentinel ?? "nil")) suppresses before copying")
+                         "[§10 #1] Subsequent background sync performs 0 duplicate copies or writes after consumer-first resolution")
         }}
-        print("PASS: [§10 #1] Consumer-first reverse-order Antigravity discovery & nil-scope recheck verified")
+        print("PASS: [§10 #1] Consumer-first reverse-order Antigravity UI discovery & zero background auto-import verified")
 
         // 5. [§6.8] Visibility catch-up debounced by attempt time even when lastRefreshTime stays stale
         let debCoord = CoordinatorUnderTest()
@@ -3299,6 +3517,7 @@ swiftc -parse-as-library -swift-version 5 \
   -Xlinker -filelist -Xlinker "$REGRESSION_DIR/objects.txt" \
   -lsqlite3 \
   "$ROOT/AIUsage/Models/ProviderModels.swift" \
+  "$ROOT/AIUsage/Services/ProviderAuth/BatchAuthFileScanner.swift" \
   "$ROOT/AIUsage/ViewModels/ProviderRefreshResult.swift" \
   "$ROOT/AIUsage/ViewModels/CodexResetRefreshFence.swift" \
   "$REGRESSION_DIR/LeanCutAndAntibanP1P2Regression.swift" \

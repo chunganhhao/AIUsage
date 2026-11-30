@@ -125,7 +125,7 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let email = authContext.authFile.email,
                (json["email"] as? String)?.lowercased() == email.lowercased(),
-               AntigravityAccountProtection.sharesTokenChain(json, authContext.authFile.accessToken, authContext.authFile.refreshToken) {
+               AntigravityAccountProtection.sharesTokenChain(json, authContext.authFile.accessToken ?? "", authContext.authFile.refreshToken) {
                 do { try AntigravityAccountProtection.suspend(url, error: terminal, expectedData: data) }
                 catch {
                     throw ProviderError(terminal.code, terminal.message + " Source suspension could not be saved; stop polling and check file permissions.", metadata: terminal.metadata)
@@ -204,7 +204,7 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
     }
 
     private struct AntigravityAuthFile: Codable {
-        var accessToken: String
+        var accessToken: String?
         var email: String?
         var expired: String?
         let expiresIn: Int?
@@ -214,6 +214,8 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
         let prefix: String?
         let projectId: String?
         let proxyUrl: String?
+        let authMode: String?
+        let localOnly: Bool?
 
         enum CodingKeys: String, CodingKey {
             case accessToken = "access_token"
@@ -226,6 +228,8 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
             case prefix
             case projectId = "project_id"
             case proxyUrl = "proxy_url"
+            case authMode = "auth_mode"
+            case localOnly = "local_only"
         }
 
         var expiryDate: Date? {
@@ -250,11 +254,22 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
         }
         let data = try Data(contentsOf: url)
         var authFile = try JSONDecoder().decode(AntigravityAuthFile.self, from: data)
-        if authFile.email?.isEmpty ?? true {
-            authFile.email = emailFromFilename(url.lastPathComponent)
-        }
-        guard !authFile.accessToken.isEmpty else {
+        let explicitEmail = authFile.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyExplicitEmail = (explicitEmail?.isEmpty == false) ? explicitEmail : nil
+        let explicitAuthMode = authFile.authMode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyAuthMode = (explicitAuthMode?.isEmpty == false) ? explicitAuthMode : nil
+        let isLocalMetadataOnly = (authFile.localOnly != false)
+            && ((authFile.localOnly == true
+                && (nonEmptyAuthMode == nil || nonEmptyAuthMode == "local_loopback_only"))
+                || nonEmptyAuthMode == "local_loopback_only")
+        let hasAccessToken = !(authFile.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        guard hasAccessToken || (isLocalMetadataOnly && nonEmptyExplicitEmail != nil) else {
             throw ProviderError("missing_tokens", "Antigravity auth file exists but has no access token.")
+        }
+        if let nonEmptyExplicitEmail {
+            authFile.email = nonEmptyExplicitEmail
+        } else if hasAccessToken {
+            authFile.email = emailFromFilename(url.lastPathComponent)
         }
         return AuthContext(url: url, authFile: authFile, rawData: data, fileCount: fileCount, sourceDirectory: sourceDirectory)
     }

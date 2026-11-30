@@ -50,7 +50,11 @@ src = src.replace('// PRODUCTION_NORMALIZED_AGY_WORKSPACE', function(discovery, 
 src = src.replace('// PRODUCTION_RESOLVED_AGY_WORKSPACE', function(auth, '    static func resolvedAntigravityWorkspaceId('))
 src = src.replace('// PRODUCTION_VALIDATE_LOCAL_METADATA', function(auth, '    private static func validateLocalAuthFileMetadata('))
 src = src.replace('// PRODUCTION_VALIDATE', function(auth, '    private static func validate('))
-src = src.replace('// PRODUCTION_COPY_IMPORTED_AUTH_FILE', function(auth, '    private static func copyImportedAuthFile('))
+copy_fn = function(auth, '    private static func copyImportedAuthFile(')
+writer_marker = 'try CodexCredentialPolicy.writePrivateAuthData(data, to: destinationURL)'
+assert writer_marker in copy_fn, 'copyImportedAuthFile writer marker missing'
+copy_fn = copy_fn.replace(writer_marker, 'onWritePrivateAuthData?(data, destinationURL)\n        ' + writer_marker)
+src = src.replace('// PRODUCTION_COPY_IMPORTED_AUTH_FILE', copy_fn)
 src = src.replace('// PRODUCTION_MANAGED_IMPORT_DIRECTORY', function(auth, '    private static func managedImportDirectory('))
 src = src.replace('// PRODUCTION_SANITIZED_FILENAME_STEM', function(parsing, '    static func sanitizedFilenameStem('))
 src = src.replace('// PRODUCTION_SYNC_UNIFIED', function(pipe, '    @MainActor\n    func syncUnifiedManagedAccounts('))

@@ -311,6 +311,177 @@ final class AntigravityProviderTests: XCTestCase {
         XCTAssertTrue(StubURLProtocol.requests.isEmpty)
     }
 
+    func testTokenlessLocalOnlyMetadataFileReadsLocalIDERPCAndRejectsMissingEmail() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("antigravity-tokenless-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+
+        let tokenlessFile = directory.appendingPathComponent("local-only.json")
+        try JSONSerialization.data(withJSONObject: [
+            "auth_mode": "local_loopback_only",
+            "local_only": true,
+            "email": "user@example.com"
+        ]).write(to: tokenlessFile)
+
+        let localReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 43, csrfToken: "csrf-tokenless")] },
+            listPorts: { _ in [60433] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return Self.json(Self.fullSummary)
+                }
+                return nil
+            }
+        )
+        let provider = AntigravityProvider(homeDirectory: directory.path, localQuotaReader: localReader)
+        let cred = AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: tokenlessFile.path)
+        let usage = try await provider.fetchUsage(with: cred, localOnly: true)
+        XCTAssertEqual(usage.accountEmail, "user@example.com")
+        XCTAssertEqual(usage.extra["transport"]?.value as? String, "loopback_rpc")
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+
+        let missingEmailFile = directory.appendingPathComponent("missing-email.json")
+        try JSONSerialization.data(withJSONObject: [
+            "auth_mode": "local_loopback_only",
+            "local_only": true
+        ]).write(to: missingEmailFile)
+        do {
+            _ = try await provider.fetchUsage(
+                with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: missingEmailFile.path),
+                localOnly: true
+            )
+            XCTFail("Expected missing_tokens when tokenless local-only metadata has no email")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "missing_tokens")
+        }
+
+        let emptyFile = directory.appendingPathComponent("empty.json")
+        try Data("{}".utf8).write(to: emptyFile)
+        do {
+            _ = try await provider.fetchUsage(
+                with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: emptyFile.path),
+                localOnly: true
+            )
+            XCTFail("Expected missing_tokens for empty JSON without local_only marker")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "missing_tokens")
+        }
+
+        // Probe D: tokenless payload without JSON email must reject even when filename encodes an email
+        let filenameTrapFile = directory.appendingPathComponent("antigravity-user@example.com.json")
+        try JSONSerialization.data(withJSONObject: [
+            "auth_mode": "local_loopback_only",
+            "local_only": true
+        ]).write(to: filenameTrapFile)
+        do {
+            _ = try await provider.fetchUsage(
+                with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: filenameTrapFile.path),
+                localOnly: true
+            )
+            XCTFail("Expected missing_tokens when tokenless file omits JSON email despite email filename")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "missing_tokens")
+        }
+
+        // Tokenless whitespace-only email must also fail closed
+        let blankEmailFile = directory.appendingPathComponent("blank-email.json")
+        try JSONSerialization.data(withJSONObject: [
+            "auth_mode": "local_loopback_only",
+            "local_only": true,
+            "email": "   "
+        ]).write(to: blankEmailFile)
+        do {
+            _ = try await provider.fetchUsage(
+                with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: blankEmailFile.path),
+                localOnly: true
+            )
+            XCTFail("Expected missing_tokens when tokenless file has whitespace-only email")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "missing_tokens")
+        }
+
+        // Positive legacy filename-fallback: token-bearing file without JSON email still resolves email from filename
+        let legacyFilenameFile = directory.appendingPathComponent("antigravity-user@example.com.json")
+        try JSONSerialization.data(withJSONObject: [
+            "access_token": "legacy-tok"
+        ]).write(to: legacyFilenameFile)
+        let legacyUsage = try await provider.fetchUsage(
+            with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: legacyFilenameFile.path),
+            localOnly: true
+        )
+        XCTAssertEqual(legacyUsage.accountEmail, "user@example.com")
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+    }
+
+    func testTokenlessStrictBooleanMarkerRejectsNumericAndConflictingLocalOnly() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("antigravity-strict-bool-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+
+        let localReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 44, csrfToken: "csrf-bool")] },
+            listPorts: { _ in [60434] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return Self.json(Self.fullSummary)
+                }
+                return nil
+            }
+        )
+        let provider = AntigravityProvider(homeDirectory: directory.path, localQuotaReader: localReader)
+
+        // Positive: real JSON Boolean local_only=true without auth_mode succeeds
+        let boolTrueFile = directory.appendingPathComponent("bool-true.json")
+        try Data(#"{"local_only":true,"email":"user@example.com"}"#.utf8).write(to: boolTrueFile)
+        let usage = try await provider.fetchUsage(
+            with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: boolTrueFile.path),
+            localOnly: true
+        )
+        XCTAssertEqual(usage.accountEmail, "user@example.com")
+        XCTAssertEqual(usage.extra["transport"]?.value as? String, "loopback_rpc")
+
+        // Negative 1 & 2: JSON number 1 fails decoding both standalone and alongside auth_mode=local_loopback_only
+        for (name, payload) in [
+            ("numeric-only.json", #"{"local_only":1,"email":"user@example.com"}"#),
+            ("numeric-with-mode.json", #"{"auth_mode":"local_loopback_only","local_only":1,"email":"user@example.com"}"#)
+        ] {
+            let file = directory.appendingPathComponent(name)
+            try Data(payload.utf8).write(to: file)
+            do {
+                _ = try await provider.fetchUsage(
+                    with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: file.path),
+                    localOnly: true
+                )
+                XCTFail("Expected DecodingError.typeMismatch for \(name)")
+            } catch is DecodingError {
+                // expected
+            }
+        }
+
+        // Negative 3: local_only=false overrides auth_mode=local_loopback_only and fails closed
+        let conflictingFalseFile = directory.appendingPathComponent("false-with-mode.json")
+        try Data(#"{"local_only":false,"auth_mode":"local_loopback_only","email":"user@example.com"}"#.utf8).write(to: conflictingFalseFile)
+        do {
+            _ = try await provider.fetchUsage(
+                with: AccountCredential(providerId: "antigravity", authMethod: .authFile, credential: conflictingFalseFile.path),
+                localOnly: true
+            )
+            XCTFail("Expected missing_tokens when local_only is false")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error.code, "missing_tokens")
+        }
+
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+    }
+
     func testAntigravityCostTranscriptScanCacheHitsInvalidatesPrunesAndIsolatesTimeZones() async throws {
         final class ParseCounter: @unchecked Sendable {
             private let lock = NSLock()

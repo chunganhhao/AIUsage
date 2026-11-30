@@ -464,14 +464,44 @@ enum ProviderAuthManager {
             if let suspension = AntigravityAccountProtection.suspension(in: data) {
                 throw suspension
             }
-            let hasToken = nonEmptyString(json["access_token"] ?? json["accessToken"]) != nil
-                || nonEmptyString(json["refresh_token"] ?? json["refreshToken"]) != nil
-            guard hasToken else {
+            func strictOptionalString(_ key: String) throws -> String? {
+                guard let raw = json[key], !(raw is NSNull) else { return nil }
+                guard let text = raw as? String else {
+                    throw ProviderError("invalid_auth_file", "Antigravity auth file field '\(key)' must be a string.")
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            func strictOptionalBool(_ key: String) throws -> Bool? {
+                guard let raw = json[key], !(raw is NSNull) else { return nil }
+                guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                    throw ProviderError("invalid_auth_file", "Antigravity auth file field '\(key)' must be a JSON boolean.")
+                }
+                return number.boolValue
+            }
+            _ = try strictOptionalString("type")
+            let explicitAuthMode = try strictOptionalString("auth_mode")
+            let localOnlyFlag = try strictOptionalBool("local_only")
+            let explicitEmail = try strictOptionalString("email")
+            let accessTokenSnake = try strictOptionalString("access_token")
+            let accessTokenCamel = try strictOptionalString("accessToken")
+            let refreshTokenSnake = try strictOptionalString("refresh_token")
+            let refreshTokenCamel = try strictOptionalString("refreshToken")
+            let projectIdSnake = try strictOptionalString("project_id")
+            let projectIdCamel = try strictOptionalString("projectId")
+            let isLocalOnlyMetadata = (localOnlyFlag != false)
+                && ((localOnlyFlag == true
+                    && (explicitAuthMode == nil || explicitAuthMode == "local_loopback_only"))
+                    || explicitAuthMode == "local_loopback_only")
+            let hasToken = accessTokenSnake != nil
+                || accessTokenCamel != nil
+                || refreshTokenSnake != nil
+                || refreshTokenCamel != nil
+            guard hasToken || (isLocalOnlyMetadata && explicitEmail != nil) else {
                 throw ProviderError("missing_token", "Antigravity auth file is missing an OAuth token.")
             }
-            let email = nonEmptyString(json["email"])
-                ?? nonEmptyString(credential.accountLabel)
-            let projectId = nonEmptyString(json["project_id"] ?? json["projectId"])
+            let email = explicitEmail ?? (hasToken ? nonEmptyString(credential.accountLabel) : nil)
+            let projectId = projectIdSnake ?? projectIdCamel
             var usage = ProviderUsage(
                 provider: "antigravity",
                 label: "Antigravity",
@@ -559,11 +589,6 @@ enum ProviderAuthManager {
         suggestedName: String
     ) throws -> String {
         let sourceURL = URL(fileURLWithPath: sourcePath)
-        let directory = try managedImportDirectory(for: providerId)
-        let stem = sanitizedFilenameStem(suggestedName)
-        let filename = "\(stem)-\(DateFormat.string(from: Date(), format: "yyyyMMdd-HHmmss"))-\(UUID().uuidString).json"
-        let destinationURL = directory.appendingPathComponent(filename)
-
         let data: Data
         let normalizedProviderID = providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if providerId == "droid",
@@ -573,9 +598,80 @@ enum ProviderAuthManager {
             data = try GeminiCredentialBridge.makeNativePayload(
                 from: Data(contentsOf: sourceURL, options: .mappedIfSafe)
             )
+        } else if normalizedProviderID == "antigravity" {
+            let rawData = try Data(contentsOf: sourceURL)
+            guard let sourceJSON = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+                throw ProviderError("invalid_auth_file", "Antigravity auth file could not be parsed as a JSON object.")
+            }
+            if let suspension = AntigravityAccountProtection.suspension(in: rawData) {
+                throw suspension
+            }
+            func strictOptionalString(_ key: String) throws -> String? {
+                guard let raw = sourceJSON[key], !(raw is NSNull) else { return nil }
+                guard let text = raw as? String else {
+                    throw ProviderError("invalid_auth_file", "Antigravity auth file field '\(key)' must be a string.")
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            func strictOptionalBool(_ key: String) throws -> Bool? {
+                guard let raw = sourceJSON[key], !(raw is NSNull) else { return nil }
+                guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                    throw ProviderError("invalid_auth_file", "Antigravity auth file field '\(key)' must be a JSON boolean.")
+                }
+                return number.boolValue
+            }
+            let explicitType = try strictOptionalString("type")?.lowercased()
+            if let explicitType,
+               !["antigravity", "google-antigravity"].contains(explicitType) {
+                throw ProviderError("invalid_auth_file", "Auth file type '\(explicitType)' is not an Antigravity credential.")
+            }
+            let explicitAuthMode = try strictOptionalString("auth_mode")
+            if let explicitAuthMode, explicitAuthMode != "local_loopback_only" {
+                throw ProviderError("invalid_auth_file", "Unsupported Antigravity auth_mode '\(explicitAuthMode)'.")
+            }
+            let localOnlyFlag = try strictOptionalBool("local_only")
+            if localOnlyFlag == false && explicitAuthMode == "local_loopback_only" {
+                throw ProviderError("invalid_auth_file", "Conflicting Antigravity local_only=false with auth_mode=local_loopback_only.")
+            }
+            let explicitEmail = try strictOptionalString("email")
+            let accessTokenSnake = try strictOptionalString("access_token")
+            let accessTokenCamel = try strictOptionalString("accessToken")
+            let refreshTokenSnake = try strictOptionalString("refresh_token")
+            let refreshTokenCamel = try strictOptionalString("refreshToken")
+            let projectIdSnake = try strictOptionalString("project_id")
+            let projectIdCamel = try strictOptionalString("projectId")
+
+            let isValidTokenlessEnvelope = (localOnlyFlag != false)
+                && ((localOnlyFlag == true) || explicitAuthMode == "local_loopback_only")
+                && explicitEmail != nil
+            let isTypedAntigravity = explicitType == "antigravity" || explicitType == "google-antigravity"
+            let hasLegacyToken = accessTokenSnake != nil
+                || accessTokenCamel != nil
+                || refreshTokenSnake != nil
+                || refreshTokenCamel != nil
+            let isValidLegacyEnvelope = isTypedAntigravity && hasLegacyToken && explicitEmail != nil
+            guard isValidTokenlessEnvelope || isValidLegacyEnvelope else {
+                throw ProviderError("invalid_auth_file", "Antigravity auth file must include an explicit email and either local-only metadata or typed Antigravity credentials.")
+            }
+            var sanitized: [String: Any] = [
+                "auth_mode": "local_loopback_only",
+                "local_only": true,
+                "email": explicitEmail!
+            ]
+            let rawProject = projectIdSnake ?? projectIdCamel
+            if let projectId = rawProject,
+               !["unknown", "aicode-consumers"].contains(projectId.lowercased()) {
+                sanitized["project_id"] = projectId
+            }
+            data = try JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys])
         } else {
             data = try Data(contentsOf: sourceURL)
         }
+        let directory = try managedImportDirectory(for: providerId)
+        let stem = sanitizedFilenameStem(suggestedName)
+        let filename = "\(stem)-\(DateFormat.string(from: Date(), format: "yyyyMMdd-HHmmss"))-\(UUID().uuidString).json"
+        let destinationURL = directory.appendingPathComponent(filename)
         try CodexCredentialPolicy.writePrivateAuthData(data, to: destinationURL)
         return destinationURL.path
     }
