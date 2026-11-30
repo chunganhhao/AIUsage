@@ -33,6 +33,22 @@ try:
     info = plistlib.loads(run('hdiutil', 'imageinfo', '-plist', str(image)).stdout)
     assert any(p.get('partition-hint') == 'Apple_HFS' for p in info['partitions']['partitions']), info
     print('PASS production create command uses HFS+ and native size estimation')
+    helpers = 'is_dmg_dev_attached() {\n' + script.split('\nis_dmg_dev_attached() {\n', 1)[1].split('\ncleanup() {\n', 1)[0]
+    attach_block = 'MOUNT_DIR=""\n' + script.split('\nhdiutil create \\\n', 1)[1].split('\nMOUNT_DIR=""\n', 1)[1].split('\necho "Configuring DMG window layout..."\n', 1)[0]
+    detach_test = '\n'.join([
+        'set -euo pipefail',
+        helpers,
+        "trap 'detach_dmg \"${MOUNT_DEV:-}\" \"${MOUNT_DIR:-}\" >/dev/null 2>&1 || true' EXIT",
+        attach_block,
+        '[[ "$MOUNT_DEV" =~ ^/dev/disk[0-9]+ ]] || { echo "Unexpected MOUNT_DEV: $MOUNT_DEV" >&2; exit 1; }',
+        '[[ -d "$MOUNT_DIR" ]] || { echo "Missing MOUNT_DIR: $MOUNT_DIR" >&2; exit 1; }',
+        'is_dmg_attached "$MOUNT_DEV" "$MOUNT_DIR" || { echo "Expected DMG to be attached" >&2; exit 1; }',
+        'detach_dmg "$MOUNT_DEV" "$MOUNT_DIR"',
+        '! is_dmg_attached "$MOUNT_DEV" "$MOUNT_DIR" || { echo "DMG still attached after detach_dmg" >&2; exit 1; }',
+        'detach_dmg "$MOUNT_DEV" "$MOUNT_DIR"',
+    ])
+    subprocess.run(['bash', '-c', detach_test], env=env, check=True)
+    print('PASS production plist attach and idempotent device-node detach')
     compressed = work/'release.dmg'
     run('hdiutil', 'convert', str(image), '-format', 'UDZO', '-o', str(compressed))
     run('hdiutil', 'verify', str(compressed))
@@ -50,5 +66,5 @@ finally:
     if mounted:
         run('hdiutil', 'detach', str(mount))
     shutil.rmtree(work)
-print('DMG packaging regression: 3 checks passed')
+print('DMG packaging regression: 4 checks passed')
 PYCODE

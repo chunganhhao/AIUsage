@@ -19,8 +19,87 @@ REQUIRE_SPARKLE_SIGNING="${REQUIRE_SPARKLE_SIGNING:-0}"
 # unset and may still ad-hoc sign.
 REQUIRE_STABLE_SIGNING="${REQUIRE_STABLE_SIGNING:-0}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aiusage-release.XXXXXX")"
+MOUNT_DEV=""
+MOUNT_DIR=""
+
+is_dmg_dev_attached() {
+  local dev="$1"
+  [[ -n "$dev" ]] || return 1
+  local info_out
+  info_out="$(hdiutil info 2>/dev/null || true)"
+  awk -F'\t' -v target="$dev" '
+    {
+      col = $1
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", col)
+      if (col == target) { found = 1 }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<< "$info_out"
+}
+
+is_dmg_attached() {
+  local dev="$1"
+  local dir="$2"
+  if is_dmg_dev_attached "$dev"; then
+    return 0
+  fi
+  if [[ -n "$dir" && -d "$dir" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+detach_dmg() {
+  local dev="$1"
+  local dir="$2"
+  local attempt target detach_err
+
+  if ! is_dmg_attached "$dev" "$dir"; then
+    return 0
+  fi
+
+  sync
+  detach_err=""
+  for attempt in 1 2 3 4 5; do
+    if is_dmg_dev_attached "$dev"; then
+      target="$dev"
+    elif [[ -n "$dir" && -d "$dir" ]]; then
+      target="$dir"
+    else
+      return 0
+    fi
+
+    if detach_err="$(hdiutil detach "$target" 2>&1)"; then
+      return 0
+    fi
+
+    if ! is_dmg_attached "$dev" "$dir"; then
+      return 0
+    fi
+    sleep 2
+  done
+
+  if is_dmg_dev_attached "$dev"; then
+    target="$dev"
+  elif [[ -n "$dir" && -d "$dir" ]]; then
+    target="$dir"
+  else
+    return 0
+  fi
+
+  echo "Normal hdiutil detach did not release $target (${detach_err:-unknown error}); retrying with -force..." >&2
+  if ! hdiutil detach "$target" -force; then
+    if ! is_dmg_attached "$dev" "$dir"; then
+      return 0
+    fi
+    return 1
+  fi
+}
 
 cleanup() {
+  if [[ -n "${MOUNT_DEV:-}" || -n "${MOUNT_DIR:-}" ]]; then
+    detach_dmg "${MOUNT_DEV:-}" "${MOUNT_DIR:-}" >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK_DIR"
 }
 
@@ -282,13 +361,47 @@ hdiutil create \
   -fs HFS+ \
   "$DMG_RW_PATH" >/dev/null
 
-MOUNT_DIR=$(hdiutil attach -readwrite -noverify -noautoopen "$DMG_RW_PATH" \
-  | grep "/Volumes/$APP_NAME" | awk -F'\t' '{print $NF}')
+MOUNT_DIR=""
+MOUNT_DEV=""
+ATTACH_PLIST="$(hdiutil attach -readwrite -noverify -noautoopen -plist "$DMG_RW_PATH")"
+{
+  IFS= read -r MOUNT_DEV || true
+  IFS= read -r MOUNT_DIR || true
+} < <(
+  python3 -c '
+import plistlib, re, sys
+data = plistlib.loads(sys.stdin.buffer.read())
+entities = data.get("system-entities", [])
+dev = ""
+mount = ""
+for ent in entities:
+    entry = ent.get("dev-entry", "")
+    if entry and re.fullmatch(r"/dev/disk\d+", entry):
+        dev = entry
+        break
+if not dev:
+    for ent in entities:
+        if ent.get("dev-entry"):
+            dev = ent["dev-entry"]
+            break
+for ent in entities:
+    if ent.get("mount-point"):
+        mount = ent["mount-point"]
+        break
+print(dev)
+print(mount)
+' <<< "$ATTACH_PLIST"
+)
+if [[ -z "$MOUNT_DEV" || -z "$MOUNT_DIR" ]]; then
+  echo "ERROR: Failed to resolve attached DMG device/mount point." >&2
+  exit 1
+fi
+VOL_NAME="$(basename "$MOUNT_DIR")"
 
 echo "Configuring DMG window layout..."
 osascript <<APPLESCRIPT || true
 tell application "Finder"
-  tell disk "$APP_NAME"
+  tell disk "$VOL_NAME"
     open
     set current view of container window to icon view
     set toolbar visible of container window to false
@@ -308,8 +421,9 @@ tell application "Finder"
 end tell
 APPLESCRIPT
 
-sync
-hdiutil detach "$MOUNT_DIR" -quiet || hdiutil detach "$MOUNT_DIR" -force
+detach_dmg "$MOUNT_DEV" "$MOUNT_DIR"
+MOUNT_DEV=""
+MOUNT_DIR=""
 hdiutil convert "$DMG_RW_PATH" -format UDZO -o "$DMG_PATH" >/dev/null
 
 echo "Created release artifacts:"
