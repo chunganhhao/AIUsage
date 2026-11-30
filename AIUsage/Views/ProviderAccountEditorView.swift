@@ -119,7 +119,7 @@ struct ProviderAccountEditorView: View {
                 .environmentObject(appState)
             }
         }
-        .sheet(isPresented: $showBatchImport, onDismiss: { detected = discoverSessions() }) {
+        .sheet(isPresented: $showBatchImport, onDismiss: { Task { detected = await discoverSessions() } }) {
             BatchImportView(providerId: providerId)
                 .environmentObject(appState)
                 .environmentObject(refreshCoordinator)

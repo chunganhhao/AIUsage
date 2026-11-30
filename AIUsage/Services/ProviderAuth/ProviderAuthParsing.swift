@@ -331,20 +331,12 @@ extension ProviderAuthManager {
                         ?? credential.metadata["sessionFingerprint"].flatMap { $0.hasPrefix("codex:") ? $0 : nil }
                     return fp.map { [$0] } ?? []
                 }
+                if providerId == "antigravity" {
+                    return []
+                }
                 var results: [String] = []
                 if let fp = normalizedHandle(credential.metadata["sessionFingerprint"]) {
                     results.append(fp)
-                }
-                if providerId == "antigravity",
-                   let email = normalizedHandle(
-                       credential.metadata["accountHandle"]
-                           ?? credential.metadata["accountEmail"]
-                           ?? credential.accountLabel
-                   ),
-                   let proj = AntigravityProvider.normalizedProjectId(
-                       credential.metadata["projectId"] ?? credential.metadata["project_id"]
-                   )?.lowercased() {
-                    results.append("antigravity:\(email)#\(proj)")
                 }
                 return results
             }),
@@ -354,20 +346,40 @@ extension ProviderAuthManager {
                         ?? credential.metadata["accountEmail"]
                         ?? credential.accountLabel
                 )
-            })
+            }),
+            antigravityIdentities: providerId == "antigravity"
+                ? Set(credentials.compactMap(AccountIdentityPolicy.antigravitySessionIdentity(for:)))
+                : []
         )
     }
 
-    static func isCandidateManaged(_ candidate: ProviderAuthCandidate, monitored: ProviderMonitoredSessionIndex) -> Bool {
+    static func isCandidateManaged(
+        _ candidate: ProviderAuthCandidate,
+        monitored: ProviderMonitoredSessionIndex,
+        resolvedWorkspaceId: String? = nil
+    ) -> Bool {
         if candidate.providerId == "codex" {
             // 公共 auth 路径、旧式 workspace-only 指纹和邮箱都不能抑制另一个订阅。
             guard let fingerprint = candidate.sessionFingerprint, fingerprint.hasPrefix("codex:") else { return false }
             return monitored.sessionFingerprints.contains(fingerprint)
         }
-        if candidate.providerId == "antigravity",
-           let proj = AntigravityProvider.normalizedProjectId(candidate.workspaceId)?.lowercased(),
-           let email = normalizedHandle(candidate.sessionFingerprint ?? candidate.title) {
-            return monitored.sessionFingerprints.contains("antigravity:\(email)#\(proj)")
+        if candidate.providerId == "antigravity" {
+            let email = [candidate.sessionFingerprint, candidate.title]
+                .compactMap(AccountIdentityPolicy.normalizedLookupValue)
+                .first(where: { $0.contains("@") })
+            let effectiveProjectId = AccountIdentityPolicy.normalizedAntigravityProjectId(candidate.workspaceId)
+                ?? AccountIdentityPolicy.normalizedAntigravityProjectId(resolvedWorkspaceId)
+            if let identity = AccountIdentityPolicy.antigravitySessionIdentity(
+                email: email,
+                projectId: effectiveProjectId
+            ) {
+                return monitored.antigravityIdentities.contains(identity)
+            }
+            if sourceIdentifierIsStableIdentity(for: candidate),
+               monitored.sourceIdentifiers.contains(candidate.sourceIdentifier) {
+                return true
+            }
+            return false
         }
         if sourceIdentifierIsStableIdentity(for: candidate),
            monitored.sourceIdentifiers.contains(candidate.sourceIdentifier) {
@@ -381,6 +393,31 @@ extension ProviderAuthManager {
 
         let normalizedTitle = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return monitored.accountHandles.contains(normalizedTitle)
+    }
+
+    static func isCandidateManaged(
+        _ candidate: ProviderAuthCandidate,
+        resolvedWorkspaceId: String?,
+        includeHidden: Bool = true
+    ) -> Bool {
+        isCandidateManaged(
+            candidate,
+            monitored: monitoredSessions(for: candidate.providerId, includeHidden: includeHidden),
+            resolvedWorkspaceId: resolvedWorkspaceId
+        )
+    }
+
+    static func isCredentialAlreadyManaged(
+        _ credential: AccountCredential,
+        includeHidden: Bool = true
+    ) -> Bool {
+        guard credential.providerId == "antigravity",
+              let identity = AccountIdentityPolicy.antigravitySessionIdentity(for: credential) else {
+            return false
+        }
+        return monitoredSessions(for: credential.providerId, includeHidden: includeHidden)
+            .antigravityIdentities
+            .contains(identity)
     }
 
     static func runCommand(path: String, arguments: [String], environment: [String: String]? = nil) -> String? {

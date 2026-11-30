@@ -99,11 +99,9 @@ final class AccountStore: ObservableObject {
             return AccountIdentityPolicy.antigravityProjectId(for: cred)
         }
         func antigravityProjectsCompatible(with row: StoredProviderAccount) -> Bool {
-            guard let incomingProjectId,
-                  let existingProjectId = antigravityProjectId(for: row) else {
-                return true
-            }
-            return existingProjectId == incomingProjectId
+            let incomingNormalized = AccountIdentityPolicy.normalizedAntigravityProjectId(incomingProjectId)
+            let existingNormalized = AccountIdentityPolicy.normalizedAntigravityProjectId(antigravityProjectId(for: row))
+            return existingNormalized == incomingNormalized
         }
 
         let exactMatchIndex = accountRegistry.firstIndex(where: {
@@ -703,6 +701,20 @@ final class AccountStore: ObservableObject {
                 guard !saved.conflicts(with: incoming) else { return false }
                 return saved.matches(incoming)
                     || AccountIdentityPolicy.sourceFilePathsMatch(stored.sourceFilePath, sourceFilePath)
+            }
+            if providerId == "antigravity" {
+                if AccountIdentityPolicy.sourceFilePathsMatch(stored.sourceFilePath, sourceFilePath) {
+                    return true
+                }
+                guard let normalizedEmail, stored.normalizedEmail == normalizedEmail else {
+                    return false
+                }
+                let storedProject = AccountIdentityPolicy.normalizedAntigravityProjectId(stored.normalizedAccountId)
+                    ?? stored.credentialId
+                        .flatMap { AccountCredentialStore.shared.loadCredential(providerId: providerId, credentialId: $0) }
+                        .flatMap(AccountIdentityPolicy.antigravityNormalizedProjectId)
+                let incomingProject = AccountIdentityPolicy.normalizedAntigravityProjectId(normalizedAccountId)
+                return storedProject == incomingProject
             }
             if AccountIdentityPolicy.isMultiWorkspace(providerId) {
                 if AccountIdentityPolicy.sourceFilePathsMatch(stored.sourceFilePath, sourceFilePath) {

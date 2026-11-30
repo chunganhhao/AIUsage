@@ -46,6 +46,30 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
         AntigravityLocalQuotaReader.normalizedProjectId(raw)
     }
 
+    /// Session-bound read-only loopback probe that resolves the active IDE's concrete project ID
+    /// when local storage omits `project_id`. Returns `nil` when the IDE is offline, signed into a
+    /// different email, reports conflicting project IDs, or is a genuinely project-less consumer session.
+    public func resolveLocalActiveProjectId(forEmail expectedEmail: String?) async -> String? {
+        guard let normalizedEmail = expectedEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalizedEmail.isEmpty,
+              let localReader = effectiveLocalQuotaReader,
+              let session = await localReader.probeActiveSession(allowCached: false),
+              session.email.lowercased() == normalizedEmail else {
+            return nil
+        }
+        if let statusProject = AntigravityLocalQuotaReader.normalizedProjectId(session.projectId) {
+            return statusProject
+        }
+        guard let quota = await localReader.fetchMatchingQuota(
+            expectedEmail: normalizedEmail,
+            expectedProjectId: nil,
+            requireProjectMatch: false
+        ) else {
+            return nil
+        }
+        return AntigravityLocalQuotaReader.normalizedProjectId(quota.projectId)
+    }
+
     public func fetchUsage() async throws -> ProviderUsage {
         throw ProviderError(
             "not_logged_in",

@@ -68,4 +68,5 @@ struct ProviderMonitoredSessionIndex {
     let sourceIdentifiers: Set<String>
     let sessionFingerprints: Set<String>
     let accountHandles: Set<String>
+    var antigravityIdentities: Set<AccountIdentityPolicy.AntigravitySessionIdentity> = []
 }

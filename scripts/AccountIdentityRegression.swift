@@ -431,6 +431,9 @@ struct AccountIdentityRegression {
         // [§54-AGY] Hidden Antigravity Connect-modal visibility & credential-reusing unhide without orphaned duplicates.
         try await testAntigravityHiddenSessionReconnectAndDeduplication(store: store)
 
+        // [§6] Project-less Antigravity consumer vs same-email concrete workspace isolation across discovery, hide/tombstone & registration.
+        try await testAntigravityConsumerVsConcreteWorkspaceIdentity(store: store)
+
         // lastSeenAt Keychain write throttling regression (Fix #3)
         let refNow = Date(timeIntervalSince1970: 1_800_000_000)
         check(AccountStore.shouldRefreshLastSeenAt(existing: nil, now: refNow),
@@ -1466,6 +1469,9 @@ struct AccountIdentityRegression {
                 "identityScope": ProviderAuthCandidate.IdentityScope.sharedSource.rawValue
             ]
         )
+        // Under the unified identity policy, aicode-consumers is normalized to the consumer scope (#consumer),
+        // so an incoming project-less credential deterministically matches the consumer credential (agy-hidden-1)
+        // and never touches the concrete sibling workspace (agy-hidden-2 / other-project).
         check(
             store.existingAuthenticatedCredential(
                 incomingCredential: ambiguousIncomingCred,
@@ -1475,8 +1481,8 @@ struct AccountIdentityRegression {
                 sessionFingerprint: "hidden-reconnect@example.invalid",
                 sourceIdentifier: "antigravity-ide:hidden-reconnect@example.invalid",
                 sourceIdentifierIsStable: false
-            ) == nil,
-            "[§54-AGY] project-less incoming credential does not guess when email spans multiple projects"
+            )?.id == "agy-hidden-1",
+            "[§54-AGY] project-less incoming credential matches consumer sentinel credential without touching concrete sibling project"
         )
 
         if let hiddenIndex = store.accountRegistry.firstIndex(where: { $0.id == "hidden-cred-row" }) {
@@ -1515,6 +1521,748 @@ struct AccountIdentityRegression {
                 && store.accountRegistry.contains(where: { $0.id == "sibling-proj-row" && $0.credentialId == "agy-hidden-2" && $0.isHidden })
                 && store.accountRegistry.contains(where: { $0.id == "tombstone-row" && $0.isHidden && $0.isPermanentlyRemoved }),
             "[§54-AGY] project-qualified reconnect unhides target project while keeping sibling soft-hidden project and tombstone intact"
+        )
+    }
+
+    @MainActor
+    static func testAntigravityConsumerVsConcreteWorkspaceIdentity(store: AccountStore) async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aiusage-agy-consumer-identity-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            ProviderManagedImportStore.reusedPairs.removeAll()
+            ProviderManagedImportStore.onReuseManagedImport = nil
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        ProviderManagedImportStore.reusedPairs.removeAll()
+        ProviderManagedImportStore.onReuseManagedImport = { existing, incoming in
+            if existing.credential != incoming.credential,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: incoming.credential)) {
+                try? data.write(to: URL(fileURLWithPath: existing.credential), options: .atomic)
+                incoming = AccountCredential(
+                    id: incoming.id,
+                    providerId: incoming.providerId,
+                    accountLabel: incoming.accountLabel,
+                    authMethod: incoming.authMethod,
+                    credential: existing.credential,
+                    metadata: incoming.metadata
+                )
+            }
+        }
+
+        let email = "same-email@example.invalid"
+        let corpFile = tempDir.appendingPathComponent("corp.json")
+        let consumerFile = tempDir.appendingPathComponent("consumer.json")
+        try Data("corp-secret".utf8).write(to: corpFile)
+        try Data("consumer-secret".utf8).write(to: consumerFile)
+
+        func makeCandidate(workspaceId: String?, path: String) -> ProviderAuthCandidate {
+            let sourceId = "antigravity-ide:\(email)"
+            return ProviderAuthCandidate(
+                id: workspaceId.map { "antigravity:\(sourceId)#\($0)" } ?? "antigravity:\(sourceId)",
+                providerId: "antigravity",
+                sourceIdentifier: sourceId,
+                sessionFingerprint: email,
+                title: email,
+                subtitle: nil,
+                detail: "",
+                modifiedAt: Date(),
+                authMethod: .authFile,
+                credentialValue: path,
+                sourcePath: nil,
+                shouldCopyFile: true,
+                identityScope: .sharedSource,
+                workspaceId: workspaceId,
+                capturesWorkspaceIdentity: true
+            )
+        }
+
+        // 1. Visible concrete workspace (proj-corp) must neither mark nil-project consumer as managed nor merge on registration.
+        store.accountRegistry = []
+        AccountCredentialStore.shared.credentials = []
+        let corpCred = AccountCredential(
+            id: "agy-corp-1",
+            providerId: "antigravity",
+            accountLabel: email,
+            authMethod: .authFile,
+            credential: corpFile.path,
+            metadata: [
+                "projectId": "proj-corp",
+                "project_id": "proj-corp",
+                "accountId": "proj-corp",
+                "accountEmail": email,
+                "accountHandle": email,
+                "sessionFingerprint": email,
+                "sourceIdentifier": "antigravity-ide:\(email)"
+            ]
+        )
+        try AccountCredentialStore.shared.saveCredential(corpCred)
+        store.accountRegistry = [
+            StoredProviderAccount(
+                id: "corp-row",
+                providerId: "antigravity",
+                email: email,
+                displayName: email,
+                note: nil,
+                accountId: "proj-corp",
+                providerResultId: "antigravity:cred:agy-corp-1",
+                credentialId: "agy-corp-1",
+                createdAt: "2026-11-28T00:00:00Z",
+                lastSeenAt: "2026-11-28T00:00:00Z",
+                isHidden: false,
+                isPermanentlyRemoved: false,
+                sourceFilePath: corpFile.path,
+                workspaceUserId: nil
+            )
+        ]
+
+        let consumerCandidate = makeCandidate(workspaceId: nil, path: consumerFile.path)
+        let corpCandidate = makeCandidate(workspaceId: "proj-corp", path: corpFile.path)
+        check(
+            !ProviderAuthManager.isCandidateManaged(
+                consumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            ) && !ProviderAuthManager.isCandidateManaged(
+                consumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: true)
+            ),
+            "[§6 #2] visible concrete workspace does not mark unconnected nil-project consumer as managed"
+        )
+        check(
+            ProviderAuthManager.isCandidateManaged(
+                corpCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            ),
+            "[§6 #2] visible concrete workspace still marks matching concrete candidate as managed"
+        )
+
+        let incomingConsumerCred = AccountCredential(
+            id: "agy-consumer-incoming",
+            providerId: "antigravity",
+            accountLabel: email,
+            authMethod: .authFile,
+            credential: consumerFile.path,
+            metadata: [
+                "sourceIdentifier": "antigravity-ide:\(email)",
+                "sessionFingerprint": email,
+                "identityScope": ProviderAuthCandidate.IdentityScope.sharedSource.rawValue
+            ]
+        )
+        var consumerUsage = ProviderUsage(provider: "antigravity", label: "Antigravity")
+        consumerUsage.accountEmail = email
+        consumerUsage.usageAccountId = email
+
+        let consumerResultId = try store.registerAuthenticatedCredential(
+            incomingConsumerCred,
+            usage: consumerUsage,
+            note: nil,
+            providerDisplayTitle: "Antigravity",
+            insertImmediateProviderData: { _, _, _, _ in },
+            ensureProviderSelected: { _ in }
+        )
+        check(consumerResultId == "antigravity:cred:agy-consumer-incoming",
+              "[§6 #1] visible concrete workspace: nil-project consumer registers as a distinct credential")
+        check(ProviderManagedImportStore.reusedPairs.isEmpty,
+              "[§6 #1] nil-project consumer never triggers reuseManagedImportIfPossible against concrete workspace")
+        check((try? String(contentsOf: corpFile, encoding: .utf8)) == "corp-secret",
+              "[§6 #1] concrete workspace managed file bytes remain untouched")
+        check(AccountCredentialStore.shared.loadCredential(providerId: "antigravity", credentialId: "agy-corp-1")?.metadata["projectId"] == "proj-corp"
+                && store.accountRegistry.contains(where: { $0.id == "corp-row" && $0.credentialId == "agy-corp-1" && $0.accountId == "proj-corp" && !$0.isHidden })
+                && store.accountRegistry.contains(where: { $0.credentialId == "agy-consumer-incoming" && $0.accountId == nil && !$0.isHidden }),
+              "[§6 #1] visible concrete row and new consumer row coexist with independent identities")
+
+        // 2. Soft-hidden concrete workspace + hidden orphan concrete row must stay untouched when nil-project consumer connects.
+        let hiddenCorpFile = tempDir.appendingPathComponent("hidden-corp.json")
+        let consumer2File = tempDir.appendingPathComponent("consumer2.json")
+        try Data("hidden-corp-secret".utf8).write(to: hiddenCorpFile)
+        try Data("consumer2-secret".utf8).write(to: consumer2File)
+        ProviderManagedImportStore.reusedPairs.removeAll()
+        store.accountRegistry = [
+            StoredProviderAccount(
+                id: "hidden-corp-row",
+                providerId: "antigravity",
+                email: email,
+                displayName: email,
+                note: nil,
+                accountId: "proj-corp",
+                providerResultId: "antigravity:cred:agy-corp-hidden",
+                credentialId: "agy-corp-hidden",
+                createdAt: "2026-11-28T00:00:00Z",
+                lastSeenAt: "2026-11-28T00:00:00Z",
+                isHidden: true,
+                isPermanentlyRemoved: false,
+                sourceFilePath: hiddenCorpFile.path,
+                workspaceUserId: nil
+            ),
+            StoredProviderAccount(
+                id: "hidden-orphan-corp-row",
+                providerId: "antigravity",
+                email: email,
+                displayName: email,
+                note: nil,
+                accountId: "proj-orphan",
+                providerResultId: "antigravity:cred:dead-orphan",
+                credentialId: nil,
+                createdAt: "2026-11-27T00:00:00Z",
+                lastSeenAt: "2026-11-27T00:00:00Z",
+                isHidden: true,
+                isPermanentlyRemoved: false,
+                sourceFilePath: "/tmp/dead-orphan.json",
+                workspaceUserId: nil
+            )
+        ]
+        AccountCredentialStore.shared.credentials = [
+            AccountCredential(
+                id: "agy-corp-hidden",
+                providerId: "antigravity",
+                accountLabel: email,
+                authMethod: .authFile,
+                credential: hiddenCorpFile.path,
+                metadata: [
+                    "projectId": "proj-corp",
+                    "project_id": "proj-corp",
+                    "accountId": "proj-corp",
+                    "accountEmail": email,
+                    "accountHandle": email,
+                    "sessionFingerprint": email,
+                    "sourceIdentifier": "antigravity-ide:\(email)"
+                ]
+            )
+        ]
+
+        check(
+            !store.hasHiddenRegistryMatch(
+                providerId: "antigravity",
+                normalizedEmail: email,
+                normalizedAccountId: nil,
+                sourceFilePath: nil
+            ),
+            "[§6 #2] hidden concrete workspace does not suppress incoming nil-project consumer"
+        )
+        let incomingConsumer2 = AccountCredential(
+            id: "agy-consumer-2",
+            providerId: "antigravity",
+            accountLabel: email,
+            authMethod: .authFile,
+            credential: consumer2File.path,
+            metadata: [
+                "sourceIdentifier": "antigravity-ide:\(email)",
+                "sessionFingerprint": email,
+                "identityScope": ProviderAuthCandidate.IdentityScope.sharedSource.rawValue
+            ]
+        )
+        let consumer2ResultId = try store.registerAuthenticatedCredential(
+            incomingConsumer2,
+            usage: consumerUsage,
+            note: nil,
+            providerDisplayTitle: "Antigravity",
+            insertImmediateProviderData: { _, _, _, _ in },
+            ensureProviderSelected: { _ in }
+        )
+        check(consumer2ResultId == "antigravity:cred:agy-consumer-2",
+              "[§6 #1] soft-hidden concrete case: consumer gets its own credential ID")
+        check(ProviderManagedImportStore.reusedPairs.isEmpty,
+              "[§6 #1] soft-hidden concrete case: managed file reuse never fires")
+        check((try? String(contentsOf: hiddenCorpFile, encoding: .utf8)) == "hidden-corp-secret",
+              "[§6 #1] soft-hidden concrete managed file bytes remain intact")
+        check(store.accountRegistry.contains(where: { $0.id == "hidden-corp-row" && $0.isHidden && $0.credentialId == "agy-corp-hidden" && $0.accountId == "proj-corp" })
+                && store.accountRegistry.contains(where: { $0.id == "hidden-orphan-corp-row" && $0.isHidden && $0.accountId == "proj-orphan" })
+                && store.accountRegistry.contains(where: { $0.credentialId == "agy-consumer-2" && !$0.isHidden && $0.accountId == nil }),
+              "[§6 #1] soft-hidden concrete row and hidden orphan concrete row remain untouched")
+
+        // 3. Symmetric isolation & legacy sentinel parity: saved consumer (nil and aicode-consumers) protects consumer file from concrete workspace
+        //    and marks consumer managed without suppressing concrete workspaces.
+        for storedSentinel in [nil as String?, "aicode-consumers"] {
+            let savedConsumerFile = tempDir.appendingPathComponent("saved-consumer-\(storedSentinel ?? "nil").json")
+            let incomingCorpFile = tempDir.appendingPathComponent("incoming-corp-\(storedSentinel ?? "nil").json")
+            try Data("saved-consumer-secret".utf8).write(to: savedConsumerFile)
+            try Data("incoming-corp-secret".utf8).write(to: incomingCorpFile)
+            ProviderManagedImportStore.reusedPairs.removeAll()
+
+            var savedMetadata: [String: String] = [
+                "accountEmail": email,
+                "accountHandle": email,
+                "sessionFingerprint": email,
+                "sourceIdentifier": "antigravity-ide:\(email)"
+            ]
+            if let storedSentinel {
+                savedMetadata["projectId"] = storedSentinel
+                savedMetadata["project_id"] = storedSentinel
+                savedMetadata["accountId"] = storedSentinel
+            }
+            AccountCredentialStore.shared.credentials = [
+                AccountCredential(
+                    id: "agy-saved-consumer",
+                    providerId: "antigravity",
+                    accountLabel: email,
+                    authMethod: .authFile,
+                    credential: savedConsumerFile.path,
+                    metadata: savedMetadata
+                )
+            ]
+            store.accountRegistry = [
+                StoredProviderAccount(
+                    id: "saved-consumer-row",
+                    providerId: "antigravity",
+                    email: email,
+                    displayName: email,
+                    note: nil,
+                    accountId: storedSentinel,
+                    providerResultId: "antigravity:cred:agy-saved-consumer",
+                    credentialId: "agy-saved-consumer",
+                    createdAt: "2026-11-28T00:00:00Z",
+                    lastSeenAt: "2026-11-28T00:00:00Z",
+                    isHidden: false,
+                    isPermanentlyRemoved: false,
+                    sourceFilePath: savedConsumerFile.path,
+                    workspaceUserId: nil
+                )
+            ]
+
+            let visibleMonitored = ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            check(ProviderAuthManager.isCandidateManaged(consumerCandidate, monitored: visibleMonitored)
+                    && !ProviderAuthManager.isCandidateManaged(corpCandidate, monitored: visibleMonitored),
+                  "[§6 #2] saved consumer (\(storedSentinel ?? "nil")) marks consumer managed without suppressing concrete workspace")
+
+            store.accountRegistry[0].isHidden = true
+            check(store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: nil)
+                    && store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: "aicode-consumers")
+                    && !store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: "proj-corp"),
+                  "[§6 #2] hidden consumer (\(storedSentinel ?? "nil")) suppresses consumer reconnect/background discovery without blocking proj-corp")
+
+            store.accountRegistry[0].isHidden = false
+            let incomingConcreteCred = AccountCredential(
+                id: "agy-concrete-incoming",
+                providerId: "antigravity",
+                accountLabel: email,
+                authMethod: .authFile,
+                credential: incomingCorpFile.path,
+                metadata: [
+                    "projectId": "proj-corp",
+                    "project_id": "proj-corp",
+                    "sourceIdentifier": "antigravity-ide:\(email)",
+                    "sessionFingerprint": email,
+                    "identityScope": ProviderAuthCandidate.IdentityScope.sharedSource.rawValue
+                ]
+            )
+            var concreteUsage = ProviderUsage(provider: "antigravity", label: "Antigravity")
+            concreteUsage.accountEmail = email
+            concreteUsage.usageAccountId = email
+            concreteUsage.extra["projectId"] = AnyCodable("proj-corp")
+
+            let concreteResultId = try store.registerAuthenticatedCredential(
+                incomingConcreteCred,
+                usage: concreteUsage,
+                note: nil,
+                providerDisplayTitle: "Antigravity",
+                insertImmediateProviderData: { _, _, _, _ in },
+                ensureProviderSelected: { _ in }
+            )
+            check(concreteResultId == "antigravity:cred:agy-concrete-incoming"
+                    && ProviderManagedImportStore.reusedPairs.isEmpty
+                    && (try? String(contentsOf: savedConsumerFile, encoding: .utf8)) == "saved-consumer-secret"
+                    && store.accountRegistry.contains(where: { $0.id == "saved-consumer-row" && $0.credentialId == "agy-saved-consumer" })
+                    && store.accountRegistry.contains(where: { $0.credentialId == "agy-concrete-incoming" && $0.accountId == "proj-corp" }),
+                  "[§6 #1] symmetric: concrete workspace never overwrites saved consumer (\(storedSentinel ?? "nil"))")
+        }
+
+        // 4. Same-identity nil-project consumer reconnect alongside a visible concrete workspace reuses consumer credential only.
+        let reconnectConsumerOld = tempDir.appendingPathComponent("reconnect-consumer-old.json")
+        let reconnectConsumerNew = tempDir.appendingPathComponent("reconnect-consumer-new.json")
+        try Data("old-consumer".utf8).write(to: reconnectConsumerOld)
+        try Data("new-consumer".utf8).write(to: reconnectConsumerNew)
+        ProviderManagedImportStore.reusedPairs.removeAll()
+        AccountCredentialStore.shared.credentials = [
+            corpCred,
+            AccountCredential(
+                id: "agy-consumer-hidden",
+                providerId: "antigravity",
+                accountLabel: email,
+                authMethod: .authFile,
+                credential: reconnectConsumerOld.path,
+                metadata: [
+                    "accountEmail": email,
+                    "accountHandle": email,
+                    "sessionFingerprint": email,
+                    "sourceIdentifier": "antigravity-ide:\(email)"
+                ]
+            )
+        ]
+        store.accountRegistry = [
+            StoredProviderAccount(
+                id: "corp-visible-row",
+                providerId: "antigravity",
+                email: email,
+                displayName: email,
+                note: nil,
+                accountId: "proj-corp",
+                providerResultId: "antigravity:cred:agy-corp-1",
+                credentialId: "agy-corp-1",
+                createdAt: "2026-11-28T00:00:00Z",
+                lastSeenAt: "2026-11-28T00:00:00Z",
+                isHidden: false,
+                isPermanentlyRemoved: false,
+                sourceFilePath: corpFile.path,
+                workspaceUserId: nil
+            ),
+            StoredProviderAccount(
+                id: "consumer-hidden-row",
+                providerId: "antigravity",
+                email: email,
+                displayName: email,
+                note: nil,
+                accountId: nil,
+                providerResultId: "antigravity:cred:agy-consumer-hidden",
+                credentialId: "agy-consumer-hidden",
+                createdAt: "2026-11-28T00:00:00Z",
+                lastSeenAt: "2026-11-28T00:00:00Z",
+                isHidden: true,
+                isPermanentlyRemoved: false,
+                sourceFilePath: reconnectConsumerOld.path,
+                workspaceUserId: nil
+            )
+        ]
+
+        check(
+            !ProviderAuthManager.isCandidateManaged(
+                consumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            ) && ProviderAuthManager.isCandidateManaged(
+                consumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: true)
+            ),
+            "[§6 #2] soft-hidden nil-project consumer alongside visible concrete workspace is connectable in dialog and suppressed in background"
+        )
+        let reconnectCred = AccountCredential(
+            id: "agy-consumer-reconnect-ephemeral",
+            providerId: "antigravity",
+            accountLabel: email,
+            authMethod: .authFile,
+            credential: reconnectConsumerNew.path,
+            metadata: [
+                "sourceIdentifier": "antigravity-ide:\(email)",
+                "sessionFingerprint": email,
+                "identityScope": ProviderAuthCandidate.IdentityScope.sharedSource.rawValue
+            ]
+        )
+        let reconnectResultId = try store.registerAuthenticatedCredential(
+            reconnectCred,
+            usage: consumerUsage,
+            note: nil,
+            providerDisplayTitle: "Antigravity",
+            insertImmediateProviderData: { _, _, _, _ in },
+            ensureProviderSelected: { _ in }
+        )
+        check(reconnectResultId == "antigravity:cred:agy-consumer-hidden"
+                && (try? String(contentsOf: corpFile, encoding: .utf8)) == "corp-secret"
+                && (try? String(contentsOf: reconnectConsumerOld, encoding: .utf8)) == "new-consumer"
+                && store.accountRegistry.contains(where: { $0.id == "consumer-hidden-row" && !$0.isHidden && $0.credentialId == "agy-consumer-hidden" })
+                && store.accountRegistry.contains(where: { $0.id == "corp-visible-row" && !$0.isHidden && $0.credentialId == "agy-corp-1" }),
+              "[§6 #1] same-identity consumer reconnect reuses consumer credential and leaves concrete workspace untouched")
+
+        // 5. Multi-concrete-project ambiguity (proj-a + proj-b): incoming nil-project credential returns nil (never guesses).
+        AccountCredentialStore.shared.credentials = [
+            corpCred,
+            AccountCredential(
+                id: "agy-corp-2",
+                providerId: "antigravity",
+                accountLabel: email,
+                authMethod: .authFile,
+                credential: "/tmp/corp-2.json",
+                metadata: [
+                    "projectId": "proj-other",
+                    "accountEmail": email,
+                    "accountHandle": email
+                ]
+            )
+        ]
+        check(
+            store.existingAuthenticatedCredential(
+                incomingCredential: reconnectCred,
+                providerId: "antigravity",
+                accountHandle: email,
+                accountId: email,
+                sessionFingerprint: email,
+                sourceIdentifier: "antigravity-ide:\(email)",
+                sourceIdentifierIsStable: false
+            ) == nil,
+            "[§6 #1] project-less incoming consumer never guesses across multiple concrete projects"
+        )
+
+        // 6. [§8 #1] Disjoint structural identity: concrete project literally named "consumer" NEVER collides with project-less consumers.
+        check(
+            AccountIdentityPolicy.normalizedAntigravityProjectId("consumer") == "consumer"
+                && AccountIdentityPolicy.antigravitySessionIdentity(email: email, projectId: "consumer")
+                    != AccountIdentityPolicy.antigravitySessionIdentity(email: email, projectId: nil)
+                && AccountIdentityPolicy.antigravitySessionIdentity(email: email, projectId: "consumer")
+                    != AccountIdentityPolicy.antigravitySessionIdentity(email: email, projectId: "aicode-consumers")
+                && AccountIdentityPolicy.antigravitySessionIdentity(email: email, projectId: nil)
+                    == AccountIdentityPolicy.antigravitySessionIdentity(email: email, projectId: "aicode-consumers"),
+            "[§8 #1] AntigravitySessionIdentity keeps concrete \"consumer\" disjoint from nil and aicode-consumers while keeping nil == aicode-consumers"
+        )
+
+        let concreteConsumerFile = tempDir.appendingPathComponent("concrete-consumer.json")
+        let incomingNilForConsumerTestFile = tempDir.appendingPathComponent("incoming-nil-consumer.json")
+        try Data("concrete-consumer-secret".utf8).write(to: concreteConsumerFile)
+        try Data("incoming-nil-secret".utf8).write(to: incomingNilForConsumerTestFile)
+        ProviderManagedImportStore.reusedPairs.removeAll()
+        let concreteLiteralConsumerCred = AccountCredential(
+            id: "agy-concrete-consumer",
+            providerId: "antigravity",
+            accountLabel: email,
+            authMethod: .authFile,
+            credential: concreteConsumerFile.path,
+            metadata: [
+                "projectId": "consumer",
+                "project_id": "consumer",
+                "accountId": "consumer",
+                "accountEmail": email,
+                "accountHandle": email,
+                "sessionFingerprint": email,
+                "sourceIdentifier": "antigravity-ide:\(email)"
+            ]
+        )
+        AccountCredentialStore.shared.credentials = [concreteLiteralConsumerCred]
+        store.accountRegistry = [
+            StoredProviderAccount(
+                id: "concrete-consumer-row",
+                providerId: "antigravity",
+                email: email,
+                displayName: email,
+                note: nil,
+                accountId: "consumer",
+                providerResultId: "antigravity:cred:agy-concrete-consumer",
+                credentialId: "agy-concrete-consumer",
+                createdAt: "2026-11-28T00:00:00Z",
+                lastSeenAt: "2026-11-28T00:00:00Z",
+                isHidden: false,
+                isPermanentlyRemoved: false,
+                sourceFilePath: concreteConsumerFile.path,
+                workspaceUserId: nil
+            )
+        ]
+        let concreteConsumerCandidate = makeCandidate(workspaceId: "consumer", path: concreteConsumerFile.path)
+        let sentinelConsumerCandidate = makeCandidate(workspaceId: "aicode-consumers", path: incomingNilForConsumerTestFile.path)
+        check(
+            !ProviderAuthManager.isCandidateManaged(
+                consumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            ) && !ProviderAuthManager.isCandidateManaged(
+                consumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: true)
+            ) && !ProviderAuthManager.isCandidateManaged(
+                sentinelConsumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: true)
+            ) && ProviderAuthManager.isCandidateManaged(
+                concreteConsumerCandidate,
+                monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+            ),
+            "[§8 #1] Direction A: concrete project \"consumer\" does not mark nil/aicode-consumers candidate as managed"
+        )
+        store.accountRegistry[0].isHidden = true
+        check(
+            !store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: nil)
+                && !store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: "aicode-consumers")
+                && store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: "consumer"),
+            "[§8 #1] Direction A: hidden concrete \"consumer\" suppresses only \"consumer\", not nil/aicode-consumers"
+        )
+        store.accountRegistry[0].isHidden = false
+        let incomingNilVsLiteralConsumer = AccountCredential(
+            id: "agy-nil-vs-literal-consumer",
+            providerId: "antigravity",
+            accountLabel: email,
+            authMethod: .authFile,
+            credential: incomingNilForConsumerTestFile.path,
+            metadata: [
+                "sourceIdentifier": "antigravity-ide:\(email)",
+                "sessionFingerprint": email,
+                "identityScope": ProviderAuthCandidate.IdentityScope.sharedSource.rawValue
+            ]
+        )
+        let nilVsLiteralResultId = try store.registerAuthenticatedCredential(
+            incomingNilVsLiteralConsumer,
+            usage: consumerUsage,
+            note: nil,
+            providerDisplayTitle: "Antigravity",
+            insertImmediateProviderData: { _, _, _, _ in },
+            ensureProviderSelected: { _ in }
+        )
+        check(
+            nilVsLiteralResultId == "antigravity:cred:agy-nil-vs-literal-consumer"
+                && ProviderManagedImportStore.reusedPairs.isEmpty
+                && (try? String(contentsOf: concreteConsumerFile, encoding: .utf8)) == "concrete-consumer-secret"
+                && store.accountRegistry.contains(where: { $0.id == "concrete-consumer-row" && $0.accountId == "consumer" && $0.credentialId == "agy-concrete-consumer" }),
+            "[§8 #1] Direction A: incoming nil consumer never reuses or overwrites concrete \"consumer\" credential or file"
+        )
+
+        for savedSentinel in [nil as String?, "aicode-consumers"] {
+            let savedLiteralConsumerFile = tempDir.appendingPathComponent("saved-nil-vs-lit-\(savedSentinel ?? "nil").json")
+            let incomingConcreteConsumerFile = tempDir.appendingPathComponent("incoming-lit-consumer-\(savedSentinel ?? "nil").json")
+            try Data("saved-nil-consumer-secret".utf8).write(to: savedLiteralConsumerFile)
+            try Data("incoming-literal-consumer-secret".utf8).write(to: incomingConcreteConsumerFile)
+            ProviderManagedImportStore.reusedPairs.removeAll()
+
+            var meta: [String: String] = [
+                "accountEmail": email,
+                "accountHandle": email,
+                "sessionFingerprint": email,
+                "sourceIdentifier": "antigravity-ide:\(email)"
+            ]
+            if let savedSentinel {
+                meta["projectId"] = savedSentinel
+                meta["project_id"] = savedSentinel
+                meta["accountId"] = savedSentinel
+            }
+            AccountCredentialStore.shared.credentials = [
+                AccountCredential(
+                    id: "agy-saved-nil-lit",
+                    providerId: "antigravity",
+                    accountLabel: email,
+                    authMethod: .authFile,
+                    credential: savedLiteralConsumerFile.path,
+                    metadata: meta
+                )
+            ]
+            store.accountRegistry = [
+                StoredProviderAccount(
+                    id: "saved-nil-lit-row",
+                    providerId: "antigravity",
+                    email: email,
+                    displayName: email,
+                    note: nil,
+                    accountId: savedSentinel,
+                    providerResultId: "antigravity:cred:agy-saved-nil-lit",
+                    credentialId: "agy-saved-nil-lit",
+                    createdAt: "2026-11-28T00:00:00Z",
+                    lastSeenAt: "2026-11-28T00:00:00Z",
+                    isHidden: false,
+                    isPermanentlyRemoved: false,
+                    sourceFilePath: savedLiteralConsumerFile.path,
+                    workspaceUserId: nil
+                )
+            ]
+            check(
+                !ProviderAuthManager.isCandidateManaged(
+                    concreteConsumerCandidate,
+                    monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+                ) && !ProviderAuthManager.isCandidateManaged(
+                    concreteConsumerCandidate,
+                    monitored: ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: true)
+                ),
+                "[§8 #1] Direction B: saved consumer (\(savedSentinel ?? "nil")) never marks concrete \"consumer\" candidate as managed"
+            )
+            store.accountRegistry[0].isHidden = true
+            check(
+                !store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: "consumer")
+                    && store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: nil),
+                "[§8 #1] Direction B: hidden consumer (\(savedSentinel ?? "nil")) never suppresses concrete \"consumer\""
+            )
+            store.accountRegistry[0].isHidden = false
+
+            let incomingLiteralCred = AccountCredential(
+                id: "agy-incoming-literal-consumer",
+                providerId: "antigravity",
+                accountLabel: email,
+                authMethod: .authFile,
+                credential: incomingConcreteConsumerFile.path,
+                metadata: [
+                    "projectId": "consumer",
+                    "project_id": "consumer",
+                    "sourceIdentifier": "antigravity-ide:\(email)",
+                    "sessionFingerprint": email,
+                    "identityScope": ProviderAuthCandidate.IdentityScope.sharedSource.rawValue
+                ]
+            )
+            var literalUsage = ProviderUsage(provider: "antigravity", label: "Antigravity")
+            literalUsage.accountEmail = email
+            literalUsage.usageAccountId = email
+            literalUsage.extra["projectId"] = AnyCodable("consumer")
+
+            let literalResultId = try store.registerAuthenticatedCredential(
+                incomingLiteralCred,
+                usage: literalUsage,
+                note: nil,
+                providerDisplayTitle: "Antigravity",
+                insertImmediateProviderData: { _, _, _, _ in },
+                ensureProviderSelected: { _ in }
+            )
+            check(
+                literalResultId == "antigravity:cred:agy-incoming-literal-consumer"
+                    && ProviderManagedImportStore.reusedPairs.isEmpty
+                    && (try? String(contentsOf: savedLiteralConsumerFile, encoding: .utf8)) == "saved-nil-consumer-secret"
+                    && store.accountRegistry.contains(where: { $0.id == "saved-nil-lit-row" && $0.credentialId == "agy-saved-nil-lit" })
+                    && store.accountRegistry.contains(where: { $0.credentialId == "agy-incoming-literal-consumer" && $0.accountId == "consumer" }),
+                "[§8 #1] Direction B: concrete \"consumer\" registers separately without overwriting saved consumer (\(savedSentinel ?? "nil"))"
+            )
+        }
+
+        // 7. [§8 #2] Live-resolved identity convergence, soft-hidden, and tombstone parity.
+        //    (Note: AntigravityLocalQuotaReader-injected resolveLocalActiveProjectId unit + 2-pass E2E
+        //     live in run_post_r6_anti_ban_cache_regression.sh where @testable import QuotaBackend is active.)
+        let resolvedFromStatus: String? = "Live-Proj-42"
+        let resolvedOffline: String? = await AntigravityProvider(homeDirectory: tempDir.path, timeoutSeconds: 5)
+            .resolveLocalActiveProjectId(forEmail: email)
+        check(
+            resolvedOffline == nil,
+            "[§8 #2] resolveLocalActiveProjectId returns nil when no local IDE process is running"
+        )
+
+        let liveProjCred = AccountCredential(
+            id: "agy-live-proj-42",
+            providerId: "antigravity",
+            accountLabel: email,
+            authMethod: .authFile,
+            credential: "/tmp/live-proj-42.json",
+            metadata: [
+                "projectId": "Live-Proj-42",
+                "project_id": "Live-Proj-42",
+                "accountId": "Live-Proj-42",
+                "accountEmail": email,
+                "accountHandle": email
+            ]
+        )
+        AccountCredentialStore.shared.credentials = [liveProjCred]
+        store.accountRegistry = [
+            StoredProviderAccount(
+                id: "live-proj-row",
+                providerId: "antigravity",
+                email: email,
+                displayName: email,
+                note: nil,
+                accountId: "Live-Proj-42",
+                providerResultId: "antigravity:cred:agy-live-proj-42",
+                credentialId: "agy-live-proj-42",
+                createdAt: "2026-11-28T00:00:00Z",
+                lastSeenAt: "2026-11-28T00:00:00Z",
+                isHidden: false,
+                isPermanentlyRemoved: false,
+                sourceFilePath: "/tmp/live-proj-42.json",
+                workspaceUserId: nil
+            )
+        ]
+        let unresolvedMonitoredVisible = ProviderAuthManager.monitoredSessions(for: "antigravity", includeHidden: false)
+        check(
+            !ProviderAuthManager.isCandidateManaged(consumerCandidate, monitored: unresolvedMonitoredVisible)
+                && ProviderAuthManager.isCandidateManaged(consumerCandidate, monitored: unresolvedMonitoredVisible, resolvedWorkspaceId: resolvedFromStatus)
+                && ProviderAuthManager.isCredentialAlreadyManaged(liveProjCred, includeHidden: true)
+                && !ProviderAuthManager.isCredentialAlreadyManaged(incomingConsumerCred, includeHidden: true),
+            "[§8 #2] nil-storage candidate & resolved credential converge on Live-Proj-42 without marking genuine nil consumer managed"
+        )
+
+        store.accountRegistry[0].isHidden = true
+        check(
+            !ProviderAuthManager.isCandidateManaged(consumerCandidate, resolvedWorkspaceId: "Live-Proj-42", includeHidden: false)
+                && ProviderAuthManager.isCandidateManaged(consumerCandidate, resolvedWorkspaceId: "Live-Proj-42", includeHidden: true)
+                && store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: "Live-Proj-42")
+                && !store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: nil),
+            "[§8 #2] soft-hidden Live-Proj-42 remains connectable in UI, skipped in background, and does not suppress genuine nil consumer"
+        )
+        store.accountRegistry[0].isPermanentlyRemoved = true
+        check(
+            store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: "Live-Proj-42")
+                && !store.hasHiddenRegistryMatch(providerId: "antigravity", normalizedEmail: email, normalizedAccountId: nil),
+            "[§8 #2] permanently tombstoned Live-Proj-42 suppresses Live-Proj-42 without blocking genuine nil consumer"
         )
     }
 

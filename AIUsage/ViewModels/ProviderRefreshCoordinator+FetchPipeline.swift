@@ -141,12 +141,33 @@ extension ProviderRefreshCoordinator {
                 } else {
                     expectedCodexKey = nil
                 }
-                let backoffKey = discoveryBackoffKey(for: candidate)
+                let resolvedAntigravityWorkspaceId: String?
+                if providerId == "antigravity",
+                   ProviderAuthManager.normalizedAntigravityWorkspaceId(candidate.workspaceId) == nil {
+                    resolvedAntigravityWorkspaceId = await ProviderAuthManager.resolvedAntigravityWorkspaceId(for: candidate)
+                    if ProviderAuthManager.isCandidateManaged(
+                        candidate,
+                        resolvedWorkspaceId: resolvedAntigravityWorkspaceId,
+                        includeHidden: true
+                    ) {
+                        continue
+                    }
+                } else {
+                    resolvedAntigravityWorkspaceId = nil
+                }
+                let baseBackoffKey = discoveryBackoffKey(for: candidate)
+                let backoffKey = resolvedAntigravityWorkspaceId.map {
+                    "\(baseBackoffKey)|\(ProviderAuthManager.normalizedAntigravityWorkspaceId($0) ?? $0.lowercased())"
+                } ?? baseBackoffKey
                 if let retryAfter = discoveryFailureBackoff[backoffKey], retryAfter > Date() {
                     continue
                 }
 
-                if shouldSuppressAutoManagedCandidate(candidate, providerId: providerId) {
+                if shouldSuppressAutoManagedCandidate(
+                    candidate,
+                    providerId: providerId,
+                    resolvedWorkspaceId: resolvedAntigravityWorkspaceId
+                ) {
                     discoveryFailureBackoff[backoffKey] = Date().addingTimeInterval(discoveryFailureCooldown)
                     continue
                 }
@@ -173,6 +194,14 @@ extension ProviderRefreshCoordinator {
                             }
                             continue
                         }
+                    }
+                    if ProviderAuthManager.isCredentialAlreadyManaged(credential, includeHidden: true) {
+                        if candidate.shouldCopyFile,
+                           credential.authMethod == .authFile,
+                           credential.credential != candidate.sourcePath {
+                            try? FileManager.default.removeItem(atPath: credential.credential)
+                        }
+                        continue
                     }
                     if shouldSuppressAutoManagedAccount(
                         providerId: providerId,
@@ -220,7 +249,8 @@ extension ProviderRefreshCoordinator {
 
     func shouldSuppressAutoManagedCandidate(
         _ candidate: ProviderAuthCandidate,
-        providerId: String
+        providerId: String,
+        resolvedWorkspaceId: String? = nil
     ) -> Bool {
         var normalizedEmail = normalizedAccountLookupValue(candidate.title)
         var normalizedAccountId: String?
@@ -246,6 +276,10 @@ extension ProviderRefreshCoordinator {
                 )
             }
         }
+        if providerId == "antigravity", normalizedAccountId == nil {
+            normalizedAccountId = normalizedAccountLookupValue(candidate.workspaceId)
+                ?? normalizedAccountLookupValue(resolvedWorkspaceId)
+        }
 
         return accountStore.hasHiddenRegistryMatch(
             providerId: providerId,
@@ -266,10 +300,18 @@ extension ProviderRefreshCoordinator {
                 ?? usage.accountLogin?.nilIfBlank
                 ?? usage.accountName?.nilIfBlank
         )
-        let normalizedAccountId = normalizedAccountLookupValue(
-            usage.usageAccountId?.nilIfBlank
-                ?? usage.accountLogin?.nilIfBlank
-        )
+        let normalizedAccountId: String? = {
+            if providerId == "antigravity" {
+                return normalizedAccountLookupValue(
+                    (usage.extra["projectId"]?.value as? String)?.nilIfBlank
+                        ?? credential.flatMap(AccountIdentityPolicy.preferredAccountId)
+                )
+            }
+            return normalizedAccountLookupValue(
+                usage.usageAccountId?.nilIfBlank
+                    ?? usage.accountLogin?.nilIfBlank
+            )
+        }()
         let sourceFilePath = credential.flatMap(AccountIdentityPolicy.credentialAuthFilePath)
 
         return accountStore.hasHiddenRegistryMatch(

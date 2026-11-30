@@ -193,7 +193,52 @@ enum ProviderAuthManager {
             return []
         }
         let monitored = monitoredSessions(for: providerId)
-        return discoverCandidates(for: providerId).filter { !isCandidateManaged($0, monitored: monitored) }
+        return discoverCandidates(for: providerId).filter { candidate in
+            if candidate.providerId == "antigravity",
+               candidate.sourceIdentifier.hasPrefix("antigravity-ide:"),
+               candidate.capturesWorkspaceIdentity,
+               normalizedAntigravityWorkspaceId(candidate.workspaceId) == nil {
+                return true
+            }
+            return !isCandidateManaged(candidate, monitored: monitored)
+        }
+    }
+
+    static func resolvedAntigravityWorkspaceId(for candidate: ProviderAuthCandidate) async -> String? {
+        guard candidate.providerId == "antigravity",
+              candidate.sourceIdentifier.hasPrefix("antigravity-ide:"),
+              candidate.capturesWorkspaceIdentity else {
+            return nil
+        }
+        if let storageWorkspace = normalizedAntigravityWorkspaceId(candidate.workspaceId) {
+            return storageWorkspace
+        }
+        let email = [candidate.sessionFingerprint, candidate.title]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfBlank }
+            .first(where: { $0.contains("@") })
+        guard let email,
+              let antigravity = ProviderRegistry.provider(for: "antigravity") as? AntigravityProvider else {
+            return nil
+        }
+        return await antigravity.resolveLocalActiveProjectId(forEmail: email)
+    }
+
+    static func isCandidateManagedAsync(
+        _ candidate: ProviderAuthCandidate,
+        monitored: ProviderMonitoredSessionIndex
+    ) async -> Bool {
+        let resolvedWorkspaceId: String?
+        if candidate.providerId == "antigravity",
+           normalizedAntigravityWorkspaceId(candidate.workspaceId) == nil {
+            resolvedWorkspaceId = await resolvedAntigravityWorkspaceId(for: candidate)
+        } else {
+            resolvedWorkspaceId = nil
+        }
+        return isCandidateManaged(
+            candidate,
+            monitored: monitored,
+            resolvedWorkspaceId: resolvedWorkspaceId
+        )
     }
 
     static func authenticateCandidate(
@@ -249,7 +294,7 @@ enum ProviderAuthManager {
                 metadata["project_id"] = workspaceId
             }
 
-            let credential = AccountCredential(
+            var credential = AccountCredential(
                 providerId: candidate.providerId,
                 accountLabel: candidate.title.nilIfBlank,
                 authMethod: candidate.authMethod,
@@ -265,11 +310,25 @@ enum ProviderAuthManager {
             if candidate.providerId == "antigravity", candidate.capturesWorkspaceIdentity {
                 let expectedWorkspace = normalizedAntigravityWorkspaceId(candidate.workspaceId)
                 let usageWorkspace = normalizedAntigravityWorkspaceId(usage.extra["projectId"]?.value as? String)
-                guard let expectedWorkspace, usageWorkspace == expectedWorkspace else {
-                    throw ProviderError(
-                        "candidate_changed",
-                        "The active Antigravity workspace changed or could not be verified during import. Refresh and select the workspace again."
-                    )
+                if let expectedWorkspace {
+                    guard usageWorkspace == expectedWorkspace else {
+                        throw ProviderError(
+                            "candidate_changed",
+                            "The active Antigravity workspace changed or could not be verified during import. Refresh and select the workspace again."
+                        )
+                    }
+                } else if let usageWorkspace {
+                    let isLocalMetadataFallback = (usage.extra["snapshotState"]?.value as? String) == "pending"
+                    guard !isLocalMetadataFallback else {
+                        throw ProviderError(
+                            "candidate_changed",
+                            "The active Antigravity workspace changed or could not be verified during import. Refresh and select the workspace again."
+                        )
+                    }
+                    let resolvedProjectId = (usage.extra["projectId"]?.value as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? usageWorkspace
+                    credential.metadata["projectId"] = resolvedProjectId
+                    credential.metadata["project_id"] = resolvedProjectId
                 }
             }
             return (credential, usage)
@@ -481,13 +540,13 @@ enum ProviderAuthManager {
               candidate.sourcePath?.nilIfBlank == nil else {
             return nil
         }
-        guard candidate.capturesWorkspaceIdentity,
-              let expectedWorkspace = normalizedAntigravityWorkspaceId(candidate.workspaceId) else {
+        guard candidate.capturesWorkspaceIdentity else {
             throw ProviderError(
                 "candidate_changed",
                 "The active Antigravity workspace could not be verified before import. Refresh and select the workspace again."
             )
         }
+        let expectedWorkspace = normalizedAntigravityWorkspaceId(candidate.workspaceId)
         return try stageAntigravityIDECandidate(
             expectedSourceIdentifier: candidate.sourceIdentifier,
             expectedWorkspaceId: expectedWorkspace
