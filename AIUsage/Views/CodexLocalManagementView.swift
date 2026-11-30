@@ -59,7 +59,6 @@ struct CodexLocalEnvironmentSummary: Equatable, Sendable {
         let agentsRulesPath = (codexDir as NSString).appendingPathComponent("AGENTS.md")
         let configTomlPath = (codexDir as NSString).appendingPathComponent("config.toml")
         let authJsonPath = (codexDir as NSString).appendingPathComponent("auth.json")
-        let globalStatePath = (codexDir as NSString).appendingPathComponent(".codex-global-state.json")
 
         let appCandidates = [
             "/Applications/Codex.app",
@@ -133,17 +132,10 @@ struct CodexLocalEnvironmentSummary: Equatable, Sendable {
             }
         }
 
-        if let stateData = fm.contents(atPath: globalStatePath),
-           let stateObj = (try? JSONSerialization.jsonObject(with: stateData)) as? [String: Any] {
-            for key in ["active-workspace-roots", "saved-workspace-roots"] {
-                if let roots = stateObj[key] as? [String] {
-                    for root in roots {
-                        let normalized = normalizeWorkspacePath(root)
-                        if !normalized.isEmpty {
-                            workspacePaths.insert(normalized)
-                        }
-                    }
-                }
+        for root in CodexGlobalStateSync.readWorkspaceRoots(codexDir: codexDir, fm: fm) {
+            let normalized = normalizeWorkspacePath(root)
+            if !normalized.isEmpty {
+                workspacePaths.insert(normalized)
             }
         }
 
@@ -703,8 +695,8 @@ struct CodexLocalManagementView: View {
                         )
                     }
                     Text(L(
-                        "Preserves active & saved workspace roots in .codex-global-state.json and [projects] in config.toml across account switches and app restarts.",
-                        "在切换账号与重启客户端期间，自动保护 .codex-global-state.json 中的打开项目与 config.toml 中的受信任工作区配置不丢失。"
+                        "Preserves workspace projects across .codex-global-state.sqlite / legacy .json and [projects] in config.toml across account switches and app restarts.",
+                        "在切换账号与重启客户端期间，自动兼容 .codex-global-state.sqlite 与旧版 .json 状态，并保护 config.toml 中的受信任工作区配置不丢失。"
                     ))
                     .font(.caption2)
                     .foregroundStyle(.secondary)

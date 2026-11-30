@@ -37,11 +37,12 @@ final class SessionSQLite {
         for query in queries {
             var handle: OpaquePointer?
             let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
-            if sqlite3_open_v2("file:\(encoded)?\(query)", &handle, flags, nil) == SQLITE_OK,
-               sqlite3_exec(handle, "PRAGMA query_only=ON; SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK {
-                db = handle
-                sqlite3_busy_timeout(db, 1_000)
-                return
+            if sqlite3_open_v2("file:\(encoded)?\(query)", &handle, flags, nil) == SQLITE_OK {
+                sqlite3_busy_timeout(handle, 1_000)
+                if sqlite3_exec(handle, "PRAGMA query_only=ON; SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK {
+                    db = handle
+                    return
+                }
             }
             sqlite3_close(handle)
         }

@@ -3627,6 +3627,529 @@ struct AccountIdentityRegression {
         check(!cancelledDuringCheckOutcome && ownerAfterCancelledCheck == expectedNewOwner,
               "Codex Desktop R8 Re-review P2 #2: reconciliation cancelled inside isCodexRunning aborts without mutating owner to stale account")
 
+        // 8n. Codex Desktop 26.1120+ `.codex-global-state.sqlite` migration & fallback coverage
+        func seedSQLiteGlobalState(at dbURL: URL, userVersion: Int, includeSettingsTable: Bool = true, localProjectsJSON: String? = nil, ownerRootsJSON: String? = nil) {
+            var db: OpaquePointer?
+            check(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
+                  "Open temp .codex-global-state.sqlite")
+            defer { sqlite3_close(db) }
+            if includeSettingsTable {
+                check(sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID;", nil, nil, nil) == SQLITE_OK,
+                      "Create settings table")
+                func insertSetting(scope: String, key: String, value: String) {
+                    var stmt: OpaquePointer?
+                    check(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO settings (scope, key, value) VALUES (?, ?, ?)", -1, &stmt, nil) == SQLITE_OK,
+                          "Prepare insert setting")
+                    defer { sqlite3_finalize(stmt) }
+                    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                    sqlite3_bind_text(stmt, 1, scope, -1, transient)
+                    sqlite3_bind_text(stmt, 2, key, -1, transient)
+                    sqlite3_bind_text(stmt, 3, value, -1, transient)
+                    check(sqlite3_step(stmt) == SQLITE_DONE, "Step insert setting")
+                }
+                if let localProjectsJSON {
+                    insertSetting(scope: "global", key: "local-projects", value: localProjectsJSON)
+                }
+                if let ownerRootsJSON {
+                    insertSetting(scope: "global", key: "electron-owner-value:active-workspace-roots:\(expectedNewOwner)", value: ownerRootsJSON)
+                }
+            }
+            check(sqlite3_exec(db, "PRAGMA user_version = \(userVersion);", nil, nil, nil) == SQLITE_OK,
+                  "Set PRAGMA user_version = \(userVersion)")
+        }
+
+        // Scenario 1: Active SQLite + stale legacy JSON -> no-op sync, no .bak, no terminate/relaunch, SQLite-only workspace roots
+        let sqliteActiveDir = scopeHome.appendingPathComponent("codex-global-state-sqlite-active", isDirectory: true)
+        try! fm.createDirectory(at: sqliteActiveDir, withIntermediateDirectories: true)
+        let activeSQLiteURL = sqliteActiveDir.appendingPathComponent(".codex-global-state.sqlite")
+        let activeLegacyJSONURL = sqliteActiveDir.appendingPathComponent(".codex-global-state.json")
+        let activeLegacyBakURL = sqliteActiveDir.appendingPathComponent(".codex-global-state.json.bak")
+        let legacyStalePayload: [String: Any] = [
+            "active-workspace-roots": ["/tmp/stale-legacy-root"],
+            "electron-account-renderer-state-v1": [
+                "owner": expectedOldOwner,
+                "inactive": [String: Any]()
+            ],
+            "local-projects": [
+                "legacy-p": [
+                    "id": "legacy-p",
+                    "name": "Legacy",
+                    "rootPaths": ["/tmp/stale-legacy-project-root"]
+                ]
+            ]
+        ]
+        let legacyStaleBytes = try! JSONSerialization.data(withJSONObject: legacyStalePayload, options: [.sortedKeys])
+        try! legacyStaleBytes.write(to: activeLegacyJSONURL)
+        let sqliteProjectsJSON = #"{"p1":{"id":"p1","name":"P1","rootPaths":["/tmp/sqlite-root-1"]},"p2":{"id":"p2","name":"P2","rootPaths":["/tmp/sqlite-root-2"]}}"#
+        let sqliteOwnerRootsJSON = #"["/tmp/sqlite-owner-root"]"#
+        seedSQLiteGlobalState(at: activeSQLiteURL, userVersion: 1, localProjectsJSON: sqliteProjectsJSON, ownerRootsJSON: sqliteOwnerRootsJSON)
+        let sqliteBeforeBytes = try! Data(contentsOf: activeSQLiteURL)
+
+        check(CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: sqliteActiveDir.path),
+              "Codex 26.1120 SQLite: active SQLite global state detected")
+        let activeSyncOutcome = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: sqliteActiveDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        check(activeSyncOutcome == CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: true, projectCount: 2),
+              "Codex 26.1120 SQLite: syncWorkspaceProjects returns read-only SQLite projectCount without mutating")
+        check((try? Data(contentsOf: activeLegacyJSONURL)) == legacyStaleBytes
+                && !fm.fileExists(atPath: activeLegacyBakURL.path)
+                && (try? Data(contentsOf: activeSQLiteURL)) == sqliteBeforeBytes,
+              "Codex 26.1120 SQLite: active SQLite sync leaves .json untouched, creates no .bak, and leaves .sqlite untouched")
+
+        var terminateCalled = false
+        var relaunchCalled = false
+        let activeReconcileOutcome = await CodexGlobalStateSync.reconcileRunningCodexDesktop(
+            codexDir: sqliteActiveDir.path,
+            targetOwnerHash: expectedNewOwner,
+            syncOutcome: CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: false, projectCount: 2),
+            isCodexRunning: { true },
+            requestTerminate: {
+                terminateCalled = true
+                return true
+            },
+            relaunchCodex: {
+                relaunchCalled = true
+            }
+        )
+        check(activeReconcileOutcome
+                && !terminateCalled
+                && !relaunchCalled
+                && (try? Data(contentsOf: activeLegacyJSONURL)) == legacyStaleBytes,
+              "Codex 26.1120 SQLite: reconcileRunningCodexDesktop is a no-op returning true without terminating or relaunching")
+
+        let sqliteRoots = Set(CodexGlobalStateSync.readWorkspaceRoots(codexDir: sqliteActiveDir.path))
+        check(sqliteRoots == Set(["/tmp/sqlite-root-1", "/tmp/sqlite-root-2", "/tmp/sqlite-owner-root"]),
+              "Codex 26.1120 SQLite: readWorkspaceRoots reads SQLite local-projects + owner roots and ignores stale legacy .json")
+
+        // Scenario 2: Uninitialized SQLite (PRAGMA user_version = 0) -> falls back to legacy JSON
+        let sqliteUninitDir = scopeHome.appendingPathComponent("codex-global-state-sqlite-uninit", isDirectory: true)
+        try! fm.createDirectory(at: sqliteUninitDir, withIntermediateDirectories: true)
+        let uninitSQLiteURL = sqliteUninitDir.appendingPathComponent(".codex-global-state.sqlite")
+        let uninitJSONURL = sqliteUninitDir.appendingPathComponent(".codex-global-state.json")
+        try! JSONSerialization.data(withJSONObject: simulatedGlobalState).write(to: uninitJSONURL)
+        seedSQLiteGlobalState(at: uninitSQLiteURL, userVersion: 0)
+        check(!CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: sqliteUninitDir.path),
+              "Codex 26.1120 SQLite: PRAGMA user_version = 0 is treated as uninitialized")
+        _ = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: sqliteUninitDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        let uninitOwnerAfter = (((try? JSONSerialization.jsonObject(with: Data(contentsOf: uninitJSONURL))) as? [String: Any])?["electron-account-renderer-state-v1"] as? [String: Any])?["owner"] as? String
+        check(uninitOwnerAfter == expectedNewOwner,
+              "Codex 26.1120 SQLite: uninitialized SQLite falls back to legacy .json owner transition")
+
+        // Scenario 3: Retired SQLite (.codex-global-state.sqlite.previous) -> falls back to legacy JSON
+        let sqliteRetiredDir = scopeHome.appendingPathComponent("codex-global-state-sqlite-retired", isDirectory: true)
+        try! fm.createDirectory(at: sqliteRetiredDir, withIntermediateDirectories: true)
+        let retiredSQLiteURL = sqliteRetiredDir.appendingPathComponent(".codex-global-state.sqlite.previous")
+        let retiredJSONURL = sqliteRetiredDir.appendingPathComponent(".codex-global-state.json")
+        var legacyWithSavedRoots = simulatedGlobalState
+        legacyWithSavedRoots["saved-workspace-roots"] = ["/tmp/legacy-saved-root"]
+        try! JSONSerialization.data(withJSONObject: legacyWithSavedRoots).write(to: retiredJSONURL)
+        seedSQLiteGlobalState(at: retiredSQLiteURL, userVersion: 1, localProjectsJSON: sqliteProjectsJSON)
+        check(!CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: sqliteRetiredDir.path),
+              "Codex 26.1120 SQLite: retired .sqlite.previous does not count as active SQLite")
+        _ = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: sqliteRetiredDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        let retiredOwnerAfter = (((try? JSONSerialization.jsonObject(with: Data(contentsOf: retiredJSONURL))) as? [String: Any])?["electron-account-renderer-state-v1"] as? [String: Any])?["owner"] as? String
+        let retiredRoots = Set(CodexGlobalStateSync.readWorkspaceRoots(codexDir: sqliteRetiredDir.path))
+        check(retiredOwnerAfter == expectedNewOwner
+                && retiredRoots.contains("/Users/apple/Downloads/Repo Github/AIUsage")
+                && retiredRoots.contains("/tmp/keep-new-root")
+                && retiredRoots.contains("/tmp/legacy-saved-root"),
+              "Codex 26.1120 SQLite: retired SQLite resumes legacy .json sync and legacy root extraction")
+
+        // Scenario 4: Corrupt / 0-byte .codex-global-state.sqlite -> falls back to legacy JSON
+        let sqliteZeroDir = scopeHome.appendingPathComponent("codex-global-state-sqlite-zero", isDirectory: true)
+        try! fm.createDirectory(at: sqliteZeroDir, withIntermediateDirectories: true)
+        let zeroSQLiteURL = sqliteZeroDir.appendingPathComponent(".codex-global-state.sqlite")
+        let zeroJSONURL = sqliteZeroDir.appendingPathComponent(".codex-global-state.json")
+        try! Data().write(to: zeroSQLiteURL)
+        try! JSONSerialization.data(withJSONObject: simulatedGlobalState).write(to: zeroJSONURL)
+        check(!CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: sqliteZeroDir.path),
+              "Codex 26.1120 SQLite: 0-byte .sqlite is treated as uninitialized")
+        _ = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: sqliteZeroDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        let zeroOwnerAfter = (((try? JSONSerialization.jsonObject(with: Data(contentsOf: zeroJSONURL))) as? [String: Any])?["electron-account-renderer-state-v1"] as? [String: Any])?["owner"] as? String
+        check(zeroOwnerAfter == expectedNewOwner,
+              "Codex 26.1120 SQLite: 0-byte .sqlite falls back cleanly to legacy .json sync")
+
+        // Scenario 5: Unreadable valid-header SQLite -> fails safe without mutating legacy .json or terminating Codex
+        if Darwin.geteuid() != 0 {
+            let sqliteLockedDir = scopeHome.appendingPathComponent("codex-global-state-sqlite-locked", isDirectory: true)
+            try! fm.createDirectory(at: sqliteLockedDir, withIntermediateDirectories: true)
+            let lockedSQLiteURL = sqliteLockedDir.appendingPathComponent(".codex-global-state.sqlite")
+            let lockedJSONURL = sqliteLockedDir.appendingPathComponent(".codex-global-state.json")
+            let lockedBakURL = sqliteLockedDir.appendingPathComponent(".codex-global-state.json.bak")
+            try! legacyStaleBytes.write(to: lockedJSONURL)
+            seedSQLiteGlobalState(at: lockedSQLiteURL, userVersion: 1, localProjectsJSON: sqliteProjectsJSON)
+            check(Darwin.chmod(lockedSQLiteURL.path, 0o000) == 0, "chmod 000 unreadable SQLite")
+            defer { _ = Darwin.chmod(lockedSQLiteURL.path, 0o600) }
+
+            let lockedOutcome = CodexGlobalStateSync.syncWorkspaceProjects(
+                codexDir: sqliteLockedDir.path,
+                targetOwnerHash: expectedNewOwner,
+                additionalOwnerHashes: [expectedOldOwner],
+                transitionOwner: true
+            )
+            var lockedTerminateCalled = false
+            var lockedRelaunchCalled = false
+            let lockedReconcile = await CodexGlobalStateSync.reconcileRunningCodexDesktop(
+                codexDir: sqliteLockedDir.path,
+                targetOwnerHash: expectedNewOwner,
+                syncOutcome: CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: false, projectCount: 1),
+                isCodexRunning: { true },
+                requestTerminate: {
+                    lockedTerminateCalled = true
+                    return true
+                },
+                relaunchCodex: {
+                    lockedRelaunchCalled = true
+                }
+            )
+            check(lockedOutcome == CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: true, projectCount: 0)
+                    && (try? Data(contentsOf: lockedJSONURL)) == legacyStaleBytes
+                    && !fm.fileExists(atPath: lockedBakURL.path)
+                    && !lockedReconcile
+                    && !lockedTerminateCalled
+                    && !lockedRelaunchCalled,
+                  "Codex 26.1120 SQLite: unreadable SQLite fails closed without mutating .json, creating .bak, or terminating Codex")
+        }
+
+        // Scenario 6: Legacy CPA archive guard blocks SQLite active probe and root reads
+        let archiveCodexDir = (fm.homeDirectoryForCurrentUser.path as NSString)
+            .appendingPathComponent("Library/Application Support/AIUsage/CLIProxyAPI/auth/codex-archive-guard-test")
+        check(!CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: archiveCodexDir)
+                && CodexGlobalStateSync.readWorkspaceRoots(codexDir: archiveCodexDir).isEmpty,
+              "Codex 26.1120 SQLite: legacy CPA archive guard blocks SQLite active probe and workspace root reads")
+
+        // Scenario 7 (Review §6 Finding 1): Two-process rollback-journal exclusive lock + cache spill must fail closed and never read uncommitted data via immutable=1
+        let spillDir = scopeHome.appendingPathComponent("codex-global-state-sqlite-spill", isDirectory: true)
+        try! fm.createDirectory(at: spillDir, withIntermediateDirectories: true)
+        let spillSQLiteURL = spillDir.appendingPathComponent(".codex-global-state.sqlite")
+        let spillJSONURL = spillDir.appendingPathComponent(".codex-global-state.json")
+        let spillBakURL = spillDir.appendingPathComponent(".codex-global-state.json.bak")
+        let spillStaleJSON = try! JSONSerialization.data(withJSONObject: [
+            "active-workspace-roots": ["/fixture/stale-json"],
+            "electron-account-renderer-state-v1": [
+                "owner": expectedOldOwner,
+                "inactive": [String: Any]()
+            ],
+            "local-projects": [
+                "stale-p": ["id": "stale-p", "name": "Stale", "rootPaths": ["/fixture/stale-json"]]
+            ]
+        ], options: [.sortedKeys])
+        try! spillStaleJSON.write(to: spillJSONURL)
+        seedSQLiteGlobalState(
+            at: spillSQLiteURL,
+            userVersion: 1,
+            localProjectsJSON: #"{"p1":{"id":"p1","name":"Before","rootPaths":["/fixture/before"]}}"#
+        )
+
+        let pyScript = """
+        import sqlite3, sys
+        db_path = sys.argv[1]
+        conn = sqlite3.connect(db_path, isolation_level=None, timeout=10.0)
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute("PRAGMA cache_size = 2")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.execute("UPDATE settings SET value = ? WHERE scope = 'global' AND key = 'local-projects'", ('{"p1":{"id":"p1","name":"Uncomm","rootPaths":["/fixture/uncomm"]}}',))
+        for i in range(64):
+            conn.execute("INSERT INTO settings VALUES ('spill', ?, ?)", (f'k{i}', 'x' * 4096))
+        sys.stdout.write("LOCKED\\n")
+        sys.stdout.flush()
+        for line in sys.stdin:
+            if line.strip() == "ROLLBACK":
+                conn.execute("ROLLBACK")
+                conn.close()
+                sys.stdout.write("ROLLED_BACK\\n")
+                sys.stdout.flush()
+                break
+        """
+        let pyProcess = Process()
+        pyProcess.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        pyProcess.arguments = ["-c", pyScript, spillSQLiteURL.path]
+        let pyIn = Pipe()
+        let pyOut = Pipe()
+        pyProcess.standardInput = pyIn
+        pyProcess.standardOutput = pyOut
+        pyProcess.standardError = FileHandle.nullDevice
+        try! pyProcess.run()
+        defer {
+            if pyProcess.isRunning { pyProcess.terminate() }
+            pyProcess.waitUntilExit()
+        }
+        func readLineFromPipe(_ handle: FileHandle) -> String {
+            var buffer = Data()
+            while true {
+                let chunk = handle.readData(ofLength: 1)
+                if chunk.isEmpty { break }
+                if chunk.first == 0x0A { break }
+                buffer.append(chunk)
+            }
+            return String(decoding: buffer, as: UTF8.self)
+        }
+        check(readLineFromPipe(pyOut.fileHandleForReading) == "LOCKED",
+              "Codex 26.1120 SQLite §6 #1: two-process rollback-journal writer acquired exclusive lock and spilled pages")
+
+        var spillTerminateCalled = false
+        var spillRelaunchCalled = false
+        let spillActiveWhileLocked = CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: spillDir.path)
+        let spillRootsWhileLocked = CodexGlobalStateSync.readWorkspaceRoots(codexDir: spillDir.path)
+        let spillSyncWhileLocked = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: spillDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        let spillReconcileWhileLocked = await CodexGlobalStateSync.reconcileRunningCodexDesktop(
+            codexDir: spillDir.path,
+            targetOwnerHash: expectedNewOwner,
+            syncOutcome: CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: false, projectCount: 1),
+            isCodexRunning: { true },
+            requestTerminate: {
+                spillTerminateCalled = true
+                return true
+            },
+            relaunchCodex: {
+                spillRelaunchCalled = true
+            }
+        )
+        check(!spillActiveWhileLocked
+                && spillRootsWhileLocked.isEmpty
+                && spillSyncWhileLocked == CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: true, projectCount: 0)
+                && (try? Data(contentsOf: spillJSONURL)) == spillStaleJSON
+                && !fm.fileExists(atPath: spillBakURL.path)
+                && !spillReconcileWhileLocked
+                && !spillTerminateCalled
+                && !spillRelaunchCalled,
+              "Codex 26.1120 SQLite §6 #1: locked rollback-journal DB with spilled cache never exposes uncommitted or stale JSON data")
+
+        pyIn.fileHandleForWriting.write(Data("ROLLBACK\n".utf8))
+        try? pyIn.fileHandleForWriting.close()
+        check(readLineFromPipe(pyOut.fileHandleForReading) == "ROLLED_BACK",
+              "Codex 26.1120 SQLite §6 #1: two-process rollback-journal writer rolled back cleanly")
+        pyProcess.waitUntilExit()
+        check(pyProcess.terminationStatus == 0
+                && CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: spillDir.path)
+                && Set(CodexGlobalStateSync.readWorkspaceRoots(codexDir: spillDir.path)) == Set(["/fixture/before"]),
+              "Codex 26.1120 SQLite §6 #1: committed value is visible again after writer rollback")
+
+        // Scenario 8 (Review §6 Finding 2): Positive user_version with missing settings table must fail closed (never treat as legacy JSON)
+        let missingSchemaDir = scopeHome.appendingPathComponent("codex-global-state-missing-schema", isDirectory: true)
+        try! fm.createDirectory(at: missingSchemaDir, withIntermediateDirectories: true)
+        let missingSchemaSQLiteURL = missingSchemaDir.appendingPathComponent(".codex-global-state.sqlite")
+        let missingSchemaJSONURL = missingSchemaDir.appendingPathComponent(".codex-global-state.json")
+        let missingSchemaBakURL = missingSchemaDir.appendingPathComponent(".codex-global-state.json.bak")
+        let sentinelBakBytes = Data("{\"sentinel\":\"existing-bak\"}\n".utf8)
+        try! spillStaleJSON.write(to: missingSchemaJSONURL)
+        try! sentinelBakBytes.write(to: missingSchemaBakURL)
+        seedSQLiteGlobalState(at: missingSchemaSQLiteURL, userVersion: 1, includeSettingsTable: false)
+
+        var missingSchemaTerminateCalled = false
+        var missingSchemaRelaunchCalled = false
+        let missingSchemaSync = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: missingSchemaDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        let missingSchemaReconcile = await CodexGlobalStateSync.reconcileRunningCodexDesktop(
+            codexDir: missingSchemaDir.path,
+            targetOwnerHash: expectedNewOwner,
+            syncOutcome: CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: false, projectCount: 1),
+            isCodexRunning: { true },
+            requestTerminate: {
+                missingSchemaTerminateCalled = true
+                return true
+            },
+            relaunchCodex: {
+                missingSchemaRelaunchCalled = true
+            }
+        )
+        check(!CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: missingSchemaDir.path)
+                && CodexGlobalStateSync.readWorkspaceRoots(codexDir: missingSchemaDir.path).isEmpty
+                && missingSchemaSync == CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: true, projectCount: 0)
+                && (try? Data(contentsOf: missingSchemaJSONURL)) == spillStaleJSON
+                && (try? Data(contentsOf: missingSchemaBakURL)) == sentinelBakBytes
+                && !missingSchemaReconcile
+                && !missingSchemaTerminateCalled
+                && !missingSchemaRelaunchCalled,
+              "Codex 26.1120 SQLite §6 #2: user_version=1 without settings fails closed without mutating JSON or existing backup")
+
+        try! fm.removeItem(at: missingSchemaBakURL)
+        _ = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: missingSchemaDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        check((try? Data(contentsOf: missingSchemaJSONURL)) == spillStaleJSON
+                && !fm.fileExists(atPath: missingSchemaBakURL.path),
+              "Codex 26.1120 SQLite §6 #2: user_version=1 without settings creates no .json.bak")
+
+        // Scenario 9 (Review §6 Finding 3): Unreadable SQLite must ignore stale JSON in readWorkspaceRoots and recover once readable
+        if Darwin.geteuid() != 0 {
+            let unreadableRootsDir = scopeHome.appendingPathComponent("codex-global-state-unreadable-roots", isDirectory: true)
+            try! fm.createDirectory(at: unreadableRootsDir, withIntermediateDirectories: true)
+            let unreadableSQLiteURL = unreadableRootsDir.appendingPathComponent(".codex-global-state.sqlite")
+            let unreadableJSONURL = unreadableRootsDir.appendingPathComponent(".codex-global-state.json")
+            try! spillStaleJSON.write(to: unreadableJSONURL)
+            seedSQLiteGlobalState(
+                at: unreadableSQLiteURL,
+                userVersion: 1,
+                localProjectsJSON: #"{"p1":{"id":"p1","name":"SQLiteOnly","rootPaths":["/tmp/sqlite-only-root"]}}"#
+            )
+            check(Darwin.chmod(unreadableSQLiteURL.path, 0o000) == 0, "chmod 000 unreadable SQLite for readWorkspaceRoots")
+            var restoredReadable = false
+            defer {
+                if !restoredReadable { _ = Darwin.chmod(unreadableSQLiteURL.path, 0o600) }
+            }
+            check(CodexGlobalStateSync.readWorkspaceRoots(codexDir: unreadableRootsDir.path).isEmpty,
+                  "Codex 26.1120 SQLite §6 #3: unreadable SQLite returns empty roots without falling back to stale JSON")
+            check(Darwin.chmod(unreadableSQLiteURL.path, 0o600) == 0, "restore 0600 readable SQLite")
+            restoredReadable = true
+            check(Set(CodexGlobalStateSync.readWorkspaceRoots(codexDir: unreadableRootsDir.path)) == Set(["/tmp/sqlite-only-root"]),
+                  "Codex 26.1120 SQLite §6 #3: readWorkspaceRoots recovers SQLite root when DB becomes readable again")
+        }
+
+        // Scenario 10 (Review §8 Finding 1): Intact SQLite symlink with inaccessible target directory or dangling target must fail closed as lockedOrUnreadable (never .absent -> legacy JSON)
+        if Darwin.geteuid() != 0 {
+            let symlinkCodexDir = scopeHome.appendingPathComponent("codex-global-state-symlink-codex", isDirectory: true)
+            let symlinkTargetDir = scopeHome.appendingPathComponent("codex-global-state-symlink-target", isDirectory: true)
+            try! fm.createDirectory(at: symlinkCodexDir, withIntermediateDirectories: true)
+            try! fm.createDirectory(at: symlinkTargetDir, withIntermediateDirectories: true)
+            let realSQLiteURL = symlinkTargetDir.appendingPathComponent("real.sqlite")
+            let symlinkSQLiteURL = symlinkCodexDir.appendingPathComponent(".codex-global-state.sqlite")
+            let symlinkJSONURL = symlinkCodexDir.appendingPathComponent(".codex-global-state.json")
+            let symlinkBakURL = symlinkCodexDir.appendingPathComponent(".codex-global-state.json.bak")
+            try! spillStaleJSON.write(to: symlinkJSONURL)
+            try! sentinelBakBytes.write(to: symlinkBakURL)
+            seedSQLiteGlobalState(
+                at: realSQLiteURL,
+                userVersion: 1,
+                localProjectsJSON: #"{"p1":{"id":"p1","name":"SymlinkSQLite","rootPaths":["/tmp/symlink-sqlite-root"]}}"#
+            )
+            try! fm.createSymbolicLink(at: symlinkSQLiteURL, withDestinationURL: realSQLiteURL)
+
+            check(CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: symlinkCodexDir.path)
+                    && Set(CodexGlobalStateSync.readWorkspaceRoots(codexDir: symlinkCodexDir.path)) == Set(["/tmp/symlink-sqlite-root"]),
+                  "Codex 26.1120 SQLite §8: healthy SQLite symlink is active before target block")
+
+            check(Darwin.chmod(symlinkTargetDir.path, 0o000) == 0, "chmod 000 symlink target directory")
+            var restoredTargetDir = false
+            defer {
+                if !restoredTargetDir { _ = Darwin.chmod(symlinkTargetDir.path, 0o700) }
+            }
+
+            var blockedStat = stat()
+            let blockedStatRC = stat(symlinkSQLiteURL.path, &blockedStat)
+            let blockedErrno = Darwin.errno
+            check(blockedStatRC != 0 && blockedErrno == EACCES,
+                  "Codex 26.1120 SQLite §8: blocked symlink target reproduces EACCES on stat")
+
+            var symlinkTerminateCalled = false
+            var symlinkRelaunchCalled = false
+            let blockedSyncOutcome = CodexGlobalStateSync.syncWorkspaceProjects(
+                codexDir: symlinkCodexDir.path,
+                targetOwnerHash: expectedNewOwner,
+                additionalOwnerHashes: [expectedOldOwner],
+                transitionOwner: true
+            )
+            let blockedReconcileOutcome = await CodexGlobalStateSync.reconcileRunningCodexDesktop(
+                codexDir: symlinkCodexDir.path,
+                targetOwnerHash: expectedNewOwner,
+                syncOutcome: CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: false, projectCount: 1),
+                isCodexRunning: { true },
+                requestTerminate: {
+                    symlinkTerminateCalled = true
+                    return true
+                },
+                relaunchCodex: {
+                    symlinkRelaunchCalled = true
+                }
+            )
+            check(!CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: symlinkCodexDir.path)
+                    && CodexGlobalStateSync.readWorkspaceRoots(codexDir: symlinkCodexDir.path).isEmpty
+                    && blockedSyncOutcome == CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: true, projectCount: 0)
+                    && (try? Data(contentsOf: symlinkJSONURL)) == spillStaleJSON
+                    && (try? Data(contentsOf: symlinkBakURL)) == sentinelBakBytes
+                    && !blockedReconcileOutcome
+                    && !symlinkTerminateCalled
+                    && !symlinkRelaunchCalled,
+                  "Codex 26.1120 SQLite §8: EACCES on SQLite symlink target fails closed without mutating JSON/backup or invoking reconcile callbacks")
+
+            try! fm.removeItem(at: symlinkBakURL)
+            _ = CodexGlobalStateSync.syncWorkspaceProjects(
+                codexDir: symlinkCodexDir.path,
+                targetOwnerHash: expectedNewOwner,
+                additionalOwnerHashes: [expectedOldOwner],
+                transitionOwner: true
+            )
+            check((try? Data(contentsOf: symlinkJSONURL)) == spillStaleJSON
+                    && !fm.fileExists(atPath: symlinkBakURL.path),
+                  "Codex 26.1120 SQLite §8: EACCES on SQLite symlink target creates no .json.bak when absent")
+
+            check(Darwin.chmod(symlinkTargetDir.path, 0o700) == 0, "restore 0700 symlink target directory")
+            restoredTargetDir = true
+            check(CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: symlinkCodexDir.path)
+                    && Set(CodexGlobalStateSync.readWorkspaceRoots(codexDir: symlinkCodexDir.path)) == Set(["/tmp/symlink-sqlite-root"]),
+                  "Codex 26.1120 SQLite §8: SQLite symlink recovers once target directory permission is restored")
+        }
+
+        let danglingCodexDir = scopeHome.appendingPathComponent("codex-global-state-dangling-symlink", isDirectory: true)
+        try! fm.createDirectory(at: danglingCodexDir, withIntermediateDirectories: true)
+        let danglingSQLiteURL = danglingCodexDir.appendingPathComponent(".codex-global-state.sqlite")
+        let danglingJSONURL = danglingCodexDir.appendingPathComponent(".codex-global-state.json")
+        let danglingBakURL = danglingCodexDir.appendingPathComponent(".codex-global-state.json.bak")
+        try! spillStaleJSON.write(to: danglingJSONURL)
+        try! fm.createSymbolicLink(atPath: danglingSQLiteURL.path, withDestinationPath: "/nonexistent/unmounted-codex.sqlite")
+        var danglingTerminateCalled = false
+        var danglingRelaunchCalled = false
+        let danglingSyncOutcome = CodexGlobalStateSync.syncWorkspaceProjects(
+            codexDir: danglingCodexDir.path,
+            targetOwnerHash: expectedNewOwner,
+            additionalOwnerHashes: [expectedOldOwner],
+            transitionOwner: true
+        )
+        let danglingReconcileOutcome = await CodexGlobalStateSync.reconcileRunningCodexDesktop(
+            codexDir: danglingCodexDir.path,
+            targetOwnerHash: expectedNewOwner,
+            syncOutcome: CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: false, projectCount: 1),
+            isCodexRunning: { true },
+            requestTerminate: {
+                danglingTerminateCalled = true
+                return true
+            },
+            relaunchCodex: {
+                danglingRelaunchCalled = true
+            }
+        )
+        check(!CodexGlobalStateSync.isSQLiteGlobalStateActive(codexDir: danglingCodexDir.path)
+                && CodexGlobalStateSync.readWorkspaceRoots(codexDir: danglingCodexDir.path).isEmpty
+                && danglingSyncOutcome == CodexGlobalStateSync.SyncOutcome(wasTargetPreseeded: true, projectCount: 0)
+                && (try? Data(contentsOf: danglingJSONURL)) == spillStaleJSON
+                && !fm.fileExists(atPath: danglingBakURL.path)
+                && !danglingReconcileOutcome
+                && !danglingTerminateCalled
+                && !danglingRelaunchCalled,
+              "Codex 26.1120 SQLite §8: dangling SQLite symlink fails closed without falling back to legacy JSON")
+
         // [Restart UI Review P2] reconcileSameIdentityAuthData preserves newer same-identity live refresh token and rejects foreign-identity live credentials
         let reconcileDir = scopeHome.appendingPathComponent("codex-restart-reconcile", isDirectory: true)
         try! fm.createDirectory(at: reconcileDir, withIntermediateDirectories: true)

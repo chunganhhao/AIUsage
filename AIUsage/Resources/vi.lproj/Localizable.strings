@@ -1428,7 +1428,7 @@
 "Preparing secure localhost HTTPS…" = "Đang chuẩn bị HTTPS localhost an toàn…";
 "Preparing sign-in…" = "Đang chuẩn bị đăng nhập…";
 "Preparing the full-text index…" = "Đang chuẩn bị chỉ mục toàn văn…";
-"Preserves active & saved workspace roots in .codex-global-state.json and [projects] in config.toml across account switches and app restarts." = "Giữ nguyên thư mục không gian làm việc đang mở trong .codex-global-state.json và mục [projects] trong config.toml khi chuyển tài khoản hay khởi động lại app.";
+"Preserves workspace projects across .codex-global-state.sqlite / legacy .json and [projects] in config.toml across account switches and app restarts." = "Tương thích trạng thái .codex-global-state.sqlite / bản .json cũ và giữ nguyên mục [projects] trong config.toml khi chuyển tài khoản hay khởi động lại app.";
 "Press Return in the field to keep the name you entered." = "Nhấn Return trong ô nhập để giữ tên bạn đã điền.";
 "Preview" = "Xem trước";
 "Preview not available" = "Không thể xem trước";

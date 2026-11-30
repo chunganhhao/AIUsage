@@ -214,6 +214,150 @@ public enum CodexGlobalStateSync {
     private static let rendererStateKey = "electron-account-renderer-state-v1"
     private static let persistedAtomStateKey = "electron-persisted-atom-state"
     private static let unownedTopSnapshotKey = "__top_unowned__"
+    private static let legacyJSONFileName = ".codex-global-state.json"
+    private static let sqliteFileName = ".codex-global-state.sqlite"
+    private static let sqliteMagicHeader = Data("SQLite format 3\0".utf8)
+
+    private enum SQLiteGlobalStateProbe {
+        case absent
+        case uninitialized
+        case active(SessionSQLite)
+        case lockedOrUnreadable
+    }
+
+    private static func probeSQLiteGlobalState(codexDir: String) -> SQLiteGlobalStateProbe {
+        let sqlitePath = (codexDir as NSString).appendingPathComponent(sqliteFileName)
+        var entryStat = stat()
+        if lstat(sqlitePath, &entryStat) != 0 {
+            let err = errno
+            return (err == ENOENT || err == ENOTDIR) ? .absent : .lockedOrUnreadable
+        }
+        var targetStat = entryStat
+        if (entryStat.st_mode & S_IFMT) == S_IFLNK {
+            if stat(sqlitePath, &targetStat) != 0 {
+                return .lockedOrUnreadable
+            }
+        }
+        let targetType = targetStat.st_mode & S_IFMT
+        if targetType == S_IFDIR {
+            return .absent
+        }
+        guard targetType == S_IFREG else {
+            return .lockedOrUnreadable
+        }
+        // Never fall back to `immutable=1`: rollback-journal DBs can spill uncommitted pages before commit.
+        if let db = SessionSQLite(path: sqlitePath, strictNoImmutable: true) {
+            guard db.execute("BEGIN DEFERRED") else {
+                return .lockedOrUnreadable
+            }
+            var userVersion: Int64?
+            let versionOK = db.query("PRAGMA user_version") { row in
+                userVersion = row.int64("user_version")
+            }
+            var hasSettings = false
+            let schemaOK = versionOK && db.query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                [.text("settings")]
+            ) { _ in
+                hasSettings = true
+            }
+            _ = db.execute("ROLLBACK")
+            guard versionOK, schemaOK, let userVersion else {
+                return .lockedOrUnreadable
+            }
+            if userVersion > 0 {
+                return hasSettings ? .active(db) : .lockedOrUnreadable
+            }
+            return userVersion == 0 ? .uninitialized : .lockedOrUnreadable
+        }
+        if let handle = FileHandle(forReadingAtPath: sqlitePath) {
+            defer { try? handle.close() }
+            let prefix = handle.readData(ofLength: sqliteMagicHeader.count)
+            return prefix == sqliteMagicHeader ? .lockedOrUnreadable : .uninitialized
+        }
+        return .lockedOrUnreadable
+    }
+
+    /// Returns `true` when Codex Desktop `26.1120+` has an initialized `.codex-global-state.sqlite`.
+    public static func isSQLiteGlobalStateActive(codexDir: String, fm: FileManager = .default) -> Bool {
+        let sqlitePath = (codexDir as NSString).appendingPathComponent(sqliteFileName)
+        guard ![codexDir, sqlitePath].contains(where: { CodexCredentialPolicy.isLegacyCPAArchivePath($0) }) else {
+            return false
+        }
+        if case .active = probeSQLiteGlobalState(codexDir: codexDir) {
+            return true
+        }
+        return false
+    }
+
+    private static func readSQLiteLocalProjectCount(from db: SessionSQLite) -> Int {
+        var rawValue: String?
+        let ok = db.query("SELECT value FROM settings WHERE scope = 'global' AND key = 'local-projects' LIMIT 1") { row in
+            rawValue = row.string("value")
+        }
+        guard ok,
+              let rawValue,
+              let dict = (try? JSONSerialization.jsonObject(with: Data(rawValue.utf8))) as? [String: Any] else {
+            return 0
+        }
+        return dict.count
+    }
+
+    private static func appendRoots(fromLocalProjectsObject rawObject: Any?, to roots: inout [String]) {
+        guard let projects = rawObject as? [String: Any] else { return }
+        for rawProject in projects.values {
+            guard let project = rawProject as? [String: Any],
+                  let rootPaths = project["rootPaths"] as? [String] else { continue }
+            roots.append(contentsOf: rootPaths)
+        }
+    }
+
+    /// Reads workspace root paths from active `.codex-global-state.sqlite` or falls back to `.codex-global-state.json`
+    /// only when SQLite is genuinely absent or uninitialized (returns `[]` on `.lockedOrUnreadable`).
+    public static func readWorkspaceRoots(codexDir: String, fm: FileManager = .default) -> [String] {
+        let sqlitePath = (codexDir as NSString).appendingPathComponent(sqliteFileName)
+        let statePath = (codexDir as NSString).appendingPathComponent(legacyJSONFileName)
+        guard ![codexDir, sqlitePath, statePath].contains(where: { CodexCredentialPolicy.isLegacyCPAArchivePath($0) }) else {
+            return []
+        }
+        var roots: [String] = []
+        switch probeSQLiteGlobalState(codexDir: codexDir) {
+        case .active(let db):
+            let sql = """
+                SELECT key, value FROM settings
+                WHERE scope = 'global'
+                  AND (key = 'local-projects'
+                       OR key IN ('active-workspace-roots', 'saved-workspace-roots', 'electron-saved-workspace-roots')
+                       OR key LIKE 'electron-owner-value:active-workspace-roots:%'
+                       OR key LIKE 'electron-owner-value:electron-saved-workspace-roots:%')
+                """
+            let queryOK = db.query(sql) { row in
+                guard let key = row.string("key"),
+                      let value = row.string("value"),
+                      let parsed = try? JSONSerialization.jsonObject(with: Data(value.utf8)) else { return }
+                if key == "local-projects" {
+                    appendRoots(fromLocalProjectsObject: parsed, to: &roots)
+                } else if let array = parsed as? [String] {
+                    roots.append(contentsOf: array)
+                }
+            }
+            return queryOK ? roots : []
+        case .lockedOrUnreadable:
+            return []
+        case .absent, .uninitialized:
+            guard let stateData = fm.contents(atPath: statePath),
+                  let stateObj = (try? JSONSerialization.jsonObject(with: stateData)) as? [String: Any] else {
+                return []
+            }
+            appendRoots(fromLocalProjectsObject: stateObj["local-projects"], to: &roots)
+            for key in ["active-workspace-roots", "saved-workspace-roots", "electron-saved-workspace-roots"] {
+                if let list = stateObj[key] as? [String] {
+                    roots.append(contentsOf: list)
+                }
+            }
+            return roots
+        }
+    }
 
     private static let projectBackingKeys: [String] = [
         "chatGptBacking",
@@ -263,9 +407,15 @@ public enum CodexGlobalStateSync {
         }
     }
 
-    /// Merges local workspace projects and thread-project assignments across top-level
-    /// `~/.codex/.codex-global-state.json` and all `electron-account-renderer-state-v1.inactive`
-    /// account snapshots so switching Codex accounts never hides local projects in Codex Desktop.
+    /// Preserves local workspace projects across Codex account switches.
+    ///
+    /// On Codex Desktop `26.1120+` (when `.codex-global-state.sqlite` is active with
+    /// `PRAGMA user_version > 0` and table `settings`), Codex natively manages `local-projects`
+    /// in global scope and owner partitions in SQLite, so this returns a read-only count without
+    /// mutating `.sqlite` or legacy `.json` files. When SQLite is locked/unreadable, it fails safe
+    /// without touching legacy `.json`. On older Codex versions (`.absent` / `.uninitialized`),
+    /// it falls back to merging `~/.codex/.codex-global-state.json` and
+    /// `electron-account-renderer-state-v1.inactive` snapshots.
     ///
     /// - Parameters:
     ///   - codexDir: Path to `~/.codex`.
@@ -284,11 +434,21 @@ public enum CodexGlobalStateSync {
         transitionOwner: Bool = false
     ) -> SyncOutcome {
         let fm = FileManager.default
-        let statePath = (codexDir as NSString).appendingPathComponent(".codex-global-state.json")
+        let sqlitePath = (codexDir as NSString).appendingPathComponent(sqliteFileName)
+        let statePath = (codexDir as NSString).appendingPathComponent(legacyJSONFileName)
         let backupPath = statePath + ".bak"
 
-        guard ![codexDir, statePath, backupPath].contains(where: { CodexCredentialPolicy.isLegacyCPAArchivePath($0) }) else {
+        guard ![codexDir, sqlitePath, statePath, backupPath].contains(where: { CodexCredentialPolicy.isLegacyCPAArchivePath($0) }) else {
             return SyncOutcome(wasTargetPreseeded: true, projectCount: 0)
+        }
+
+        switch probeSQLiteGlobalState(codexDir: codexDir) {
+        case .active(let db):
+            return SyncOutcome(wasTargetPreseeded: true, projectCount: readSQLiteLocalProjectCount(from: db))
+        case .lockedOrUnreadable:
+            return SyncOutcome(wasTargetPreseeded: true, projectCount: 0)
+        case .absent, .uninitialized:
+            break
         }
 
         guard var state = loadStateObject(primaryPath: statePath, backupPath: backupPath, fm: fm) else {
@@ -605,8 +765,12 @@ public enum CodexGlobalStateSync {
         return SyncOutcome(wasTargetPreseeded: wasTargetPreseeded, projectCount: mergedBaseProjects.count)
     }
 
-    /// Reconciles `~/.codex/.codex-global-state.json` after `~/.codex/auth.json` has been updated.
-    /// If Codex Desktop (`com.openai.codex`) is running and wiped `local-projects` on an unseeded
+    /// Reconciles `~/.codex` global state after `~/.codex/auth.json` has been updated.
+    ///
+    /// On Codex Desktop `26.1120+` (when `.codex-global-state.sqlite` is active), this is a safe
+    /// no-op returning `true` without mutating legacy `.json` or terminating/relaunching Codex.
+    /// When SQLite is locked or unreadable, it fails closed (`false`). On legacy `.json` installs,
+    /// if Codex Desktop (`com.openai.codex`) is running and wiped `local-projects` on an unseeded
     /// account switch, terminates it and waits for verified process exit before writing the final
     /// owner transition and relaunching. Fails closed if termination is refused or times out.
     @discardableResult
@@ -626,7 +790,20 @@ public enum CodexGlobalStateSync {
             return false
         }
 
-        let statePath = (codexDir as NSString).appendingPathComponent(".codex-global-state.json")
+        let sqlitePath = (codexDir as NSString).appendingPathComponent(sqliteFileName)
+        guard ![codexDir, sqlitePath].contains(where: { CodexCredentialPolicy.isLegacyCPAArchivePath($0) }) else {
+            return false
+        }
+        switch probeSQLiteGlobalState(codexDir: codexDir) {
+        case .active:
+            return true
+        case .lockedOrUnreadable:
+            return false
+        case .absent, .uninitialized:
+            break
+        }
+
+        let statePath = (codexDir as NSString).appendingPathComponent(legacyJSONFileName)
         let topProjectsAfterSwitch: Int = {
             guard let data = FileManager.default.contents(atPath: statePath),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
