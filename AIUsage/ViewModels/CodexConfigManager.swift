@@ -417,7 +417,7 @@ final class CodexConfigManager {
         var body: [String] = []
         var seenTable = false
         var skipTableHeader: String? // 正在跳过的冲突表（直到下一个表头）
-        for line in clean.components(separatedBy: "\n") {
+        for line in tomlLogicalLines(clean) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") {
                 seenTable = true
@@ -483,7 +483,7 @@ final class CodexConfigManager {
         let ends: Set<String> = [Self.headerEnd, Self.baseEnd, Self.providerEnd]
         var result: [String] = []
         var skipping = false
-        for line in content.components(separatedBy: "\n") {
+        for line in tomlLogicalLines(content) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if begins.contains(trimmed) {
                 skipping = true
@@ -508,7 +508,7 @@ final class CodexConfigManager {
         var skippingLegacyTable = false
         let legacyHeader = "model_providers.\(CodexSessionProviderMigrator.legacyAIUsageProvider)"
 
-        for raw in content.components(separatedBy: "\n") {
+        for raw in tomlLogicalLines(content) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") {
                 inTopLevel = false
@@ -583,7 +583,7 @@ final class CodexConfigManager {
             currentBlock = []
         }
 
-        for raw in fragment.components(separatedBy: "\n") {
+        for raw in tomlLogicalLines(fragment) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") {
                 flush()
@@ -599,6 +599,56 @@ final class CodexConfigManager {
         }
         flush()
         return (top, tables)
+    }
+
+    private func tomlLogicalLines(_ content: String) -> [String] {
+        var lines: [String] = []
+        var pending: [String] = []
+        var multilineQuote: UInt8?
+        for line in content.components(separatedBy: "\n") {
+            let bytes = Array(line.utf8)
+            var inlineQuote: UInt8?
+            var index = 0
+            while index < bytes.count {
+                let byte = bytes[index]
+                let quote = multilineQuote ?? inlineQuote
+                if quote == 0x22, byte == 0x5C {
+                    index += 2
+                    continue
+                }
+                if quote == nil {
+                    if byte == 0x23 { break }
+                    if byte == 0x22 || byte == 0x27 {
+                        if index + 2 < bytes.count, bytes[index + 1] == byte, bytes[index + 2] == byte {
+                            multilineQuote = byte
+                            index += 3
+                            continue
+                        }
+                        inlineQuote = byte
+                    }
+                } else if byte == quote {
+                    if multilineQuote == nil {
+                        inlineQuote = nil
+                    } else if index + 2 < bytes.count, bytes[index + 1] == byte, bytes[index + 2] == byte {
+                        multilineQuote = nil
+                        repeat { index += 1 } while index < bytes.count && bytes[index] == byte
+                        continue
+                    }
+                }
+                index += 1
+            }
+            if multilineQuote != nil || !pending.isEmpty {
+                pending.append(line)
+                if multilineQuote == nil {
+                    lines.append(pending.joined(separator: "\n"))
+                    pending.removeAll()
+                }
+            } else {
+                lines.append(line)
+            }
+        }
+        if !pending.isEmpty { lines.append(pending.joined(separator: "\n")) }
+        return lines
     }
 
     /// 提取顶层 `key = value` 行的键名；非键值行（空行/注释/表头）返回 nil。
@@ -627,7 +677,7 @@ final class CodexConfigManager {
 
     /// 取一个表块文本里的首个表头（用于去重比对）。
     private func firstTableHeader(in block: String) -> String? {
-        for raw in block.components(separatedBy: "\n") {
+        for raw in tomlLogicalLines(block) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") { return normalizedTableHeader(trimmed) }
         }
@@ -657,7 +707,7 @@ final class CodexConfigManager {
         var providerBaseURLs: [String: String] = [:]
 
         var currentHeader: String?
-        for raw in toml.components(separatedBy: "\n") {
+        for raw in tomlLogicalLines(toml) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") {
                 currentHeader = normalizedTableHeader(trimmed)
@@ -704,7 +754,7 @@ final class CodexConfigManager {
         var result: [String] = []
         var currentHeader: String?
         var skippingTable = false
-        for raw in toml.components(separatedBy: "\n") {
+        for raw in tomlLogicalLines(toml) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") {
                 let header = normalizedTableHeader(trimmed)
@@ -1038,7 +1088,7 @@ final class CodexConfigManager {
             "model_providers.\(Self.providerId)",
         ]
 
-        for raw in content.components(separatedBy: "\n") {
+        for raw in tomlLogicalLines(content) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") {
                 reachedTable = true
