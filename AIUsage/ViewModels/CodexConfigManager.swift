@@ -483,7 +483,7 @@ final class CodexConfigManager {
         let ends: Set<String> = [Self.headerEnd, Self.baseEnd, Self.providerEnd]
         var result: [String] = []
         var skipping = false
-        for line in tomlLogicalLines(content) {
+        for line in content.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if begins.contains(trimmed) {
                 skipping = true

@@ -280,6 +280,16 @@ final class OpenCodeConfigManager {
             let fragment = manager.mergeBaseFragments(global: instructions, node: "")
             try expect(fragment.topLevel == [instructions], "Codex did not keep the complete multiline fragment value")
         }
+
+        let damagedManagedConfig = #"""
+        keep_before = true
+        \#(CodexConfigManager.baseBegin)
+        developer_instructions = """
+        \#(CodexConfigManager.baseEnd)
+        keep_after = true
+        """#
+        let stripped = manager.stripManagedBlocks(from: damagedManagedConfig)
+        try expect(stripped == "keep_before = true\nkeep_after = true", "Codex recovery removed user settings after a damaged managed block")
     }
 
     static func claude() throws {
