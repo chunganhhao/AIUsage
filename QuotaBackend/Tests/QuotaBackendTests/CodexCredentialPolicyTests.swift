@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import SQLite3
 import XCTest
 @testable import QuotaBackend
 
@@ -2740,5 +2742,289 @@ final class CodexCredentialPolicyTests: XCTestCase {
         XCTAssertEqual(id3.unpersistedStops.count, 1)
         XCTAssertEqual(id3.unpersistedStops.first?.consumedTokenFingerprint, fpC)
         XCTAssertTrue(id3.matchesExactBurned(accessDigest: chainA.accessTokenDigest, refreshDigest: chainA.refreshTokenDigest))
+    }
+
+    func testClearCodexDesktopSessionCookiesAndTightenPermissions() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("codex-cookie-policy-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let dotCodex = root.appendingPathComponent(".codex", isDirectory: true)
+        let defaultDir = root.appendingPathComponent("Library/Application Support/Codex/Default", isDirectory: true)
+        let browserDir = root.appendingPathComponent("Library/Application Support/Codex/codex-browser-app", isDirectory: true)
+        let nestedBrowserDir = root.appendingPathComponent("Library/Application Support/Codex/Default/Partitions/codex-browser-app", isDirectory: true)
+        let mcpSandboxDir = root.appendingPathComponent("Library/Application Support/Codex/Default/Partitions/codex-mcp-app-sandbox%3Ashared", isDirectory: true)
+        let archiveDir = root.appendingPathComponent("Library/Application Support/AIUsage/CLIProxyAPI/auth", isDirectory: true)
+        try fm.createDirectory(at: dotCodex, withIntermediateDirectories: true)
+        try fm.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: browserDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: nestedBrowserDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: mcpSandboxDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+
+        func execSQL(_ path: String, _ sql: String) throws {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+            defer { if let db { sqlite3_close(db) } }
+            XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        }
+        func count(_ path: String, whereClause: String) throws -> Int {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+            defer { if let db { sqlite3_close(db) } }
+            var stmt: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM cookies WHERE \(whereClause)", -1, &stmt, nil), SQLITE_OK)
+            defer { sqlite3_finalize(stmt) }
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+
+        let defaultDB = defaultDir.appendingPathComponent("Cookies").path
+        let browserDB = browserDir.appendingPathComponent("Cookies").path
+        let nestedBrowserDB = nestedBrowserDir.appendingPathComponent("Cookies").path
+        let mcpSandboxDB = mcpSandboxDir.appendingPathComponent("Cookies").path
+        let seedSQL = """
+            CREATE TABLE cookies(host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL);
+            INSERT INTO cookies(host_key, name, value) VALUES
+                ('.chatgpt.com', '_puid', 'old'),
+                ('.openai.com', '_cfuvid', 'old'),
+                ('github.com', '_gh_sess', 'keep');
+            """
+        try execSQL(defaultDB, seedSQL)
+        try execSQL(browserDB, seedSQL)
+        try execSQL(nestedBrowserDB, seedSQL)
+        try execSQL(mcpSandboxDB, seedSQL)
+
+        var busyConn: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(nestedBrowserDB, &busyConn, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(busyConn, "BEGIN IMMEDIATE; INSERT INTO cookies(host_key, name, value) VALUES ('lock.invalid', 'k', 'v');", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try CodexCredentialPolicy.clearCodexDesktopSessionCookies(forCodexDir: dotCodex.path, homeDirectory: root.path)) { error in
+            XCTAssertEqual((error as? ProviderError)?.code, "codex_cookie_cleanup_failed")
+        }
+        // Busy 3rd store must roll back stores #1 and #2 completely (zero partial deletions).
+        for db in [defaultDB, browserDB] {
+            XCTAssertEqual(try count(db, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'"), 2)
+        }
+        _ = sqlite3_exec(busyConn, "ROLLBACK", nil, nil, nil)
+        sqlite3_close(busyConn)
+
+        // Two-phase prepare + rollbackAndClose must leave all 3 stores untouched.
+        let preparedRollback = try CodexCredentialPolicy.prepareCodexDesktopSessionCookieCleanup(forCodexDir: dotCodex.path, homeDirectory: root.path)
+        preparedRollback.rollbackAndClose()
+        for db in [defaultDB, browserDB, nestedBrowserDB] {
+            XCTAssertEqual(try count(db, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'"), 2)
+        }
+
+        // Symlinked store must fail closed with codex_cookie_store_unsafe before touching other stores or symlink target.
+        let externalTargetDB = root.appendingPathComponent("external-target-cookies.sqlite").path
+        try execSQL(externalTargetDB, seedSQL)
+        let symRoot = root.appendingPathComponent("sym-home", isDirectory: true)
+        let symCodex = symRoot.appendingPathComponent(".codex", isDirectory: true)
+        let symDefaultDir = symRoot.appendingPathComponent("Library/Application Support/Codex/Default", isDirectory: true)
+        let symNestedDir = symRoot.appendingPathComponent("Library/Application Support/Codex/Default/Partitions/codex-browser-app", isDirectory: true)
+        try fm.createDirectory(at: symCodex, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symDefaultDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symNestedDir, withIntermediateDirectories: true)
+        let symDefaultDB = symDefaultDir.appendingPathComponent("Cookies").path
+        try execSQL(symDefaultDB, seedSQL)
+        try fm.createSymbolicLink(atPath: symNestedDir.appendingPathComponent("Cookies").path, withDestinationPath: externalTargetDB)
+        XCTAssertThrowsError(try CodexCredentialPolicy.clearCodexDesktopSessionCookies(forCodexDir: symCodex.path, homeDirectory: symRoot.path)) { error in
+            XCTAssertEqual((error as? ProviderError)?.code, "codex_cookie_store_unsafe")
+        }
+        XCTAssertEqual(try count(symDefaultDB, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'"), 2)
+        XCTAssertEqual(try count(externalTargetDB, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'"), 2)
+
+        let deleted = try CodexCredentialPolicy.clearCodexDesktopSessionCookies(forCodexDir: dotCodex.path, homeDirectory: root.path)
+        XCTAssertEqual(deleted, 6)
+        for db in [defaultDB, browserDB, nestedBrowserDB] {
+            XCTAssertEqual(try count(db, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'"), 0)
+            XCTAssertEqual(try count(db, whereClause: "host_key = 'github.com'"), 1)
+        }
+        XCTAssertEqual(try count(mcpSandboxDB, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'"), 2)
+        XCTAssertEqual(try CodexCredentialPolicy.clearCodexDesktopSessionCookies(forCodexDir: root.appendingPathComponent("other").path, homeDirectory: root.path), 0)
+
+        let authFile = root.appendingPathComponent("managed.json")
+        try Data("{}".utf8).write(to: authFile)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: authFile.path)
+        XCTAssertEqual(CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: authFile, homeDirectory: root.path), .tightened)
+        let mode = ((try fm.attributesOfItem(atPath: authFile.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        XCTAssertEqual(mode, 0o600)
+        XCTAssertEqual(CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: authFile, homeDirectory: root.path), .alreadyPrivate)
+
+        let immutableAuth = root.appendingPathComponent("immutable.json")
+        try Data("{}".utf8).write(to: immutableAuth)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: immutableAuth.path)
+        XCTAssertEqual(Darwin.chflags(immutableAuth.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = Darwin.chflags(immutableAuth.path, 0) }
+        XCTAssertEqual(CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: immutableAuth, homeDirectory: root.path), .failed(errno: EPERM))
+
+        let archiveFile = archiveDir.appendingPathComponent("archive.json")
+        try Data("{}".utf8).write(to: archiveFile)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: archiveFile.path)
+        XCTAssertEqual(CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: archiveFile, homeDirectory: root.path), .skipped)
+        let archiveMode = ((try fm.attributesOfItem(atPath: archiveFile.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        XCTAssertEqual(archiveMode, 0o644)
+
+        // Pending cookie cleanup marker & backup rollback helpers
+        XCTAssertFalse(try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: dotCodex.path, homeDirectory: root.path))
+        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, homeDirectory: root.path)
+        try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, homeDirectory: root.path, fm: fm)
+        XCTAssertTrue(try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: dotCodex.path, homeDirectory: root.path))
+        let pendingMarkerFile = dotCodex.appendingPathComponent(".aiusage-cookie-cleanup-pending")
+        XCTAssertEqual(Darwin.chflags(pendingMarkerFile.path, UInt32(UF_IMMUTABLE)), 0)
+        XCTAssertThrowsError(try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, homeDirectory: root.path)) { error in
+            XCTAssertEqual((error as? ProviderError)?.code, "codex_cookie_cleanup_incomplete")
+        }
+        XCTAssertTrue(fm.fileExists(atPath: pendingMarkerFile.path))
+        XCTAssertEqual(Darwin.chflags(pendingMarkerFile.path, 0), 0)
+        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, homeDirectory: root.path)
+        XCTAssertFalse(try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: dotCodex.path, homeDirectory: root.path))
+
+        let symMarker = dotCodex.appendingPathComponent(".aiusage-cookie-cleanup-pending")
+        try fm.createSymbolicLink(at: symMarker, withDestinationURL: authFile)
+        XCTAssertThrowsError(try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: dotCodex.path, homeDirectory: root.path)) { error in
+            XCTAssertEqual((error as? ProviderError)?.code, "codex_cookie_store_unsafe")
+        }
+        XCTAssertThrowsError(try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, homeDirectory: root.path)) { error in
+            XCTAssertEqual((error as? ProviderError)?.code, "codex_cookie_store_unsafe")
+        }
+        try? fm.removeItem(at: symMarker)
+
+        let rbLive = dotCodex.appendingPathComponent("auth.json")
+        let rbBak = dotCodex.appendingPathComponent("auth.json.bak")
+        let dataA = Data("{\"account\":\"A\"}".utf8)
+        let dataB = Data("{\"account\":\"B\"}".utf8)
+        let dataC = Data("{\"account\":\"C\"}".utf8)
+        try dataA.write(to: rbLive)
+        try dataC.write(to: rbBak)
+        let snapBak = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: rbBak.path, homeDirectory: root.path)
+        XCTAssertEqual(snapBak, dataC)
+        try dataB.write(to: rbLive)
+        try dataA.write(to: rbBak)
+        XCTAssertTrue(CodexCredentialPolicy.rollbackNativeAuthAndBackup(targetPath: rbLive.path, existingLiveData: dataA, existingBackupData: snapBak, fm: fm, homeDirectory: root.path))
+        XCTAssertEqual(try Data(contentsOf: rbLive), dataA)
+        XCTAssertEqual(try Data(contentsOf: rbBak), dataC)
+
+        // When backup was absent, rollback removes newly-created .bak; immutable .bak returns false.
+        try fm.removeItem(at: rbBak)
+        let snapNil = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: rbBak.path, homeDirectory: root.path)
+        XCTAssertNil(snapNil)
+        try dataB.write(to: rbLive)
+        try dataA.write(to: rbBak)
+        XCTAssertTrue(CodexCredentialPolicy.rollbackNativeAuthAndBackup(targetPath: rbLive.path, existingLiveData: dataA, existingBackupData: snapNil, fm: fm, homeDirectory: root.path))
+        XCTAssertFalse(fm.fileExists(atPath: rbBak.path))
+
+        try dataC.write(to: rbBak)
+        XCTAssertEqual(Darwin.chflags(rbBak.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = Darwin.chflags(rbBak.path, 0) }
+        XCTAssertFalse(CodexCredentialPolicy.rollbackNativeAuthAndBackup(targetPath: rbLive.path, existingLiveData: dataA, existingBackupData: dataA, fm: fm, homeDirectory: root.path))
+
+        // Proxy stash restoration: distinct stash D consumed during restore() is restored byte-for-byte; immutable stash returns false.
+        _ = Darwin.chflags(rbBak.path, 0)
+        let rbStash = dotCodex.appendingPathComponent("auth.json.aiusage.bak")
+        let dataD = Data("{\"account\":\"D\"}".utf8)
+        try dataA.write(to: rbLive)
+        try dataC.write(to: rbBak)
+        try dataD.write(to: rbStash)
+        let snapStash = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: rbStash.path, homeDirectory: root.path)
+        XCTAssertEqual(snapStash, dataD)
+        try dataD.write(to: rbLive)
+        try fm.removeItem(at: rbStash)
+        try dataB.write(to: rbLive)
+        try dataA.write(to: rbBak)
+        XCTAssertTrue(CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+            targetPath: rbLive.path,
+            existingLiveData: dataA,
+            existingBackupData: dataC,
+            proxyStashPath: rbStash.path,
+            existingProxyStashData: snapStash,
+            fm: fm,
+            homeDirectory: root.path
+        ))
+        XCTAssertEqual(try Data(contentsOf: rbLive), dataA)
+        XCTAssertEqual(try Data(contentsOf: rbBak), dataC)
+        XCTAssertEqual(try Data(contentsOf: rbStash), dataD)
+
+        XCTAssertEqual(Darwin.chflags(rbStash.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = Darwin.chflags(rbStash.path, 0) }
+        XCTAssertFalse(CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+            targetPath: rbLive.path,
+            existingLiveData: dataA,
+            existingBackupData: dataC,
+            proxyStashPath: rbStash.path,
+            existingProxyStashData: dataB,
+            fm: fm,
+            homeDirectory: root.path
+        ))
+        _ = Darwin.chflags(rbStash.path, 0)
+
+        // §15.2: flushLiveAuthToManagedCopies must ignore symlinked auth.json.aiusage.bak (zero managed writes, inode/mtime preserved)
+        // and adopt only from a regular non-archive stash.
+        let flushManaged = root.appendingPathComponent("managed-flush-a.json")
+        let flushTarget = root.appendingPathComponent("external-fresher-a.json")
+        let flushStash = dotCodex.appendingPathComponent("auth.json.aiusage.bak")
+        let flushNow = Int(Date().timeIntervalSince1970)
+        func flushJWT(user: String, account: String, iat: Int) throws -> String {
+            let hdr = Data("{\"alg\":\"none\",\"typ\":\"JWT\"}".utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            let pld = try JSONSerialization.data(withJSONObject: [
+                "https://api.openai.com/auth": ["chatgpt_user_id": user, "chatgpt_account_id": account],
+                "iat": iat,
+            ], options: [.sortedKeys]).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            return "\(hdr).\(pld).sig"
+        }
+        func flushNative(refresh: String, iat: Int) throws -> Data {
+            let token = try flushJWT(user: "user-flush", account: "acct-flush", iat: iat)
+            return try JSONSerialization.data(withJSONObject: [
+                "auth_mode": "chatgpt",
+                "last_refresh": iat > flushNow - 20 ? "2026-12-03T12:00:00Z" : "2026-12-03T10:00:00Z",
+                "tokens": ["access_token": token, "refresh_token": refresh, "id_token": token, "account_id": "acct-flush"],
+            ], options: [.sortedKeys])
+        }
+        let olderFlushA = try flushNative(refresh: "rt-flush-old", iat: flushNow - 120)
+        let fresherFlushA = try flushNative(refresh: "rt-flush-fresh", iat: flushNow - 5)
+        try olderFlushA.write(to: flushManaged)
+        try fresherFlushA.write(to: flushTarget)
+        try? fm.removeItem(at: flushStash)
+        try fm.createSymbolicLink(at: flushStash, withDestinationURL: flushTarget)
+        var beforeSt = stat()
+        XCTAssertEqual(Darwin.lstat(flushManaged.path, &beforeSt), 0)
+        let flushCred = AccountCredential(
+            id: "cred-flush-a",
+            providerId: "codex",
+            authMethod: .authFile,
+            credential: flushManaged.path,
+            metadata: ["accountId": "acct-flush", "workspaceUserId": "user-flush"]
+        )
+        let flushSymCount = CodexCredentialPolicy.flushLiveAuthToManagedCopies(
+            candidatePaths: [flushStash.path],
+            excludingIdentity: CodexAccountIdentity(accountId: "acct-other", userId: "user-other"),
+            loadCredentials: { [flushCred] },
+            fm: fm,
+            homeDirectory: root.path
+        )
+        XCTAssertEqual(flushSymCount, 0)
+        var afterSt = stat()
+        XCTAssertEqual(Darwin.lstat(flushManaged.path, &afterSt), 0)
+        XCTAssertEqual(afterSt.st_ino, beforeSt.st_ino)
+        XCTAssertEqual(afterSt.st_mtimespec.tv_sec, beforeSt.st_mtimespec.tv_sec)
+        XCTAssertEqual(afterSt.st_mtimespec.tv_nsec, beforeSt.st_mtimespec.tv_nsec)
+        XCTAssertEqual(try Data(contentsOf: flushManaged), olderFlushA)
+
+        try fm.removeItem(at: flushStash)
+        try fresherFlushA.write(to: flushStash)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: flushStash.path)
+        let flushRegCount = CodexCredentialPolicy.flushLiveAuthToManagedCopies(
+            candidatePaths: [flushStash.path],
+            excludingIdentity: CodexAccountIdentity(accountId: "acct-other", userId: "user-other"),
+            loadCredentials: { [flushCred] },
+            fm: fm,
+            homeDirectory: root.path
+        )
+        XCTAssertEqual(flushRegCount, 1)
+        let updatedFlushData = try Data(contentsOf: flushManaged)
+        XCTAssertTrue(String(data: updatedFlushData, encoding: .utf8)?.contains("rt-flush-fresh") == true)
     }
 }

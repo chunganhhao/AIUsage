@@ -1,6 +1,8 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os.log
+import SQLite3
 
 /// 一个用户在一个工作区中的订阅身份。名称、套餐和导入路径都不是原生身份。
 public struct CodexAccountIdentity: Equatable, Sendable {
@@ -933,6 +935,15 @@ public enum CodexGlobalStateSync {
 }
 
 public enum CodexCredentialPolicy {
+    private static let policyLog = Logger(subsystem: "com.aiusage.quotabackend", category: "CodexCredentialPolicy")
+
+    public enum PrivateAuthPermissionResult: Equatable, Sendable {
+        case alreadyPrivate
+        case tightened
+        case skipped
+        case failed(errno: Int32)
+    }
+
     public struct ReconciledAuthPayload: @unchecked Sendable {
         public let nativeData: Data
         public let nativeJSON: [String: Any]
@@ -1096,8 +1107,19 @@ public enum CodexCredentialPolicy {
         fm: FileManager = .default,
         homeDirectory: String? = nil
     ) -> Int {
-        let normalizedCandidates = candidatePaths.map {
-            URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath).standardizedFileURL.path
+        let normalizedCandidates = candidatePaths.compactMap { rawPath -> String? in
+            let expanded = NSString(string: rawPath).expandingTildeInPath
+            let normalized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            guard !normalized.isEmpty,
+                  !isLegacyCPAArchivePath(normalized, homeDirectory: homeDirectory) else {
+                return nil
+            }
+            var st = stat()
+            guard Darwin.lstat(normalized, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG else {
+                return nil
+            }
+            return normalized
         }
         let candidateSet = Set(normalizedCandidates)
         let hasOutgoingCandidate = normalizedCandidates.contains { path in
@@ -1650,6 +1672,484 @@ public enum CodexCredentialPolicy {
         published = true
     }
 
+    /// Tightens an already-opened regular file descriptor to mode 0600 if needed.
+    public static func tightenOpenRegularFilePermissions(fd: Int32) -> PrivateAuthPermissionResult {
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            return .failed(errno: errno)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return .skipped
+        }
+        guard (st.st_mode & 0o777) != 0o600 else {
+            return .alreadyPrivate
+        }
+        return Darwin.fchmod(fd, mode_t(0o600)) == 0 ? .tightened : .failed(errno: errno)
+    }
+
+    /// Tightens an existing non-archive regular credential file from broader umask modes (e.g. 0644) to 0600 without following symlinks.
+    @discardableResult
+    public static func tightenPrivateAuthFilePermissionsIfNeeded(
+        at url: URL,
+        homeDirectory: String? = nil
+    ) -> PrivateAuthPermissionResult {
+        let parentDir = url.deletingLastPathComponent()
+        guard !isLegacyCPAArchivePath(url.path, homeDirectory: homeDirectory),
+              !isLegacyCPAArchivePath(parentDir.path, homeDirectory: homeDirectory) else {
+            return .skipped
+        }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            let err = errno
+            if err == ELOOP || err == ENOENT || err == ENOTDIR {
+                return .skipped
+            }
+            return .failed(errno: err)
+        }
+        defer { _ = Darwin.close(fd) }
+        return tightenOpenRegularFilePermissions(fd: fd)
+    }
+
+    /// Two-phase handle holding staged `BEGIN EXCLUSIVE` cookie-delete transactions across Codex Desktop stores
+    /// so callers can acquire locks before writing `auth.json` and either commit together or roll back cleanly.
+    public final class PreparedCodexDesktopCookieCleanup {
+        private var staged: [(db: OpaquePointer, deleted: Int)]
+        private var closed = false
+
+        public var hasStagedStores: Bool { !staged.isEmpty }
+
+        fileprivate init(staged: [(db: OpaquePointer, deleted: Int)]) {
+            self.staged = staged
+        }
+
+        deinit {
+            rollbackAndClose()
+        }
+
+        public func rollbackAndClose() {
+            guard !closed else { return }
+            closed = true
+            for entry in staged {
+                _ = sqlite3_exec(entry.db, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(entry.db)
+            }
+            staged.removeAll()
+        }
+
+        @discardableResult
+        public func commit() throws -> Int {
+            guard !closed else { return 0 }
+            closed = true
+            var committedStores = 0
+            var totalDeleted = 0
+            for (index, entry) in staged.enumerated() {
+                guard sqlite3_exec(entry.db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+                    for remaining in staged[index...] {
+                        _ = sqlite3_exec(remaining.db, "ROLLBACK", nil, nil, nil)
+                        sqlite3_close(remaining.db)
+                    }
+                    staged.removeAll()
+                    if committedStores > 0 {
+                        throw ProviderError(
+                            "codex_cookie_cleanup_incomplete",
+                            "Could not finish clearing all Codex Desktop session cookies after updating credentials. Retry switching accounts before opening Codex."
+                        )
+                    }
+                    throw CodexCredentialPolicy.cookieCleanupRetryError()
+                }
+                sqlite3_close(entry.db)
+                committedStores += 1
+                totalDeleted += entry.deleted
+            }
+            staged.removeAll()
+            return totalDeleted
+        }
+    }
+
+    /// Preflights all three allowlisted Codex Desktop Chromium cookie stores (`Default`, `codex-browser-app`, and
+    /// `Default/Partitions/codex-browser-app`), rejecting present symlinked/archive/non-regular paths before opening any DB,
+    /// and acquires + stages `DELETE` transactions across all present non-empty stores without committing any yet.
+    public static func prepareCodexDesktopSessionCookieCleanup(
+        forCodexDir codexDir: String,
+        homeDirectory: String? = nil
+    ) throws -> PreparedCodexDesktopCookieCleanup {
+        let codexURL = URL(fileURLWithPath: codexDir).standardizedFileURL
+        guard codexURL.lastPathComponent == ".codex" else {
+            return PreparedCodexDesktopCookieCleanup(staged: [])
+        }
+        let derivedHome = codexURL.deletingLastPathComponent().path
+        let archiveHome = homeDirectory ?? derivedHome
+        let appSupportCodex = URL(fileURLWithPath: derivedHome, isDirectory: true)
+            .appendingPathComponent("Library/Application Support/Codex", isDirectory: true)
+
+        func cookieCleanupError() -> ProviderError { Self.cookieCleanupRetryError() }
+        func unsafeStoreError() -> ProviderError { Self.cookieStoreUnsafeError() }
+        enum PathStat {
+            case missing
+            case symlink
+            case directory
+            case regular(size: off_t)
+            case other
+        }
+        func inspectPath(_ path: String) throws -> PathStat {
+            var st = stat()
+            if Darwin.lstat(path, &st) != 0 {
+                let err = errno
+                if err == ENOENT || err == ENOTDIR {
+                    return .missing
+                }
+                throw cookieCleanupError()
+            }
+            switch st.st_mode & S_IFMT {
+            case S_IFLNK: return .symlink
+            case S_IFDIR: return .directory
+            case S_IFREG: return .regular(size: st.st_size)
+            default: return .other
+            }
+        }
+
+        guard !isLegacyCPAArchivePath(codexURL.path, homeDirectory: archiveHome) else {
+            throw unsafeStoreError()
+        }
+        switch try inspectPath(appSupportCodex.path) {
+        case .missing:
+            return PreparedCodexDesktopCookieCleanup(staged: [])
+        case .directory:
+            guard !isLegacyCPAArchivePath(appSupportCodex.path, homeDirectory: archiveHome) else {
+                throw unsafeStoreError()
+            }
+        case .symlink, .regular, .other:
+            throw unsafeStoreError()
+        }
+
+        let targetStoreSegments: [[String]] = [
+            ["Default"],
+            ["codex-browser-app"],
+            ["Default", "Partitions", "codex-browser-app"]
+        ]
+
+        // Phase 1: Preflight all allowlisted stores before opening or locking any database.
+        var candidateCookiePaths: [String] = []
+        for segments in targetStoreSegments {
+            var storeDir = appSupportCodex
+            var storeExists = true
+            for segment in segments {
+                storeDir = storeDir.appendingPathComponent(segment, isDirectory: true)
+                switch try inspectPath(storeDir.path) {
+                case .missing:
+                    storeExists = false
+                case .directory:
+                    guard !isLegacyCPAArchivePath(storeDir.path, homeDirectory: archiveHome) else {
+                        throw unsafeStoreError()
+                    }
+                case .symlink, .regular, .other:
+                    throw unsafeStoreError()
+                }
+                if !storeExists { break }
+            }
+            guard storeExists else { continue }
+
+            let cookiesPath = storeDir.appendingPathComponent("Cookies", isDirectory: false).path
+            var hasNonEmptyWal = false
+            for sidecar in ["\(cookiesPath)-wal", "\(cookiesPath)-shm", "\(cookiesPath)-journal"] {
+                switch try inspectPath(sidecar) {
+                case .missing:
+                    break
+                case .regular(let size):
+                    guard !isLegacyCPAArchivePath(sidecar, homeDirectory: archiveHome) else {
+                        throw unsafeStoreError()
+                    }
+                    if sidecar.hasSuffix("-wal"), size > 0 {
+                        hasNonEmptyWal = true
+                    }
+                case .symlink, .directory, .other:
+                    throw unsafeStoreError()
+                }
+            }
+
+            switch try inspectPath(cookiesPath) {
+            case .missing:
+                continue
+            case .regular(let fileSize):
+                guard !isLegacyCPAArchivePath(cookiesPath, homeDirectory: archiveHome) else {
+                    throw unsafeStoreError()
+                }
+                guard fileSize > 0 || hasNonEmptyWal else { continue }
+                candidateCookiePaths.append(cookiesPath)
+            case .symlink, .directory, .other:
+                throw unsafeStoreError()
+            }
+        }
+
+        // Phase 2: Acquire write locks and stage deletes across all stores before committing any.
+        let deleteSQL = """
+            DELETE FROM cookies
+            WHERE LOWER(host_key) IN ('chatgpt.com', 'openai.com', 'chatgpt.site', 'chatgpt-team.site')
+               OR LOWER(host_key) LIKE '%.chatgpt.com'
+               OR LOWER(host_key) LIKE '%.openai.com'
+               OR LOWER(host_key) LIKE '%.chatgpt.site'
+               OR LOWER(host_key) LIKE '%.chatgpt-team.site'
+            """
+
+        var staged: [(db: OpaquePointer, deleted: Int)] = []
+        func rollbackStaged() {
+            for entry in staged {
+                _ = sqlite3_exec(entry.db, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(entry.db)
+            }
+            staged.removeAll()
+        }
+
+        for cookiesPath in candidateCookiePaths {
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(cookiesPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+                  let db else {
+                if let db { sqlite3_close(db) }
+                rollbackStaged()
+                throw cookieCleanupError()
+            }
+            sqlite3_busy_timeout(db, 1_000)
+
+            guard sqlite3_exec(db, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK else {
+                sqlite3_close(db)
+                rollbackStaged()
+                throw cookieCleanupError()
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(
+                db,
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cookies' LIMIT 1",
+                -1,
+                &stmt,
+                nil
+            ) == SQLITE_OK, let stmt else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(db)
+                rollbackStaged()
+                throw cookieCleanupError()
+            }
+            let tableCheckRC = sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+            if tableCheckRC == SQLITE_DONE {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(db)
+                continue
+            }
+            guard tableCheckRC == SQLITE_ROW else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(db)
+                rollbackStaged()
+                throw cookieCleanupError()
+            }
+            guard sqlite3_exec(db, deleteSQL, nil, nil, nil) == SQLITE_OK else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(db)
+                rollbackStaged()
+                throw cookieCleanupError()
+            }
+            staged.append((db: db, deleted: Int(sqlite3_changes(db))))
+        }
+
+        return PreparedCodexDesktopCookieCleanup(staged: staged)
+    }
+
+    /// Clears OpenAI/ChatGPT cookies from Codex Desktop's Chromium cookie stores
+    /// (`Default`, `codex-browser-app`, and `Default/Partitions/codex-browser-app`)
+    /// on account switch while preserving third-party cookies, unrelated partitions, symlinks, and legacy CPA archives.
+    /// Throws a sanitized retryable error if a present cookie store is unsafe, busy, or fails to commit.
+    @discardableResult
+    public static func clearCodexDesktopSessionCookies(
+        forCodexDir codexDir: String,
+        homeDirectory: String? = nil
+    ) throws -> Int {
+        let prepared = try prepareCodexDesktopSessionCookieCleanup(
+            forCodexDir: codexDir,
+            homeDirectory: homeDirectory
+        )
+        return try prepared.commit()
+    }
+
+    private static let codexCookieCleanupPendingFileName = ".aiusage-cookie-cleanup-pending"
+
+    private static func cookieStoreUnsafeError() -> ProviderError {
+        ProviderError(
+            "codex_cookie_store_unsafe",
+            "Could not safely clear Codex Desktop session cookies because a cookie store path is redirected or protected. Quit Codex and check its profile directory before retrying."
+        )
+    }
+
+    private static func cookieCleanupRetryError() -> ProviderError {
+        ProviderError(
+            "codex_cookie_cleanup_failed",
+            "Could not clear Codex Desktop session cookies because a cookie store is busy or unavailable. Quit Codex and try again."
+        )
+    }
+
+    private static func cookieCleanupFinalizeError() -> ProviderError {
+        ProviderError(
+            "codex_cookie_cleanup_incomplete",
+            "Could not finalize Codex Desktop session cookie cleanup state. Quit Codex and retry before opening Codex."
+        )
+    }
+
+    private static func pendingCookieCleanupMarkerPath(
+        forCodexDir codexDir: String,
+        homeDirectory: String?
+    ) throws -> String? {
+        let codexURL = URL(fileURLWithPath: codexDir).standardizedFileURL
+        guard codexURL.lastPathComponent == ".codex" else {
+            return nil
+        }
+        let archiveHome = homeDirectory ?? codexURL.deletingLastPathComponent().path
+        let markerPath = codexURL.appendingPathComponent(codexCookieCleanupPendingFileName, isDirectory: false).path
+        guard !isLegacyCPAArchivePath(codexURL.path, homeDirectory: archiveHome),
+              !isLegacyCPAArchivePath(markerPath, homeDirectory: archiveHome) else {
+            throw cookieStoreUnsafeError()
+        }
+        return markerPath
+    }
+
+    /// Returns whether a previous Codex account switch left desktop cookie cleanup incomplete for `codexDir`.
+    public static func hasPendingCodexDesktopCookieCleanup(
+        forCodexDir codexDir: String,
+        homeDirectory: String? = nil
+    ) throws -> Bool {
+        guard let markerPath = try pendingCookieCleanupMarkerPath(forCodexDir: codexDir, homeDirectory: homeDirectory) else {
+            return false
+        }
+        var st = stat()
+        guard Darwin.lstat(markerPath, &st) == 0 else {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return false
+            }
+            throw cookieCleanupRetryError()
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw cookieStoreUnsafeError()
+        }
+        return true
+    }
+
+    /// Persists a `0600` marker in `codexDir` before rotating credentials so retries cannot bypass unfinished cookie cleanup.
+    public static func markCodexDesktopCookieCleanupPending(
+        forCodexDir codexDir: String,
+        homeDirectory: String? = nil,
+        fm: FileManager = .default
+    ) throws {
+        guard let markerPath = try pendingCookieCleanupMarkerPath(forCodexDir: codexDir, homeDirectory: homeDirectory) else {
+            return
+        }
+        let codexURL = URL(fileURLWithPath: codexDir).standardizedFileURL
+        let archiveHome = homeDirectory ?? codexURL.deletingLastPathComponent().path
+        var st = stat()
+        if Darwin.lstat(markerPath, &st) == 0, (st.st_mode & S_IFMT) != S_IFREG {
+            throw cookieStoreUnsafeError()
+        }
+        try writePrivateAuthData(
+            Data("1\n".utf8),
+            to: URL(fileURLWithPath: markerPath),
+            fm: fm,
+            homeDirectory: archiveHome
+        )
+    }
+
+    /// Removes the pending cookie cleanup marker from `codexDir` if it is a regular non-archive file.
+    /// Already-absent markers succeed; non-regular/archive paths or unlink failures throw so callers do not advance.
+    public static func clearCodexDesktopCookieCleanupPending(
+        forCodexDir codexDir: String,
+        homeDirectory: String? = nil
+    ) throws {
+        guard let markerPath = try pendingCookieCleanupMarkerPath(forCodexDir: codexDir, homeDirectory: homeDirectory) else {
+            return
+        }
+        var st = stat()
+        guard Darwin.lstat(markerPath, &st) == 0 else {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return
+            }
+            policyLog.warning("Could not stat Codex cookie cleanup marker errno=\(err, privacy: .public)")
+            throw cookieCleanupFinalizeError()
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw cookieStoreUnsafeError()
+        }
+        if Darwin.unlink(markerPath) != 0 && errno != ENOENT {
+            let err = errno
+            policyLog.warning("Could not clear Codex cookie cleanup marker errno=\(err, privacy: .public)")
+            throw cookieCleanupFinalizeError()
+        }
+    }
+
+    /// Snapshots an existing regular non-archive `auth.json.bak` before backup rotation so a clean first-store failure restores it.
+    public static func snapshotCodexBackupForRollback(
+        at backupPath: String,
+        homeDirectory: String? = nil
+    ) throws -> Data? {
+        guard !isLegacyCPAArchivePath(backupPath, homeDirectory: homeDirectory) else {
+            throw cookieStoreUnsafeError()
+        }
+        var st = stat()
+        guard Darwin.lstat(backupPath, &st) == 0 else {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return nil
+            }
+            throw cookieCleanupRetryError()
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw cookieStoreUnsafeError()
+        }
+        return try Data(contentsOf: URL(fileURLWithPath: backupPath))
+    }
+
+    /// Restores `auth.json`, `auth.json.bak`, and (when supplied) the proxy stash file to their pre-attempt snapshots
+    /// (or removes newly created files) without ever copying `.bak` or the stash onto `auth.json`.
+    public static func rollbackNativeAuthAndBackup(
+        targetPath: String,
+        existingLiveData: Data?,
+        existingBackupData: Data?,
+        proxyStashPath: String? = nil,
+        existingProxyStashData: Data? = nil,
+        fm: FileManager = .default,
+        homeDirectory: String? = nil
+    ) -> Bool {
+        func restoreRegularFile(path: String, previousData: Data?) -> Bool {
+            guard !isLegacyCPAArchivePath(path, homeDirectory: homeDirectory) else {
+                return false
+            }
+            if let previousData {
+                var st = stat()
+                if Darwin.lstat(path, &st) == 0,
+                   (st.st_mode & S_IFMT) == S_IFREG,
+                   fm.contents(atPath: path) == previousData {
+                    return true
+                }
+                return (try? writePrivateAuthData(
+                    previousData,
+                    to: URL(fileURLWithPath: path),
+                    fm: fm,
+                    homeDirectory: homeDirectory
+                )) != nil
+            }
+            var st = stat()
+            if Darwin.lstat(path, &st) != 0 {
+                return errno == ENOENT || errno == ENOTDIR
+            }
+            guard (st.st_mode & S_IFMT) == S_IFREG else {
+                return false
+            }
+            return Darwin.unlink(path) == 0 || errno == ENOENT
+        }
+        let authRestored = restoreRegularFile(path: targetPath, previousData: existingLiveData)
+        let backupRestored = restoreRegularFile(path: "\(targetPath).bak", previousData: existingBackupData)
+        let stashRestored = proxyStashPath.map {
+            restoreRegularFile(path: $0, previousData: existingProxyStashData)
+        } ?? true
+        return authRestored && backupRestored && stashRestored
+    }
+
     /// Acquires the shared cross-process advisory flock used by Codex OAuth refresh and account switching.
     public static func withCodexAuthFileLock<T: Sendable>(
         paths: [String],
@@ -1683,6 +2183,9 @@ public enum CodexCredentialPolicy {
         let fd = open(lockBase + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw ProviderError("refresh_lock_failed", "Cannot open the Codex credential refresh lock.")
+        }
+        if case .failed(let err) = Self.tightenOpenRegularFilePermissions(fd: fd) {
+            Self.policyLog.warning("Could not tighten Codex refresh lock permissions errno=\(err, privacy: .public)")
         }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         do {

@@ -318,10 +318,14 @@ struct MenuBarView: View {
                 pendingRestartPrompt = nil
                 activationSuccess = ok
                 if ok {
-                    activationMessage = L(
+                    var successMessage = L(
                         "\(prompt.appDisplayName) restarted with \(prompt.accountLabel)",
                         "\(prompt.appDisplayName) 已使用 \(prompt.accountLabel) 重启"
                     )
+                    if let permissionDiagnostic = ProviderActivationManager.shared.lastCodexPermissionDiagnostic {
+                        successMessage += " (\(permissionDiagnostic))"
+                    }
+                    activationMessage = successMessage
                 } else {
                     activationMessage = restartFailure ?? L(
                         "Could not restart \(prompt.appDisplayName) automatically. Please reopen it manually.",

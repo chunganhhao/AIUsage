@@ -303,11 +303,46 @@ final class CodexConfigManager {
     func restore() throws {
         try validateManagedPathsNotInLegacyArchive()
         try migrateLegacySessionsIfNeeded()
+        let stashedAuthData: Data?
+        do {
+            stashedAuthData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: authBackupPath)
+        } catch let error as ProviderError {
+            throw error
+        } catch {
+            codexConfigLog.error("Failed to read stashed Codex auth.json: \(String(describing: error), privacy: .public)")
+            throw CodexConfigError.unreadableManagedFile((authBackupPath as NSString).lastPathComponent)
+        }
         let previousProxyAPIKey = lastProxyAPIKey
         let wasWatching = authDirWatch != nil
         let hadManagedConfig = isManaged
         let hadManagedBackup = hasBackup
         let knownProxyAPIKey = previousProxyAPIKey ?? CodexNoProxyFixer.managedAPIKeyIfPresent()
+        let wroteProxyIdentity = previousProxyAPIKey != nil
+            || hadManagedConfig
+            || hadManagedBackup
+            || knownProxyAPIKey != nil
+        let shouldRemoveProxyStub = (stashedAuthData == nil && wroteProxyIdentity)
+            ? try liveAuthIsProxyStub(knownProxyAPIKey: knownProxyAPIKey)
+            : false
+        let codexDir = (authPath as NSString).deletingLastPathComponent
+        let needsPendingMarker: Bool
+        if let data = stashedAuthData {
+            let currentData = fileManager.contents(atPath: authPath)
+            let currentIdentity = currentData
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                .map { CodexAccountIdentity(authJSON: $0) }
+            let stashedIdentity = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                .map { CodexAccountIdentity(authJSON: $0) }
+            let identityUnchanged = currentData == data || (
+                currentIdentity?.key != nil
+                && stashedIdentity?.key != nil
+                && CodexCredentialPolicy.identitiesMatchExactly(currentIdentity!, stashedIdentity!)
+            )
+            needsPendingMarker = !identityUnchanged
+        } else {
+            needsPendingMarker = shouldRemoveProxyStub
+        }
+
         stopAuthWatch()
         let snapshots: [ManagedFileSnapshot]
         do {
@@ -319,9 +354,19 @@ final class CodexConfigManager {
 
         isRestoringChatGPTAuth = true
         defer { isRestoringChatGPTAuth = false }
+        var didWriteNewPendingMarker = false
+        var mutatedPaths = Set<String>()
         do {
+            if needsPendingMarker {
+                let hadPending = try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)
+                if !hadPending {
+                    try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: fileManager)
+                    didWriteNewPendingMarker = true
+                }
+            }
             if hasBackup {
                 let restored = normalizeLegacyProviderReferences(in: try readUTF8File(at: backupPath))
+                mutatedPaths.insert(configPath)
                 try writeConfig(restored)
                 codexConfigLog.info("Codex config.toml restored from backup")
             } else if let current = try readConfigIfExists() {
@@ -333,9 +378,11 @@ final class CodexConfigManager {
                 if hasManagedArtifacts {
                     let stripped = normalizeLegacyProviderReferences(in: stripManagedBlocks(from: current))
                     if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        mutatedPaths.insert(configPath)
                         try removeFileIfExists(at: configPath)
                         codexConfigLog.info("Codex config.toml removed (was managed-only, no backup)")
                     } else if stripped != current {
+                        mutatedPaths.insert(configPath)
                         try writeConfig(stripped)
                         codexConfigLog.info("Codex config.toml managed blocks stripped (no backup)")
                     }
@@ -343,21 +390,28 @@ final class CodexConfigManager {
             }
 
             try restoreChatGPTAuthFiles(
-                knownProxyAPIKey: knownProxyAPIKey,
-                wroteProxyIdentity: previousProxyAPIKey != nil
-                    || hadManagedConfig
-                    || hadManagedBackup
-                    || knownProxyAPIKey != nil
+                stashedAuthData: stashedAuthData,
+                shouldRemoveProxyStub: shouldRemoveProxyStub,
+                mutatedPaths: &mutatedPaths
             )
+            if fileManager.fileExists(atPath: CodexNoProxyFixer.envFilePath) {
+                mutatedPaths.insert(CodexNoProxyFixer.envFilePath)
+            }
             try CodexNoProxyFixer.remove()
-            try removeFileIfExists(at: backupPath)
-            try removeFileIfExists(at: authBackupPath)
-            try removeFileIfExists(at: globalProxyModelCatalogPath)
+            for removablePath in [backupPath, authBackupPath, globalProxyModelCatalogPath] {
+                if fileManager.fileExists(atPath: removablePath) {
+                    mutatedPaths.insert(removablePath)
+                }
+                try removeFileIfExists(at: removablePath)
+            }
             lastProxyAPIKey = nil
         } catch {
             let operationError = error
             do {
-                try restoreManagedFiles(from: snapshots)
+                try restoreManagedFiles(from: snapshots, onlyPaths: mutatedPaths)
+                if didWriteNewPendingMarker {
+                    try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                }
             } catch {
                 codexConfigLog.error("Failed to roll back Codex restore: \(String(describing: error), privacy: .public)")
                 lastProxyAPIKey = previousProxyAPIKey
@@ -860,10 +914,15 @@ final class CodexConfigManager {
     }
 
     /// 把暂存的账号 auth.json 搬回；没有备份则只在本进程确实写过代理桩时清掉它。
-    private func restoreChatGPTAuthFiles(knownProxyAPIKey: String?, wroteProxyIdentity: Bool) throws {
-        if fileManager.fileExists(atPath: authBackupPath) {
+    /// pending cookie cleanup 标记已在 `restore()` 变更任何文件前预先持久化。
+    private func restoreChatGPTAuthFiles(
+        stashedAuthData: Data?,
+        shouldRemoveProxyStub: Bool,
+        mutatedPaths: inout Set<String>
+    ) throws {
+        if let data = stashedAuthData {
+            mutatedPaths.insert(authPath)
             do {
-                let data = try Data(contentsOf: URL(fileURLWithPath: authBackupPath))
                 try data.write(to: URL(fileURLWithPath: authPath), options: .atomic)
                 applyRestrictivePermissions(at: authPath)
                 codexConfigLog.info("Account auth.json restored from stash")
@@ -873,7 +932,8 @@ final class CodexConfigManager {
             }
             return
         }
-        if wroteProxyIdentity, try liveAuthIsProxyStub(knownProxyAPIKey: knownProxyAPIKey) {
+        if shouldRemoveProxyStub {
+            mutatedPaths.insert(authPath)
             try removeFileIfExists(at: authPath)
             codexConfigLog.info("Proxy auth.json stub removed (no account stash)")
         }
@@ -1177,9 +1237,22 @@ final class CodexConfigManager {
         }
     }
 
-    private func restoreManagedFiles(from snapshots: [ManagedFileSnapshot]) throws {
+    private func restoreManagedFiles(from snapshots: [ManagedFileSnapshot], onlyPaths: Set<String>? = nil) throws {
         for snapshot in snapshots {
+            if let onlyPaths, !onlyPaths.contains(snapshot.path) {
+                continue
+            }
             if let data = snapshot.data {
+                var st = stat()
+                if Darwin.lstat(snapshot.path, &st) == 0,
+                   (st.st_mode & S_IFMT) == S_IFREG,
+                   fileManager.contents(atPath: snapshot.path) == data {
+                    if let permissions = snapshot.permissions,
+                       Int(st.st_mode & 0o777) != permissions.intValue {
+                        try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: snapshot.path)
+                    }
+                    continue
+                }
                 let directory = (snapshot.path as NSString).deletingLastPathComponent
                 try fileManager.createDirectory(atPath: directory, withIntermediateDirectories: true)
                 try data.write(to: URL(fileURLWithPath: snapshot.path), options: .atomic)

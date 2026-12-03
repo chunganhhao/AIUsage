@@ -442,7 +442,11 @@ struct CodexLocalManagementView: View {
             let failed: Bool
             do {
                 try await activation.restartCodexApp(fallbackEntry: fallbackEntry)
-                message = L("Codex.app restarted with the active account.", "Codex.app 已使用当前激活账号重启。")
+                var successMessage = L("Codex.app restarted with the active account.", "Codex.app 已使用当前激活账号重启。")
+                if let permissionDiagnostic = activation.lastCodexPermissionDiagnostic {
+                    successMessage += " (\(permissionDiagnostic))"
+                }
+                message = successMessage
                 failed = false
             } catch {
                 message = error.localizedDescription

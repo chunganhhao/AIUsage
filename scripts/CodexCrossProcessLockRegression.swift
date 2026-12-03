@@ -585,6 +585,37 @@ with open(sys.argv[1] + '.lock', 'a') as lock:
         let leftoverTemps = ((try? FileManager.default.contentsOfDirectory(atPath: atomicDir.path)) ?? []).filter { $0.contains(".tmp.") }
         check(prePublishFailed && survivingPerms == 0o600 && survivingContents == updatedSecret && leftoverTemps.isEmpty,
               "pre-publish write failure must keep original 0600 file intact and unlink staging temp file")
+
+        // Pre-existing 0644 .lock file must be tightened to 0600 when acquired by withCodexAuthFileLock.
+        let lockPermsDir = root.appendingPathComponent("lock-perms", isDirectory: true)
+        let lockPermsAuth = lockPermsDir.appendingPathComponent("auth.json")
+        let lockPermsLock = lockPermsDir.appendingPathComponent("auth.json.lock")
+        try FileManager.default.createDirectory(at: lockPermsDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: lockPermsLock)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockPermsLock.path)
+        try await CodexCredentialPolicy.withCodexAuthFileLock(paths: [lockPermsAuth.path], homeDirectory: root.path) {
+            let mode = ((try FileManager.default.attributesOfItem(atPath: lockPermsLock.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+            check(mode == 0o600, "withCodexAuthFileLock must tighten pre-existing 0644 lock file to 0600 (got \(String(mode, radix: 8)))")
+        }
+        // Immutable 0644 .lock file fails closed at open(O_RDWR) and direct open-fd helper surfaces .failed(errno: EPERM) without masking errors.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockPermsLock.path)
+        check(Darwin.chflags(lockPermsLock.path, UInt32(UF_IMMUTABLE)) == 0, "must mark lock file immutable for permission failure test")
+        defer { _ = Darwin.chflags(lockPermsLock.path, 0) }
+        let immLockFD = Darwin.open(lockPermsLock.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        check(immLockFD >= 0, "must open immutable 0644 lock file read-only")
+        let lockTightenResult = CodexCredentialPolicy.tightenOpenRegularFilePermissions(fd: immLockFD)
+        _ = Darwin.close(immLockFD)
+        check(lockTightenResult == .failed(errno: EPERM), "tightenOpenRegularFilePermissions must report .failed(errno: EPERM) on immutable lock (got \(lockTightenResult))")
+        var immutableLockThrew = false
+        do {
+            try await CodexCredentialPolicy.withCodexAuthFileLock(paths: [lockPermsAuth.path], homeDirectory: root.path) {}
+        } catch let error as ProviderError {
+            immutableLockThrew = error.code == "refresh_lock_failed" && !error.message.contains("/")
+        }
+        let immutableLockMode = ((try FileManager.default.attributesOfItem(atPath: lockPermsLock.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        check(immutableLockThrew && immutableLockMode == 0o644,
+              "withCodexAuthFileLock must fail closed with redacted refresh_lock_failed on immutable 0644 lock file")
+        check(Darwin.chflags(lockPermsLock.path, 0) == 0, "must clear UF_IMMUTABLE on lock fixture")
         // Actual native+managed discovery must skip a duplicate BEFORE HTTP.
         StubURLProtocol.install(hosts: ["auth.openai.com", "chatgpt.com"])
         let usageURL = "https://chatgpt.com/backend-api/wham/usage"

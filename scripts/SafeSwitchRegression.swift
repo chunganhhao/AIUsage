@@ -57,9 +57,10 @@ enum Boundary {
     static var events: [String] = []
     static var confirm = false, refuseQuit = false, externalCLI = false, externalHub = false, keyring = false
     static var authPath = "", offMain = false
+    static var permissionDiagnostic: String? = nil
     static func reset(provider: String, running: Bool = true, confirm: Bool = false) {
         self.running = running ? [provider == "codex" ? "com.openai.codex" : "com.google.antigravity"] : []
-        events = []; self.confirm = confirm; refuseQuit = false; externalCLI = false; externalHub = false; keyring = false; offMain = false
+        events = []; self.confirm = confirm; refuseQuit = false; externalCLI = false; externalHub = false; keyring = false; offMain = false; permissionDiagnostic = nil
     }
 }
 enum FakeAGYSwitcher {
@@ -87,6 +88,7 @@ final class ProviderActivationManager: ObservableObject {
     var activationResult: ActivationResult?
     var confirmingSwitchProviderId: String?
     var isCodexRestarting = false, isAntigravityRestarting = false, isAntigravitySwitching = false
+    var lastCodexPermissionDiagnostic: String? = nil
     var antigravityDetectionTask: Task<Void, Never>?
     var antigravitySwitchGeneration: UInt64 = 0
     var lastActivatedAntigravityTarget: AntigravityAccountSwitcher.RestartTargetCandidate?
@@ -106,6 +108,7 @@ final class ProviderActivationManager: ObservableObject {
     func persistActiveIds() {}
     func activateCodexAccount(entry: ProviderAccountEntry) async throws {
         precondition(!Boundary.running.contains("com.openai.codex")); Boundary.events.append("mutate")
+        lastCodexPermissionDiagnostic = Boundary.permissionDiagnostic
         activeProviderAccountIds["codex"] = entry.accountEmail
     }
     func isActiveAccount(_ entry: ProviderAccountEntry) -> Bool { activeProviderAccountIds[entry.providerId] != nil }
@@ -273,6 +276,31 @@ struct NativeToggleFixture: View {
         Boundary.reset(provider: "codex", running: false); Boundary.externalCLI = true
         let declinedCLI = try await manager.activateAccount(entry: .init(providerId: "codex"))
         check(!declinedCLI && Boundary.events == ["confirm"], "External daemon warning should precede writes")
+        // External CLI confirmation preserves permission diagnostic on success and resets it on clean follow-up switch.
+        Boundary.reset(provider: "codex", running: false, confirm: true)
+        Boundary.externalCLI = true
+        Boundary.permissionDiagnostic = "Could not tighten Codex managed auth permissions (errno 1)."
+        let externalCLIWithPermDiag = try await manager.activateAccount(entry: .init(providerId: "codex"))
+        if case .success(let msg) = manager.activationResult {
+            check(externalCLIWithPermDiag
+                  && msg.contains(ProviderActivationManager.externalCodexWarning)
+                  && msg.contains("errno 1"),
+                  "External CLI switch must preserve both external CLI warning and permission diagnostic")
+        } else {
+            fatalError("Expected .success activationResult on confirmed external CLI switch")
+        }
+        Boundary.reset(provider: "codex", running: false, confirm: true)
+        Boundary.externalCLI = true
+        Boundary.permissionDiagnostic = nil
+        let cleanFollowUpCLI = try await manager.activateAccount(entry: .init(providerId: "codex"))
+        if case .success(let cleanMsg) = manager.activationResult {
+            check(cleanFollowUpCLI
+                  && manager.lastCodexPermissionDiagnostic == nil
+                  && cleanMsg == ProviderActivationManager.externalCodexWarning,
+                  "Clean follow-up switch must reset stale permission diagnostic")
+        } else {
+            fatalError("Expected .success activationResult on clean follow-up switch")
+        }
         // Production Codex CLI ps parser ignores ChatGPT/Codex app helpers and custom .app paths, catching only external CLI binaries.
         let psCommSample = """
           58097 ChatGPT

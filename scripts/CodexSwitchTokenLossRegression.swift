@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -110,6 +111,7 @@ struct CodexSwitchTokenLossRegression {
         try await testSwitchAndRestartPreservesOutgoingTokens(root: root, fm: fm)
         try testEphemeralSourcePathAndReLoginPreservation(root: root, fm: fm)
         try await testProviderHealsAndRecoversWithoutSourcePath(root: root, fm: fm)
+        try await testDesktopCookieIsolationAndPermissionTightening(root: root, fm: fm)
 
         print("PASS: \(checks) switch/restart Codex token loss regression checks passed (production activation slices, store metadata, CodexProvider recovery)")
     }
@@ -773,5 +775,1128 @@ struct CodexSwitchTokenLossRegression {
             gotWorkspaceMismatch = (error.code == "workspace_mismatch")
         }
         check(gotWorkspaceMismatch, "Explicit foreign sourcePath without matching .codex fallback must still report workspace_mismatch")
+    }
+
+    /// 8a–8f: Identity-changing switch clears OpenAI/ChatGPT cookies across all three Desktop stores
+    /// (preserving 3rd-party cookies, unrelated partitions, symlinks, and archives), fails closed on SQLite errors,
+    /// tightens 0644 managed auth copies to 0600 (surfacing redacted permission diagnostics), and preserves cookies on B -> B.
+    @MainActor
+    static func testDesktopCookieIsolationAndPermissionTightening(root: URL, fm: FileManager) async throws {
+        func execSQL(_ dbPath: String, _ sql: String) {
+            var db: OpaquePointer?
+            check(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK && db != nil,
+                  "Test must open SQLite DB at \(dbPath)")
+            defer { if let db { sqlite3_close(db) } }
+            check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "SQL exec failed on \(dbPath): \(sql)")
+        }
+        func countCookies(_ dbPath: String, whereClause: String) -> Int {
+            var db: OpaquePointer?
+            check(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK && db != nil,
+                  "Test must open SQLite DB at \(dbPath)")
+            defer { if let db { sqlite3_close(db) } }
+            var stmt: OpaquePointer?
+            let q = "SELECT COUNT(*) FROM cookies WHERE \(whereClause)"
+            check(sqlite3_prepare_v2(db, q, -1, &stmt, nil) == SQLITE_OK && stmt != nil, "Prepare failed: \(q)")
+            defer { sqlite3_finalize(stmt) }
+            check(sqlite3_step(stmt) == SQLITE_ROW, "Step failed: \(q)")
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+        func seedCookies(_ dbPath: String) {
+            execSQL(dbPath, """
+                CREATE TABLE IF NOT EXISTS cookies(host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL);
+                DELETE FROM cookies;
+                INSERT INTO cookies(host_key, name, value) VALUES
+                    ('.chatgpt.com', '_puid', 'old-puid'),
+                    ('.chatgpt.com', 'oai-sc', 'old-sc'),
+                    ('.chatgpt.com', '_devicecheck', 'old-dc'),
+                    ('.openai.com', '_cfuvid', 'old-cfuvid'),
+                    ('chatgpt.com', '__cflb', 'old-cflb'),
+                    ('.chatgpt-team.site', 'session', 'old-team'),
+                    ('github.com', '_gh_sess', 'keep-me');
+                """)
+        }
+        func fileMode(_ url: URL) throws -> Int {
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            return ((attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        }
+
+        let cookieHome = root.appendingPathComponent("cookie-home", isDirectory: true)
+        let dotCodex = cookieHome.appendingPathComponent(".codex", isDirectory: true)
+        let managedDir = cookieHome.appendingPathComponent("AuthImports/codex", isDirectory: true)
+        let appSupportCodex = cookieHome.appendingPathComponent("Library/Application Support/Codex", isDirectory: true)
+        let defaultCookies = appSupportCodex.appendingPathComponent("Default/Cookies")
+        let browserCookies = appSupportCodex.appendingPathComponent("codex-browser-app/Cookies")
+        let nestedBrowserCookies = appSupportCodex.appendingPathComponent("Default/Partitions/codex-browser-app/Cookies")
+        let mcpSandboxCookies = appSupportCodex.appendingPathComponent("Default/Partitions/codex-mcp-app-sandbox%3Ashared/Cookies")
+        let archiveDir = cookieHome.appendingPathComponent("Library/Application Support/AIUsage/CLIProxyAPI/auth", isDirectory: true)
+        try fm.createDirectory(at: dotCodex, withIntermediateDirectories: true)
+        try fm.createDirectory(at: managedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: defaultCookies.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: browserCookies.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: nestedBrowserCookies.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: mcpSandboxCookies.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        seedCookies(mcpSandboxCookies.path)
+
+        let now = Int(Date().timeIntervalSince1970)
+        let iso: (Int) -> String = { SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: Double($0))) }
+        let payloadA = try authPayload(account: "acct-ck-A", user: "user-ck-A", email: "a-ck@example.invalid", refresh: "rt-ck-A", iat: now - 60, lastRefresh: iso(now - 60))
+        let payloadB = try authPayload(account: "acct-ck-B", user: "user-ck-B", email: "b-ck@example.invalid", refresh: "rt-ck-B", iat: now - 30, lastRefresh: iso(now - 30))
+        let managedB = managedDir.appendingPathComponent("b-0644.json")
+        let liveAuth = dotCodex.appendingPathComponent("auth.json")
+        try payloadA.data.write(to: liveAuth)
+        try payloadB.data.write(to: managedB)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: managedB.path)
+
+        let identityB = CodexAccountIdentity(accountId: "acct-ck-B", userId: "user-ck-B", email: "b-ck@example.invalid")
+        let harness = ActivationHarness()
+        AccountCredentialStore.shared.credentials = []
+        defer { AccountCredentialStore.shared.credentials = [] }
+
+        // 8a: Switch A -> B clears OpenAI/ChatGPT cookies across all three Desktop stores, preserves github.com + MCP sandbox, and tightens B to 0600.
+        try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0,
+                  "8a: \(label)/Cookies OpenAI/ChatGPT cookies must be cleared on A -> B switch")
+            check(countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                  "8a: \(label)/Cookies third-party cookies must be preserved")
+        }
+        check(countCookies(mcpSandboxCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6
+              && countCookies(mcpSandboxCookies.path, whereClause: "host_key = 'github.com'") == 1,
+              "8a: Unrelated MCP sandbox partition cookies must remain completely untouched")
+        try check(try fileMode(managedB) == 0o600 && harness.lastCodexPermissionDiagnostic == nil,
+                  "8a: Legacy 0644 managed auth file must be tightened to 0600 with nil permission diagnostic")
+
+        // 8b: Same-account B -> B restart via reapplySlice preserves OpenAI cookies across all three stores.
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+                  "8b: Same-account restart must preserve existing \(label) Codex Desktop cookies")
+        }
+
+        // 8c: Symlinked Cookies / nested partition / sidecars and legacy CPA archive paths must fail closed
+        // with codex_cookie_store_unsafe without touching external targets, archive files, or outgoing cookies.
+        let symlinkHome = root.appendingPathComponent("cookie-symlink-home", isDirectory: true)
+        let symDotCodex = symlinkHome.appendingPathComponent(".codex", isDirectory: true)
+        let symDefaultDir = symlinkHome.appendingPathComponent("Library/Application Support/Codex/Default", isDirectory: true)
+        let symBrowserDir = symlinkHome.appendingPathComponent("Library/Application Support/Codex/codex-browser-app", isDirectory: true)
+        let symNestedDir = symlinkHome.appendingPathComponent("Library/Application Support/Codex/Default/Partitions/codex-browser-app", isDirectory: true)
+        let symArchiveDir = symlinkHome.appendingPathComponent("Library/Application Support/AIUsage/CLIProxyAPI/auth", isDirectory: true)
+        try fm.createDirectory(at: symDotCodex, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symDefaultDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symBrowserDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symNestedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symArchiveDir, withIntermediateDirectories: true)
+
+        let externalCookies = root.appendingPathComponent("external-cookies.sqlite")
+        seedCookies(externalCookies.path)
+        let symCookies = symDefaultDir.appendingPathComponent("Cookies")
+        try fm.createSymbolicLink(at: symCookies, withDestinationURL: externalCookies)
+
+        let externalNestedCookies = root.appendingPathComponent("external-nested-cookies.sqlite")
+        seedCookies(externalNestedCookies.path)
+        let symNestedCookies = symNestedDir.appendingPathComponent("Cookies")
+        try fm.createSymbolicLink(at: symNestedCookies, withDestinationURL: externalNestedCookies)
+
+        let browserWalDB = symBrowserDir.appendingPathComponent("Cookies")
+        seedCookies(browserWalDB.path)
+        let browserWalBytesBefore = try Data(contentsOf: browserWalDB)
+        let archiveWalTarget = symArchiveDir.appendingPathComponent("wal-target")
+        let archiveWalBytes = Data("archive-wal".utf8)
+        try archiveWalBytes.write(to: archiveWalTarget)
+        try fm.createSymbolicLink(atPath: browserWalDB.path + "-wal", withDestinationPath: archiveWalTarget.path)
+
+        var directUnsafeCode: String?
+        do {
+            _ = try CodexCredentialPolicy.clearCodexDesktopSessionCookies(forCodexDir: symDotCodex.path, homeDirectory: symlinkHome.path)
+        } catch let error as ProviderError {
+            directUnsafeCode = error.code
+            check(!error.message.contains("/") && !error.message.contains("Cookies"),
+                  "8c: codex_cookie_store_unsafe error must stay redacted")
+        }
+        check(directUnsafeCode == "codex_cookie_store_unsafe",
+              "8c: Symlinked Cookies and archive-backed WAL sidecars must throw codex_cookie_store_unsafe (got \(String(describing: directUnsafeCode)))")
+        check(countCookies(externalCookies.path, whereClause: "host_key LIKE '%chatgpt%'") == 5
+              && countCookies(externalNestedCookies.path, whereClause: "host_key LIKE '%chatgpt%'") == 5,
+              "8c: External symlink target Cookies DBs (Default & nested partition) must remain untouched")
+        let walDBUnchanged = try Data(contentsOf: browserWalDB) == browserWalBytesBefore
+        let walTargetUnchanged = try Data(contentsOf: archiveWalTarget) == archiveWalBytes
+        check(walDBUnchanged && walTargetUnchanged,
+              "8c: Cookies DB with symlinked WAL sidecar and archive WAL target must remain byte-for-byte untouched")
+
+        // Activation-level refusal: valid Default/Cookies + symlinked nested partition must abort A -> B before any cookie or auth mutation.
+        let symLiveAuth = symDotCodex.appendingPathComponent("auth.json")
+        let symLiveBak = symDotCodex.appendingPathComponent("auth.json.bak")
+        try payloadA.data.write(to: symLiveAuth)
+        try? fm.removeItem(at: symLiveBak)
+        try? fm.removeItem(at: symCookies)
+        seedCookies(symCookies.path)
+        try? fm.removeItem(at: browserWalDB)
+        try? fm.removeItem(atPath: browserWalDB.path + "-wal")
+
+        var actSymlinkCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: symDotCodex.path)
+        } catch let error as ProviderError {
+            actSymlinkCode = error.code
+        }
+        try check(actSymlinkCode == "codex_cookie_store_unsafe"
+                  && refreshToken(at: symLiveAuth) == "rt-ck-A"
+                  && !fm.fileExists(atPath: symLiveBak.path)
+                  && countCookies(symCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6
+                  && countCookies(externalNestedCookies.path, whereClause: "host_key LIKE '%chatgpt%'") == 5,
+                  "8c: Activation with symlinked nested store must fail with codex_cookie_store_unsafe and keep Default outgoing cookies + auth.json + symlink target untouched")
+
+        // Activation-level archive-backed -wal sidecar refusal on top-level browser store keeps Default outgoing cookies + auth.json + archive target untouched.
+        try? fm.removeItem(at: symNestedCookies)
+        seedCookies(browserWalDB.path)
+        let browserWalBeforeAct = try Data(contentsOf: browserWalDB)
+        try fm.createSymbolicLink(atPath: browserWalDB.path + "-wal", withDestinationPath: archiveWalTarget.path)
+        var actSidecarCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: symDotCodex.path)
+        } catch let error as ProviderError {
+            actSidecarCode = error.code
+        }
+        try check(actSidecarCode == "codex_cookie_store_unsafe"
+                  && refreshToken(at: symLiveAuth) == "rt-ck-A"
+                  && !fm.fileExists(atPath: symLiveBak.path)
+                  && countCookies(symCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6
+                  && Data(contentsOf: browserWalDB) == browserWalBeforeAct
+                  && Data(contentsOf: archiveWalTarget) == archiveWalBytes,
+                  "8c: Activation with archive-backed -wal sidecar must fail with codex_cookie_store_unsafe and keep Default cookies + auth + archive WAL target untouched")
+
+        let archiveAuth = symArchiveDir.appendingPathComponent("legacy-archive.json")
+        try Data("{}".utf8).write(to: archiveAuth)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: archiveAuth.path)
+        let archivePermResult = CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: archiveAuth, homeDirectory: symlinkHome.path)
+        try check(archivePermResult == .skipped && fileMode(archiveAuth) == 0o644,
+                  "8c: Legacy CPA archive file must return .skipped and remain untouched (0644)")
+
+        let permTarget = root.appendingPathComponent("perm-symlink-target.json")
+        try Data("{}".utf8).write(to: permTarget)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: permTarget.path)
+        let permLink = root.appendingPathComponent("perm-symlink.json")
+        try fm.createSymbolicLink(at: permLink, withDestinationURL: permTarget)
+        let symlinkPermResult = CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: permLink, homeDirectory: symlinkHome.path)
+        try check(symlinkPermResult == .skipped && fileMode(permTarget) == 0o644,
+                  "8c: tightenPrivateAuthFilePermissionsIfNeeded must return .skipped and never follow symlinks")
+
+        // 8d: Non-.codex directory guard returns 0 immediately.
+        let customDir = cookieHome.appendingPathComponent("custom-codex-dir", isDirectory: true)
+        try fm.createDirectory(at: customDir, withIntermediateDirectories: true)
+        seedCookies(defaultCookies.path)
+        let nonDotCodexCleared = try CodexCredentialPolicy.clearCodexDesktopSessionCookies(forCodexDir: customDir.path, homeDirectory: cookieHome.path)
+        check(nonDotCodexCleared == 0 && countCookies(defaultCookies.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+              "8d: Non-.codex directory must not touch Desktop cookies")
+
+        // 8e-1: Busy last SQLite store fails closed before publishing auth.json AND rolls back earlier stores (zero outgoing cookies deleted), then retry succeeds.
+        let managedBusyA = managedDir.appendingPathComponent("a-busy.json")
+        let payloadAOld = try authPayload(account: "acct-ck-A", user: "user-ck-A", email: "a-ck@example.invalid", refresh: "rt-ck-A-old", iat: now - 120, lastRefresh: iso(now - 120))
+        let payloadAFresh = try authPayload(account: "acct-ck-A", user: "user-ck-A", email: "a-ck@example.invalid", refresh: "rt-ck-A-busy", iat: now - 10, lastRefresh: iso(now - 10))
+        try payloadAOld.data.write(to: managedBusyA)
+        try payloadAFresh.data.write(to: liveAuth)
+        let liveBak = dotCodex.appendingPathComponent("auth.json.bak")
+        try? fm.removeItem(at: liveBak)
+        AccountCredentialStore.shared.credentials = [
+            AccountCredential(
+                id: "cred-ck-A",
+                providerId: "codex",
+                accountLabel: "a-ck@example.invalid",
+                authMethod: .authFile,
+                credential: managedBusyA.path,
+                metadata: ["accountId": "acct-ck-A", "workspaceUserId": "user-ck-A", "accountEmail": "a-ck@example.invalid"]
+            )
+        ]
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+
+        var busyConn: OpaquePointer?
+        check(sqlite3_open_v2(nestedBrowserCookies.path, &busyConn, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK && busyConn != nil,
+              "8e: Must open writer connection for busy lock test")
+        check(sqlite3_exec(busyConn, "BEGIN IMMEDIATE; INSERT INTO cookies(host_key, name, value) VALUES ('lock.invalid', 'k', 'v');", nil, nil, nil) == SQLITE_OK,
+              "8e: Must acquire SQLite write transaction lock on nested store")
+
+        var busyThrewSanitized = false
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            busyThrewSanitized = error.code == "codex_cookie_cleanup_failed"
+                && !error.message.contains("/")
+                && !error.message.contains("Cookies")
+                && !error.message.contains("rt-ck")
+                && !error.message.contains("@example.invalid")
+        }
+        check(busyThrewSanitized, "8e: Busy last cookie DB must fail with sanitized codex_cookie_cleanup_failed error")
+        if case .failure(let msg) = harness.activationResult {
+            check(!msg.contains("/") && !msg.contains("Cookies"), "8e: activationResult failure must stay redacted")
+        } else {
+            check(false, "8e: activationResult must record .failure on busy cookie cleanup")
+        }
+        try check(try refreshToken(at: liveAuth) == "rt-ck-A-busy" && !fm.fileExists(atPath: liveBak.path),
+                  "8e: Busy cookie DB failure must NOT publish new auth.json or overwrite .bak")
+        try check(try refreshToken(at: managedBusyA) == "rt-ck-A-busy",
+                  "8e: Outgoing account A's rotated token must still be flushed before cookie cleanup fails")
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6
+                  && countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                  "8e: Busy last cookie store must roll back \(label) so ZERO outgoing cookies are deleted ([6, 6, 6])")
+        }
+
+        _ = sqlite3_exec(busyConn, "ROLLBACK", nil, nil, nil)
+        sqlite3_close(busyConn)
+        busyConn = nil
+        check(countCookies(nestedBrowserCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+              "8e: Nested store must still retain all 6 outgoing cookies after busy rollback")
+
+        // 8e-2: Failed auth backup (immutable auth.json.bak) must roll back ALL staged cookie deletions, leaving A's auth, .bak, and all 3 cookie stores unchanged, then retry succeeds.
+        try Data("{\"foreign\":\"preserved\"}".utf8).write(to: liveBak)
+        let bakBytesBefore = try Data(contentsOf: liveBak)
+        check(Darwin.chflags(liveBak.path, UInt32(UF_IMMUTABLE)) == 0, "8e-2: Must mark auth.json.bak immutable")
+        defer { _ = Darwin.chflags(liveBak.path, 0) }
+
+        var backupFailThrew = false
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch {
+            backupFailThrew = true
+        }
+        try check(backupFailThrew
+                  && refreshToken(at: liveAuth) == "rt-ck-A-busy"
+                  && Data(contentsOf: liveBak) == bakBytesBefore,
+                  "8e-2: Failed backup write must keep outgoing auth.json and auth.json.bak bytes intact")
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6
+                  && countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                  "8e-2: Failed auth backup must roll back \(label) so ALL outgoing session cookies remain intact")
+        }
+
+        check(Darwin.chflags(liveBak.path, 0) == 0, "8e-2: Must clear UF_IMMUTABLE on auth.json.bak")
+        try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        try check(try refreshToken(at: liveAuth) == "rt-ck-B" && refreshToken(at: liveBak) == "rt-ck-A-busy",
+                  "8e-2: Retry after clearing immutable .bak must publish B and preserve A in .bak")
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                  && countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                  "8e: Retry after failure must clear \(label) targeted cookies and preserve github.com")
+        }
+
+        // Same-account B -> B restart must continue succeeding even while a cookie store is busy.
+        seedCookies(browserCookies.path)
+        var restartBusyConn: OpaquePointer?
+        check(sqlite3_open_v2(browserCookies.path, &restartBusyConn, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK && restartBusyConn != nil,
+              "8e: Must open writer connection for same-account restart check")
+        check(sqlite3_exec(restartBusyConn, "BEGIN IMMEDIATE; INSERT INTO cookies(host_key, name, value) VALUES ('lock.invalid', 'k', 'v');", nil, nil, nil) == SQLITE_OK,
+              "8e: Must hold busy lock on browser store during B -> B restart")
+        defer {
+            if let restartBusyConn {
+                _ = sqlite3_exec(restartBusyConn, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(restartBusyConn)
+            }
+        }
+        try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        _ = sqlite3_exec(restartBusyConn, "ROLLBACK", nil, nil, nil)
+        sqlite3_close(restartBusyConn)
+        restartBusyConn = nil
+        check(countCookies(browserCookies.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+              "8e: Same-account B -> B restart must succeed and preserve cookies even if a cookie DB is busy")
+
+        // 8f: Deterministic fchmod failure on UF_IMMUTABLE readable 0644 credential surfaces redacted errno diagnostic without blocking switch.
+        let payloadC = try authPayload(account: "acct-ck-C", user: "user-ck-C", email: "c-ck@example.invalid", refresh: "rt-ck-C", iat: now - 5, lastRefresh: iso(now - 5))
+        let managedC = managedDir.appendingPathComponent("c-0644-immutable.json")
+        let identityC = CodexAccountIdentity(accountId: "acct-ck-C", userId: "user-ck-C", email: "c-ck@example.invalid")
+        try payloadC.data.write(to: managedC)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: managedC.path)
+        check(Darwin.chflags(managedC.path, UInt32(UF_IMMUTABLE)) == 0, "8f: Must set UF_IMMUTABLE on synthetic fixture")
+        defer { _ = Darwin.chflags(managedC.path, 0) }
+
+        let directImmResult = CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: managedC, homeDirectory: cookieHome.path)
+        try check(directImmResult == .failed(errno: EPERM) && fileMode(managedC) == 0o644,
+                  "8f: Immutable 0644 file must return .failed(errno: EPERM)")
+
+        try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedC, expectedIdentity: identityC), testCodexDir: dotCodex.path)
+        let diagActivate = harness.lastCodexPermissionDiagnostic ?? ""
+        try check(try refreshToken(at: liveAuth) == "rt-ck-C"
+                  && fileMode(managedC) == 0o644
+                  && diagActivate.contains("errno \(EPERM)")
+                  && !diagActivate.contains("/")
+                  && !diagActivate.contains("c-0644")
+                  && !diagActivate.contains("@example.invalid"),
+                  "8f: Switch with immutable managed auth must surface redacted errno diagnostic without leaking paths/tokens")
+
+        try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedC, expectedIdentity: identityC), testCodexDir: dotCodex.path)
+        let diagReapply = harness.lastCodexPermissionDiagnostic ?? ""
+        try check(diagReapply.contains("errno \(EPERM)") && fileMode(managedC) == 0o644,
+                  "8f: Reapply with immutable managed auth must surface redacted errno diagnostic")
+
+        check(Darwin.chflags(managedC.path, 0) == 0, "8f: Must clear UF_IMMUTABLE")
+        try await harness.reapplySlice(selected: ActivationTarget(authFileURL: managedC, expectedIdentity: identityC), testCodexDir: dotCodex.path)
+        try check(try fileMode(managedC) == 0o600 && harness.lastCodexPermissionDiagnostic == nil,
+                  "8f: Once mutable again, reapply must tighten to 0600 and clear permission diagnostic")
+
+        // 8g: Pre-existing SQLite reader fails closed before writes; post-prepare late reader is blocked by BEGIN EXCLUSIVE.
+        let pendingMarker = dotCodex.appendingPathComponent(".aiusage-cookie-cleanup-pending")
+        try? fm.removeItem(at: pendingMarker)
+        try payloadA.data.write(to: liveAuth)
+        let foreignPayloadC = try authPayload(account: "acct-ck-C", user: "user-ck-C", email: "c-ck@example.invalid", refresh: "rt-ck-C-foreign", iat: now - 5, lastRefresh: iso(now - 5))
+        try foreignPayloadC.data.write(to: liveBak)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+
+        var preReaderConn: OpaquePointer?
+        check(sqlite3_open_v2(nestedBrowserCookies.path, &preReaderConn, SQLITE_OPEN_READONLY, nil) == SQLITE_OK && preReaderConn != nil,
+              "8g: Must open pre-existing SQLite reader connection")
+        var preReaderStmt: OpaquePointer?
+        check(sqlite3_exec(preReaderConn, "BEGIN;", nil, nil, nil) == SQLITE_OK
+              && sqlite3_prepare_v2(preReaderConn, "SELECT COUNT(*) FROM cookies", -1, &preReaderStmt, nil) == SQLITE_OK
+              && sqlite3_step(preReaderStmt) == SQLITE_ROW,
+              "8g: Pre-existing reader must hold SHARED lock")
+        sqlite3_finalize(preReaderStmt)
+
+        var preReaderCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            preReaderCode = error.code
+        }
+        _ = sqlite3_exec(preReaderConn, "ROLLBACK", nil, nil, nil)
+        sqlite3_close(preReaderConn)
+        preReaderConn = nil
+        try check(preReaderCode == "codex_cookie_cleanup_failed"
+                  && Data(contentsOf: liveAuth) == payloadA.data
+                  && Data(contentsOf: liveBak) == foreignPayloadC.data
+                  && !fm.fileExists(atPath: pendingMarker.path),
+                  "8g: Pre-existing reader must fail closed before auth/backup mutation or pending marker")
+
+        var lateReaderWasBlocked = false
+        CodexConfigManager.shared.onRestore = {
+            var lateConn: OpaquePointer?
+            guard sqlite3_open_v2(nestedBrowserCookies.path, &lateConn, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                  let lateConn else {
+                lateReaderWasBlocked = true
+                return
+            }
+            defer { sqlite3_close(lateConn) }
+            sqlite3_busy_timeout(lateConn, 20)
+            var stmt: OpaquePointer?
+            let prepRC = sqlite3_prepare_v2(lateConn, "SELECT COUNT(*) FROM cookies", -1, &stmt, nil)
+            if prepRC != SQLITE_OK {
+                lateReaderWasBlocked = (prepRC == SQLITE_BUSY || prepRC == SQLITE_LOCKED)
+                return
+            }
+            defer { sqlite3_finalize(stmt) }
+            let stepRC = sqlite3_step(stmt)
+            lateReaderWasBlocked = (stepRC == SQLITE_BUSY || stepRC == SQLITE_LOCKED)
+        }
+        defer { CodexConfigManager.shared.onRestore = nil }
+        try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        CodexConfigManager.shared.onRestore = nil
+        try check(lateReaderWasBlocked
+                  && Data(contentsOf: liveAuth) == payloadB.data
+                  && countCookies(nestedBrowserCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                  && !fm.fileExists(atPath: pendingMarker.path),
+                  "8g: BEGIN EXCLUSIVE must block post-prepare late reader and commit switch cleanly")
+
+        // 8h (§9 P2): First-store post-prepare COMMIT failure restores BOTH auth.json and foreign auth.json.bak (or removes newly-created .bak).
+        let defaultJournal = defaultCookies.path + "-journal"
+        defer { _ = Darwin.chflags(defaultJournal, 0) }
+        try payloadA.data.write(to: liveAuth)
+        try foreignPayloadC.data.write(to: liveBak)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+
+        CodexConfigManager.shared.onRestore = {
+            check(fm.fileExists(atPath: defaultJournal), "8h-1: Default Cookies-journal must exist after staged DELETE")
+            check(Darwin.chflags(defaultJournal, UInt32(UF_IMMUTABLE)) == 0, "8h-1: Must mark Default Cookies-journal immutable")
+        }
+        var firstCommitCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            firstCommitCode = error.code
+        }
+        CodexConfigManager.shared.onRestore = nil
+        _ = Darwin.chflags(defaultJournal, 0)
+        try check(firstCommitCode == "codex_cookie_cleanup_failed"
+                  && Data(contentsOf: liveAuth) == payloadA.data
+                  && Data(contentsOf: liveBak) == foreignPayloadC.data
+                  && !fm.fileExists(atPath: pendingMarker.path),
+                  "8h-1: First-store commit failure must restore outgoing A auth AND foreign C auth.json.bak byte-for-byte")
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+                  "8h-1: First-store commit failure must keep \(label) outgoing cookies intact")
+        }
+
+        // 8h-2: Same first-store commit failure when auth.json.bak was previously absent removes the newly-created .bak.
+        try? fm.removeItem(at: liveBak)
+        CodexConfigManager.shared.onRestore = {
+            check(Darwin.chflags(defaultJournal, UInt32(UF_IMMUTABLE)) == 0, "8h-2: Must mark Default Cookies-journal immutable")
+        }
+        var absentBakCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            absentBakCode = error.code
+        }
+        CodexConfigManager.shared.onRestore = nil
+        _ = Darwin.chflags(defaultJournal, 0)
+        try check(absentBakCode == "codex_cookie_cleanup_failed"
+                  && Data(contentsOf: liveAuth) == payloadA.data
+                  && !fm.fileExists(atPath: liveBak.path)
+                  && !fm.fileExists(atPath: pendingMarker.path),
+                  "8h-2: First-store commit failure with no prior .bak must remove newly-created .bak and restore A")
+
+        // 8i (§9 P1): Last-store partial commit persists pending marker so fresh-instance same-target B retry (Switch & Restart) cleans all stores.
+        let nestedJournal = nestedBrowserCookies.path + "-journal"
+        defer { _ = Darwin.chflags(nestedJournal, 0) }
+        try payloadA.data.write(to: liveAuth)
+        try? fm.removeItem(at: liveBak)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+
+        CodexConfigManager.shared.onRestore = {
+            check(fm.fileExists(atPath: nestedJournal), "8i: Nested Cookies-journal must exist after staged DELETE")
+            check(Darwin.chflags(nestedJournal, UInt32(UF_IMMUTABLE)) == 0, "8i: Must mark nested Cookies-journal immutable")
+        }
+        var incompleteCode: String?
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            incompleteCode = error.code
+        }
+        CodexConfigManager.shared.onRestore = nil
+        _ = Darwin.chflags(nestedJournal, 0)
+        try check(incompleteCode == "codex_cookie_cleanup_incomplete"
+                  && Data(contentsOf: liveAuth) == payloadB.data
+                  && fm.fileExists(atPath: pendingMarker.path)
+                  && fileMode(pendingMarker) == 0o600
+                  && countCookies(defaultCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                  && countCookies(browserCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                  && countCookies(nestedBrowserCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+                  "8i: Partial commit failure must persist 0600 pending marker with [0, 0, 6] cookies and B in auth.json")
+
+        // Failed retry while nested store is busy must preserve the pending marker.
+        var retryBusyConn: OpaquePointer?
+        check(sqlite3_open_v2(nestedBrowserCookies.path, &retryBusyConn, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK && retryBusyConn != nil,
+              "8i: Must open writer on nested store for failed retry check")
+        check(sqlite3_exec(retryBusyConn, "BEGIN EXCLUSIVE; INSERT INTO cookies(host_key, name, value) VALUES ('lock.invalid', 'k', 'v');", nil, nil, nil) == SQLITE_OK,
+              "8i: Must hold exclusive lock on nested store")
+        var failedRetryCode: String?
+        do {
+            let freshFailHarness = ActivationHarness()
+            try await freshFailHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            failedRetryCode = error.code
+        }
+        _ = sqlite3_exec(retryBusyConn, "ROLLBACK", nil, nil, nil)
+        sqlite3_close(retryBusyConn)
+        check(failedRetryCode == "codex_cookie_cleanup_failed"
+              && fm.fileExists(atPath: pendingMarker.path)
+              && countCookies(nestedBrowserCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+              "8i: Busy retry must fail closed and retain pending cleanup marker")
+
+        // Fresh-instance same-target B retry via activateSlice must clean nested store and remove pending marker.
+        let freshSwitchRetryHarness = ActivationHarness()
+        try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                  && countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                  "8i: Fresh-instance switch retry of B must clear \(label) and preserve github.com")
+        }
+        check(!fm.fileExists(atPath: pendingMarker.path), "8i: Successful switch retry must remove pending cleanup marker")
+
+        // Repeat partial commit and verify fresh-instance reapplySlice (Restart Codex path) cleans all stores and clears marker.
+        try payloadA.data.write(to: liveAuth)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        CodexConfigManager.shared.onRestore = {
+            check(Darwin.chflags(nestedJournal, UInt32(UF_IMMUTABLE)) == 0, "8i-reapply: Must mark nested Cookies-journal immutable")
+        }
+        var incompleteForRestart = false
+        do {
+            try await harness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError where error.code == "codex_cookie_cleanup_incomplete" {
+            incompleteForRestart = true
+        }
+        CodexConfigManager.shared.onRestore = nil
+        _ = Darwin.chflags(nestedJournal, 0)
+        check(incompleteForRestart && fm.fileExists(atPath: pendingMarker.path),
+              "8i-reapply: Setup partial commit must persist pending marker")
+
+        let freshRestartRetryHarness = ActivationHarness()
+        try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        check(countCookies(nestedBrowserCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+              && countCookies(nestedBrowserCookies.path, whereClause: "host_key = 'github.com'") == 1
+              && !fm.fileExists(atPath: pendingMarker.path),
+              "8i-reapply: Fresh-instance Restart reapply of B must clean remaining cookies and clear pending marker")
+
+        // Ordinary B -> B restart without pending marker must still preserve cookies.
+        seedCookies(nestedBrowserCookies.path)
+        try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        check(countCookies(nestedBrowserCookies.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+              "8i-reapply: Ordinary same-account B -> B restart without pending marker must still preserve cookies")
+
+        // Symlinked pending marker must fail closed with codex_cookie_store_unsafe before touching auth.json or cookies.
+        let markerTarget = root.appendingPathComponent("marker-symlink-target")
+        try Data("1\n".utf8).write(to: markerTarget)
+        try fm.createSymbolicLink(at: pendingMarker, withDestinationURL: markerTarget)
+        var symMarkerCode: String?
+        do {
+            try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            symMarkerCode = error.code
+        }
+        try? fm.removeItem(at: pendingMarker)
+        check(symMarkerCode == "codex_cookie_store_unsafe"
+              && countCookies(nestedBrowserCookies.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+              "8i: Symlinked pending marker must fail closed with codex_cookie_store_unsafe")
+
+        // 8j (Gatekeeper P1): Production reapplyCodexAccountForRestart must still honor pending cleanup marker
+        // even when activeProviderAccountIds/lastActivatedCodexTarget are nil (!hasTarget) or selected == nil.
+        let targetlessHarness = ActivationHarness()
+        targetlessHarness.testCodexDir = dotCodex.path
+        targetlessHarness.activeProviderAccountIds = [:]
+        targetlessHarness.lastActivatedCodexTarget = nil
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, fm: fm)
+
+        // Busy store during targetless restart must throw codex_cookie_cleanup_failed and keep pending marker.
+        var targetlessBusyConn: OpaquePointer?
+        check(sqlite3_open_v2(nestedBrowserCookies.path, &targetlessBusyConn, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK && targetlessBusyConn != nil,
+              "8j: Must open writer on nested store for targetless restart busy check")
+        check(sqlite3_exec(targetlessBusyConn, "BEGIN EXCLUSIVE; INSERT INTO cookies(host_key, name, value) VALUES ('lock.invalid', 'k', 'v');", nil, nil, nil) == SQLITE_OK,
+              "8j: Must hold exclusive lock on nested store")
+        var targetlessBusyCode: String?
+        do {
+            try await targetlessHarness.reapplyCodexAccountForRestart(fallbackEntry: nil)
+        } catch let error as ProviderError {
+            targetlessBusyCode = error.code
+        }
+        _ = sqlite3_exec(targetlessBusyConn, "ROLLBACK", nil, nil, nil)
+        sqlite3_close(targetlessBusyConn)
+        check(targetlessBusyCode == "codex_cookie_cleanup_failed"
+              && fm.fileExists(atPath: pendingMarker.path)
+              && countCookies(nestedBrowserCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+              "8j: Targetless restart with busy store must fail closed and retain pending marker")
+
+        // Once unblocked, targetless restart must clear all 3 cookie stores and remove pending marker.
+        try await targetlessHarness.reapplyCodexAccountForRestart(fallbackEntry: nil)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                  && countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                  "8j: Targetless restart with pending marker must clear \(label) and preserve github.com")
+        }
+        check(!fm.fileExists(atPath: pendingMarker.path), "8j: Targetless restart must remove pending cleanup marker once clean")
+
+        // Without pending marker, targetless restart must be a no-op and preserve cookies.
+        seedCookies(nestedBrowserCookies.path)
+        try await targetlessHarness.reapplyCodexAccountForRestart(fallbackEntry: nil)
+        check(countCookies(nestedBrowserCookies.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+              "8j: Targetless restart without pending marker must preserve cookies")
+
+        // Case selected == nil (activeProviderAccountIds["codex"] != nil, lastActivatedCodexTarget == nil, fallbackEntry == nil)
+        let missingSelectedHarness = ActivationHarness()
+        missingSelectedHarness.testCodexDir = dotCodex.path
+        missingSelectedHarness.activeProviderAccountIds["codex"] = "acct-missing"
+        missingSelectedHarness.lastActivatedCodexTarget = nil
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, fm: fm)
+        try await missingSelectedHarness.reapplyCodexAccountForRestart(fallbackEntry: nil)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                  && countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                  "8j: Restart with selected == nil and pending marker must clear \(label) and preserve github.com")
+        }
+        check(!fm.fileExists(atPath: pendingMarker.path), "8j: Restart with selected == nil must remove pending cleanup marker once clean")
+
+        // 8k (§11 P1): Backup validation & pending-marker persistence occur BEFORE config restore and across proxy deactivation.
+        // 8k-1: Non-archive symlink at auth.json.bak must fail closed with codex_cookie_store_unsafe BEFORE restore() mutates auth.json.
+        let symlinkBakExternal = root.appendingPathComponent("external-bak-target.json")
+        try foreignPayloadC.data.write(to: symlinkBakExternal)
+        for isRestartSlice in [false, true] {
+            try? fm.removeItem(at: pendingMarker)
+            try? fm.removeItem(at: liveBak)
+            try payloadA.data.write(to: liveAuth)
+            try fm.createSymbolicLink(at: liveBak, withDestinationURL: symlinkBakExternal)
+            seedCookies(defaultCookies.path)
+            seedCookies(browserCookies.path)
+            seedCookies(nestedBrowserCookies.path)
+            CodexConfigManager.shared.restoreCount = 0
+            CodexConfigManager.shared.onRestore = {
+                try payloadB.data.write(to: liveAuth)
+            }
+            var bakSymCode: String?
+            do {
+                if isRestartSlice {
+                    try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                } else {
+                    try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                }
+            } catch let error as ProviderError {
+                bakSymCode = error.code
+            }
+            CodexConfigManager.shared.onRestore = nil
+            try check(bakSymCode == "codex_cookie_store_unsafe"
+                      && CodexConfigManager.shared.restoreCount == 0
+                      && Data(contentsOf: liveAuth) == payloadA.data
+                      && Data(contentsOf: symlinkBakExternal) == foreignPayloadC.data
+                      && !fm.fileExists(atPath: pendingMarker.path),
+                      "8k-1 (\(isRestartSlice ? "Restart" : "Switch")): Symlink auth.json.bak must reject before config restore or marker write")
+            for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+                check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+                      "8k-1: Symlink auth.json.bak rejection must preserve \(label) outgoing cookies")
+            }
+
+            // Removing rejected symlink and retrying B must clean all 3 stores; subsequent B -> B preserves B cookies.
+            try? fm.removeItem(at: liveBak)
+            if isRestartSlice {
+                try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            } else {
+                try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            }
+            for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+                check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0
+                      && countCookies(db.path, whereClause: "host_key = 'github.com'") == 1,
+                      "8k-1: Recovery retry B must clear \(label) and preserve github.com")
+            }
+            try check(Data(contentsOf: liveAuth) == payloadB.data && !fm.fileExists(atPath: pendingMarker.path),
+                  "8k-1: Recovery retry B must publish B and clear marker")
+
+            seedCookies(nestedBrowserCookies.path)
+            try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            check(countCookies(nestedBrowserCookies.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+                  "8k-1: Ordinary B -> B after recovery must preserve B cookies")
+        }
+
+        // 8k-2: If restore() publishes B and freezes auth.json (unrecoverable rollback), pending marker stays so B retry still cleans.
+        defer { _ = Darwin.chflags(liveAuth.path, 0) }
+        try? fm.removeItem(at: pendingMarker)
+        try? fm.removeItem(at: liveBak)
+        try payloadA.data.write(to: liveAuth)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        CodexConfigManager.shared.onRestore = {
+            try payloadB.data.write(to: liveAuth)
+            check(Darwin.chflags(liveAuth.path, UInt32(UF_IMMUTABLE)) == 0, "8k-2: Must mark restored auth.json immutable")
+        }
+        var unrecoverableCode: String?
+        do {
+            try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            unrecoverableCode = error.code
+        }
+        CodexConfigManager.shared.onRestore = nil
+        _ = Darwin.chflags(liveAuth.path, 0)
+        try check(unrecoverableCode == "codex_cookie_cleanup_incomplete"
+                  && Data(contentsOf: liveAuth) == payloadB.data
+                  && fm.fileExists(atPath: pendingMarker.path),
+                  "8k-2: Unrecoverable rollback after config restore must preserve pending marker with B active")
+        try await ActivationHarness().reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0,
+                  "8k-2: Fresh-instance B retry after restore+rollback failure must clean \(label)")
+        }
+        check(!fm.fileExists(atPath: pendingMarker.path), "8k-2: Fresh-instance B retry must remove pending marker")
+
+        // 8k-3: Proxy deactivation boundary calling restore() (stub/A -> stashed B) must persist marker if blocked, or clean if succeeding.
+        let proxyBoundaryHarness = ActivationHarness()
+        try? fm.removeItem(at: pendingMarker)
+        try? fm.removeItem(at: liveBak)
+        try Data("{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"sk-proxy\"}".utf8).write(to: liveAuth)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        proxyBoundaryHarness.deactivateCodexProxyBeforeSwitch = {
+            try? payloadB.data.write(to: liveAuth)
+        }
+        proxyBoundaryHarness.isCodexProxyBusy = { true }
+        var proxyDeactivateFailCode: String?
+        do {
+            try await proxyBoundaryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        } catch let error as ProviderError {
+            proxyDeactivateFailCode = error.code
+        }
+        proxyBoundaryHarness.deactivateCodexProxyBeforeSwitch = nil
+        proxyBoundaryHarness.isCodexProxyBusy = nil
+        try check(proxyDeactivateFailCode == "proxy_deactivation_failed"
+                  && Data(contentsOf: liveAuth) == payloadB.data
+                  && fm.fileExists(atPath: pendingMarker.path),
+                  "8k-3: Proxy deactivation changing auth.json before busy abort must persist pending marker")
+        try await ActivationHarness().activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0,
+                  "8k-3: Retry B after proxy-deactivation failure must clean \(label)")
+        }
+        check(!fm.fileExists(atPath: pendingMarker.path), "8k-3: Retry B must clear pending marker")
+
+        // Also when proxy deactivation restores B cleanly and proceeds, activateSlice itself cleans all 3 stores.
+        try Data("{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"sk-proxy\"}".utf8).write(to: liveAuth)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        proxyBoundaryHarness.deactivateCodexProxyBeforeSwitch = {
+            try? payloadB.data.write(to: liveAuth)
+        }
+        try await proxyBoundaryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        proxyBoundaryHarness.deactivateCodexProxyBeforeSwitch = nil
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 0,
+                  "8k-3: Clean proxy deactivation restoring B must still clean \(label) in activateSlice")
+        }
+        check(!fm.fileExists(atPath: pendingMarker.path), "8k-3: Clean proxy deactivation switch must remove pending marker")
+
+        // 8l (§11 P2): Failed auth.json publish (immutable auth.json) must preserve foreign .bak C or absent .bak across Switch & Restart.
+        for (isRestartSlice, hasForeignBak) in [(false, true), (false, false), (true, true), (true, false)] {
+            try? fm.removeItem(at: pendingMarker)
+            try payloadA.data.write(to: liveAuth)
+            if hasForeignBak {
+                try foreignPayloadC.data.write(to: liveBak)
+            } else {
+                try? fm.removeItem(at: liveBak)
+            }
+            seedCookies(defaultCookies.path)
+            seedCookies(browserCookies.path)
+            seedCookies(nestedBrowserCookies.path)
+            check(Darwin.chflags(liveAuth.path, UInt32(UF_IMMUTABLE)) == 0, "8l: Must mark auth.json immutable")
+            var publishErr: Error?
+            do {
+                if isRestartSlice {
+                    try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                } else {
+                    try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                }
+            } catch {
+                publishErr = error
+            }
+            _ = Darwin.chflags(liveAuth.path, 0)
+            check(publishErr != nil, "8l: Immutable auth.json publish must fail")
+            try check(Data(contentsOf: liveAuth) == payloadA.data && !fm.fileExists(atPath: pendingMarker.path),
+                      "8l: Failed auth publish must keep A in auth.json and remove newly created pending marker")
+            if hasForeignBak {
+                try check(Data(contentsOf: liveBak) == foreignPayloadC.data,
+                          "8l (\(isRestartSlice ? "Restart" : "Switch")): Failed auth publish must preserve foreign C in auth.json.bak")
+            } else {
+                check(!fm.fileExists(atPath: liveBak.path),
+                      "8l (\(isRestartSlice ? "Restart" : "Switch")): Failed auth publish with no prior .bak must not leave a newly created .bak")
+            }
+            for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+                check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+                      "8l: Failed auth publish must keep \(label) outgoing cookies intact")
+            }
+        }
+
+        // 8m (§11 P2): Failed pending-marker unlink must throw codex_cookie_cleanup_incomplete (Switch, Restart, and targetless Restart),
+        // never reporting success; once lifted and retried, a subsequent ordinary B -> B restart preserves new B cookies.
+        defer { _ = Darwin.chflags(pendingMarker.path, 0) }
+        for mode in ["switch", "restart", "targetless"] {
+            try? fm.removeItem(at: pendingMarker)
+            try? fm.removeItem(at: liveBak)
+            try payloadB.data.write(to: liveAuth)
+            try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, fm: fm)
+            check(Darwin.chflags(pendingMarker.path, UInt32(UF_IMMUTABLE)) == 0, "8m (\(mode)): Must mark pending marker immutable")
+            seedCookies(defaultCookies.path)
+            seedCookies(browserCookies.path)
+            seedCookies(nestedBrowserCookies.path)
+
+            var unlinkErrCode: String?
+            do {
+                switch mode {
+                case "switch":
+                    try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                case "restart":
+                    try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                default:
+                    try await targetlessHarness.reapplyCodexAccountForRestart(fallbackEntry: nil)
+                }
+            } catch let error as ProviderError {
+                unlinkErrCode = error.code
+            }
+            _ = Darwin.chflags(pendingMarker.path, 0)
+            check(unlinkErrCode == "codex_cookie_cleanup_incomplete" && fm.fileExists(atPath: pendingMarker.path),
+                  "8m (\(mode)): Failed marker unlink must throw codex_cookie_cleanup_incomplete and keep marker on disk (got \(String(describing: unlinkErrCode)))")
+
+            // Retry after filesystem condition lifts -> clears marker cleanly.
+            switch mode {
+            case "switch":
+                try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            case "restart":
+                try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            default:
+                try await targetlessHarness.reapplyCodexAccountForRestart(fallbackEntry: nil)
+            }
+            check(!fm.fileExists(atPath: pendingMarker.path), "8m (\(mode)): Retry after unfreezing marker must remove pending marker")
+
+            // New B session cookies established -> ordinary B -> B restart must preserve them.
+            seedCookies(defaultCookies.path)
+            seedCookies(browserCookies.path)
+            seedCookies(nestedBrowserCookies.path)
+            try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+                check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+                      "8m (\(mode)): Subsequent ordinary B -> B restart must preserve new B cookies in \(label)")
+            }
+        }
+
+        // 8n (§13.1 P1): Marker-write failure before deactivateProxy() must abort BEFORE calling deactivateProxy(),
+        // preserving old auth.json + recoverable auth.json.aiusage.bak; ordinary B -> B with proxy off preserves B cookies.
+        let liveStash = dotCodex.appendingPathComponent("auth.json.aiusage.bak")
+        let payloadD = try authPayload(account: "acct-ck-D", user: "user-ck-D", email: "d-ck@example.invalid", refresh: "rt-ck-D-stash", iat: now - 3, lastRefresh: iso(now - 3))
+        let proxyStubData = Data("{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"sk-proxy\"}".utf8)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dotCodex.path) }
+
+        for markerBlockMode in ["dir_proxy_active", "chmod_0500_stash"] {
+            try? fm.removeItem(at: pendingMarker)
+            try? fm.removeItem(at: liveBak)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dotCodex.path)
+            try proxyStubData.write(to: liveAuth)
+            try payloadD.data.write(to: liveStash)
+
+            let guardHarness = ActivationHarness()
+            var deactivateCalls = 0
+            guardHarness.deactivateCodexProxyBeforeSwitch = {
+                deactivateCalls += 1
+                try? payloadD.data.write(to: liveAuth)
+                try? fm.removeItem(at: liveStash)
+            }
+            if markerBlockMode == "dir_proxy_active" {
+                try fm.createDirectory(at: pendingMarker, withIntermediateDirectories: true)
+                guardHarness.isCodexProxyActive = { true }
+            } else {
+                try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dotCodex.path)
+            }
+
+            var preMarkErr: Error?
+            do {
+                try await guardHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            } catch {
+                preMarkErr = error
+            }
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dotCodex.path)
+            try? fm.removeItem(at: pendingMarker)
+            try check(preMarkErr != nil
+                      && deactivateCalls == 0
+                      && Data(contentsOf: liveAuth) == proxyStubData
+                      && Data(contentsOf: liveStash) == payloadD.data
+                      && !fm.fileExists(atPath: pendingMarker.path),
+                      "8n (\(markerBlockMode)): Marker pre-write failure must fail closed BEFORE deactivateProxy() and preserve auth + stash")
+        }
+
+        try? fm.removeItem(at: liveStash)
+        try? fm.removeItem(at: pendingMarker)
+        try payloadB.data.write(to: liveAuth)
+        seedCookies(defaultCookies.path)
+        seedCookies(browserCookies.path)
+        seedCookies(nestedBrowserCookies.path)
+        let noopHarness = ActivationHarness()
+        noopHarness.deactivateCodexProxyBeforeSwitch = { }
+        try await noopHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        try await noopHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+            check(countCookies(db.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+                  "8n: Ordinary B -> B Switch & Restart with proxy off must preserve B cookies in \(label)")
+        }
+        check(!fm.fileExists(atPath: pendingMarker.path), "8n: Ordinary B -> B Switch & Restart must not leave pending marker")
+
+        // 8o (§13.2 P2): Distinct stashed credential D in auth.json.aiusage.bak consumed by config restore
+        // must be restored byte-for-byte at 0600 on BOTH failed publication and first-store COMMIT failure (Switch & Restart),
+        // and B -> B with stale stash D must not leave a lingering pending marker after success or clean rollback.
+        for isRestartSlice in [false, true] {
+            for hasForeignBak in [true, false] {
+                var failureModes = ["restore_throws", "first_commit_immutable"]
+                if hasForeignBak {
+                    failureModes.append("publish_bak_immutable")
+                }
+                for failureMode in failureModes {
+                    try? fm.removeItem(at: pendingMarker)
+                    try payloadA.data.write(to: liveAuth)
+                    if hasForeignBak {
+                        try foreignPayloadC.data.write(to: liveBak)
+                    } else {
+                        try? fm.removeItem(at: liveBak)
+                    }
+                    try payloadD.data.write(to: liveStash)
+                    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: liveStash.path)
+                    seedCookies(defaultCookies.path)
+                    seedCookies(browserCookies.path)
+                    seedCookies(nestedBrowserCookies.path)
+
+                    CodexConfigManager.shared.onRestore = {
+                        // Simulate real restore() consuming distinct stash D into live auth.json.
+                        let stashBytes = try Data(contentsOf: liveStash)
+                        try stashBytes.write(to: liveAuth)
+                        try fm.removeItem(at: liveStash)
+                        switch failureMode {
+                        case "restore_throws":
+                            throw ProviderError("restore_failed", "Simulated config restore failure")
+                        case "publish_bak_immutable":
+                            check(Darwin.chflags(liveBak.path, UInt32(UF_IMMUTABLE)) == 0, "8o: Must mark auth.json.bak immutable")
+                        default:
+                            check(fm.fileExists(atPath: defaultJournal), "8o: Default Cookies-journal must exist")
+                            check(Darwin.chflags(defaultJournal, UInt32(UF_IMMUTABLE)) == 0, "8o: Must mark Default Cookies-journal immutable")
+                        }
+                    }
+
+                    var thrownErr: Error?
+                    do {
+                        if isRestartSlice {
+                            try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                        } else {
+                            try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                        }
+                    } catch {
+                        thrownErr = error
+                    }
+                    CodexConfigManager.shared.onRestore = nil
+                    _ = Darwin.chflags(liveBak.path, 0)
+                    _ = Darwin.chflags(defaultJournal, 0)
+
+                    check(thrownErr != nil, "8o (\(isRestartSlice ? "Restart" : "Switch")/\(failureMode)): Operation must fail")
+                    if failureMode == "first_commit_immutable" {
+                        check((thrownErr as? ProviderError)?.code == "codex_cookie_cleanup_failed",
+                              "8o: First-store commit failure must throw codex_cookie_cleanup_failed")
+                    }
+                    try check(Data(contentsOf: liveAuth) == payloadA.data
+                              && Data(contentsOf: liveStash) == payloadD.data
+                              && fileMode(liveStash) == 0o600
+                              && !fm.fileExists(atPath: pendingMarker.path),
+                              "8o (\(isRestartSlice ? "Restart" : "Switch")/\(failureMode)): Rollback must restore auth A, stash D at 0600, and clear marker")
+                    if hasForeignBak {
+                        try check(Data(contentsOf: liveBak) == foreignPayloadC.data,
+                                  "8o (\(isRestartSlice ? "Restart" : "Switch")/\(failureMode)): Foreign backup C must remain intact")
+                    } else {
+                        check(!fm.fileExists(atPath: liveBak.path),
+                              "8o (\(isRestartSlice ? "Restart" : "Switch")/\(failureMode)): Absent backup must stay absent")
+                    }
+                    for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+                        check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+                              "8o (\(failureMode)): Must preserve outgoing cookies in \(label)")
+                    }
+                }
+            }
+        }
+
+        // 8o-stale-stash: Same-account B -> B with stale distinct stash D must preserve B cookies & clear any transient marker.
+        for isRestartSlice in [false, true] {
+            try? fm.removeItem(at: pendingMarker)
+            try? fm.removeItem(at: liveBak)
+            try payloadB.data.write(to: liveAuth)
+            try payloadD.data.write(to: liveStash)
+            seedCookies(defaultCookies.path)
+            seedCookies(browserCookies.path)
+            seedCookies(nestedBrowserCookies.path)
+            CodexConfigManager.shared.onRestore = {
+                let stashBytes = try Data(contentsOf: liveStash)
+                try stashBytes.write(to: liveAuth)
+                try fm.removeItem(at: liveStash)
+                try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path, fm: fm)
+            }
+            if isRestartSlice {
+                try await freshRestartRetryHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            } else {
+                try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+            }
+            CodexConfigManager.shared.onRestore = nil
+            try check(Data(contentsOf: liveAuth) == payloadB.data && !fm.fileExists(atPath: pendingMarker.path),
+                      "8o-stale-stash (\(isRestartSlice ? "Restart" : "Switch")): Same-account B -> B must clear transient marker")
+            for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+                check(countCookies(db.path, whereClause: "host_key = '.chatgpt.com' AND name = '_puid'") == 1,
+                      "8o-stale-stash: Same-account B -> B must preserve B cookies in \(label)")
+            }
+        }
+
+        // 8p (§15.2 P2): Symlinked auth.json.aiusage.bak pointing to a fresher outgoing credential must fail closed
+        // BEFORE flushLiveAuthToManagedCopies can read/adopt it (leaving managed outgoing bytes, inode & mtime unchanged),
+        // while a regular 0600 auth.json.aiusage.bak participates in flushLiveAuthToManagedCopies.
+        let managedStashA = managedDir.appendingPathComponent("a-stash-flush.json")
+        let externalFresherStashA = root.appendingPathComponent("external-fresher-stash-a.json")
+        let olderStashA = try authPayload(account: "acct-ck-A", user: "user-ck-A", email: "a-ck@example.invalid", refresh: "rt-ck-A-stash-old", iat: now - 240, lastRefresh: iso(now - 240))
+        let fresherStashA = try authPayload(account: "acct-ck-A", user: "user-ck-A", email: "a-ck@example.invalid", refresh: "rt-ck-A-stash-fresh", iat: now - 2, lastRefresh: iso(now - 2))
+        try olderStashA.data.write(to: managedStashA)
+        try fresherStashA.data.write(to: externalFresherStashA)
+        AccountCredentialStore.shared.credentials = [
+            AccountCredential(
+                id: "cred-ck-stash-A",
+                providerId: "codex",
+                accountLabel: "a-ck@example.invalid",
+                authMethod: .authFile,
+                credential: managedStashA.path,
+                metadata: ["accountId": "acct-ck-A", "workspaceUserId": "user-ck-A", "accountEmail": "a-ck@example.invalid"]
+            )
+        ]
+
+        func statTuple(_ url: URL) -> (ino: UInt64, sec: Int, nsec: Int) {
+            var st = stat()
+            check(Darwin.lstat(url.path, &st) == 0, "8p: lstat \(url.path)")
+            return (st.st_ino, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec)
+        }
+
+        for mode in ["switch_with_proxy_hook", "switch_no_proxy_hook", "restart"] {
+            try? fm.removeItem(at: pendingMarker)
+            try? fm.removeItem(at: liveBak)
+            try? fm.removeItem(at: liveStash)
+            try payloadA.data.write(to: liveAuth)
+            try olderStashA.data.write(to: managedStashA)
+            try fm.createSymbolicLink(at: liveStash, withDestinationURL: externalFresherStashA)
+            seedCookies(defaultCookies.path)
+            seedCookies(browserCookies.path)
+            seedCookies(nestedBrowserCookies.path)
+
+            let managedBeforeStat = statTuple(managedStashA)
+            let symHarness = ActivationHarness()
+            var deactivateCalls = 0
+            if mode == "switch_with_proxy_hook" {
+                symHarness.deactivateCodexProxyBeforeSwitch = { deactivateCalls += 1 }
+            }
+            var symErrCode: String?
+            do {
+                if mode == "restart" {
+                    try await symHarness.reapplySlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                } else {
+                    try await symHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+                }
+            } catch let err as ProviderError {
+                symErrCode = err.code
+            }
+            let managedAfterStat = statTuple(managedStashA)
+            try check(symErrCode == "codex_cookie_store_unsafe"
+                      && deactivateCalls == 0
+                      && Data(contentsOf: managedStashA) == olderStashA.data
+                      && managedAfterStat == managedBeforeStat
+                      && !fm.fileExists(atPath: pendingMarker.path),
+                      "8p (\(mode)): Symlinked stash must reject with codex_cookie_store_unsafe and leave managed A bytes/inode/mtime untouched")
+            for (label, db) in [("Default", defaultCookies), ("codex-browser-app", browserCookies), ("Default/Partitions/codex-browser-app", nestedBrowserCookies)] {
+                check(countCookies(db.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 6,
+                      "8p (\(mode)): Symlinked stash rejection must preserve outgoing cookies in \(label)")
+            }
+        }
+
+        // Valid regular 0600 auth.json.aiusage.bak participates in flushLiveAuthToManagedCopies on A -> B switch.
+        try? fm.removeItem(at: liveStash)
+        try payloadA.data.write(to: liveAuth)
+        try olderStashA.data.write(to: managedStashA)
+        try fresherStashA.data.write(to: liveStash)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: liveStash.path)
+        try await freshSwitchRetryHarness.activateSlice(selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB), testCodexDir: dotCodex.path)
+        let flushedManagedText = try String(contentsOf: managedStashA, encoding: .utf8)
+        check(flushedManagedText.contains("rt-ck-A-stash-fresh"),
+              "8p: Regular 0600 auth.json.aiusage.bak must flush fresher outgoing token to managed A")
+        try? fm.removeItem(at: liveStash)
     }
 }

@@ -57,6 +57,7 @@ final class ProviderActivationManager: ObservableObject {
     @Published var isAntigravitySwitching = false
     @Published var isCodexRestarting = false
     @Published private(set) var isCodexSwitching = false
+    @Published private(set) var lastCodexPermissionDiagnostic: String?
 
     var isCodexSwitchInProgress: Bool {
         isCodexSwitching || isCodexRestarting
@@ -232,6 +233,7 @@ final class ProviderActivationManager: ObservableObject {
         try Task.checkCancellation()
         switch entry.providerId {
         case "codex":
+            lastCodexPermissionDiagnostic = nil
             if isRunning {
                 do {
                     try await restartCodexApp(switchingTo: entry)
@@ -249,7 +251,11 @@ final class ProviderActivationManager: ObservableObject {
             break
         }
         if externalCLI {
-            activationResult = .success(Self.externalCodexWarning)
+            var warning = Self.externalCodexWarning
+            if let permissionDiagnostic = lastCodexPermissionDiagnostic {
+                warning += " (\(permissionDiagnostic))"
+            }
+            activationResult = .success(warning)
         }
         return true
     }
@@ -599,6 +605,7 @@ final class ProviderActivationManager: ObservableObject {
         }
         isCodexSwitching = true
         defer { isCodexSwitching = false }
+        lastCodexPermissionDiagnostic = nil
 
         let proxyBusyMessage = settings.t(
             "Could not disable the active Codex proxy before switching accounts. Stop the proxy and try again.",
@@ -607,7 +614,66 @@ final class ProviderActivationManager: ObservableObject {
         // 目标账号验证完成后再解除代理接管，避免坏文件让当前可用路由先被停掉。
         // 先等待代理停用与还原完成，再进入锁内切换，杜绝异步 restore 在新账号写入后覆盖 config.toml。
         if let deactivateProxy = deactivateCodexProxyBeforeSwitch {
+            let hadPendingBeforeDeactivate: Bool
+            let preDeactivateStashData: Data?
+            do {
+                hadPendingBeforeDeactivate = try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)
+                preDeactivateStashData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: "\(targetPath).aiusage.bak")
+            } catch {
+                activationResult = .failure(SensitiveDataRedactor.redactedMessage(for: error))
+                throw error
+            }
+            let preDeactivateLiveData = FileManager.default.contents(atPath: targetPath)
+            let preDeactivateIdentity: CodexAccountIdentity? = preDeactivateLiveData
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                .map { CodexAccountIdentity(authJSON: $0) }
+            let stashExistsBeforeDeactivate = preDeactivateStashData != nil
+            let preDeactivateIsNonChatGPT = preDeactivateLiveData != nil && preDeactivateIdentity?.key == nil
+            let shouldPreMarkBeforeDeactivate = !hadPendingBeforeDeactivate
+                && (isCodexProxyBlockingSwitch || stashExistsBeforeDeactivate || preDeactivateIsNonChatGPT)
+            var wrotePendingBeforeDeactivate = false
+            if shouldPreMarkBeforeDeactivate {
+                do {
+                    try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: FileManager.default)
+                    wrotePendingBeforeDeactivate = true
+                } catch {
+                    activationResult = .failure(SensitiveDataRedactor.redactedMessage(for: error))
+                    throw error
+                }
+            }
             await deactivateProxy()
+            let postDeactivateLiveData = FileManager.default.contents(atPath: targetPath)
+            let didMutateAuthIdentity: Bool
+            if postDeactivateLiveData != preDeactivateLiveData {
+                let postDeactivateIdentity: CodexAccountIdentity? = postDeactivateLiveData
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    .map { CodexAccountIdentity(authJSON: $0) }
+                let identityUnchanged = preDeactivateIdentity.flatMap { pre in
+                    postDeactivateIdentity.map { post in
+                        pre.key != nil && post.key != nil && CodexCredentialPolicy.identitiesMatchExactly(pre, post)
+                    }
+                } ?? false
+                didMutateAuthIdentity = !identityUnchanged
+            } else {
+                didMutateAuthIdentity = false
+            }
+            if didMutateAuthIdentity {
+                if !hadPendingBeforeDeactivate && !wrotePendingBeforeDeactivate {
+                    do {
+                        try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: FileManager.default)
+                    } catch {
+                        activationResult = .failure(SensitiveDataRedactor.redactedMessage(for: error))
+                        throw error
+                    }
+                }
+            } else if wrotePendingBeforeDeactivate {
+                do {
+                    try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                } catch {
+                    activationResult = .failure(SensitiveDataRedactor.redactedMessage(for: error))
+                    throw error
+                }
+            }
             if isCodexProxyBlockingSwitch {
                 activationResult = .failure(proxyBusyMessage)
                 throw ProviderError("proxy_deactivation_failed", proxyBusyMessage)
@@ -668,21 +734,105 @@ final class ProviderActivationManager: ObservableObject {
                         additionalHashes.remove(targetOwnerHash)
                     }
 
+                    self.lastCodexPermissionDiagnostic = nil
                     try Self.validateNativeCodexWriteTargets(targetDir: codexDir, targetPath: targetPath)
-                    try CodexConfigManager.shared.restore()
+                    let existingLiveData = lockedFM.fileExists(atPath: targetPath)
+                        ? try Data(contentsOf: URL(fileURLWithPath: targetPath))
+                        : nil
+                    let previousLiveIdentity: CodexAccountIdentity? = existingLiveData
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                        .map { CodexAccountIdentity(authJSON: $0) }
+                    let didChangeIdentity = previousLiveIdentity.map {
+                        !CodexCredentialPolicy.identitiesMatchExactly($0, reconciled.identity)
+                    } ?? true
+                    let hadPendingCookieCleanup = try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)
+                    let needsCookieCleanup = didChangeIdentity || hadPendingCookieCleanup
+                    let existingBackupData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: "\(targetPath).bak")
+                    let proxyStashPath = "\(targetPath).aiusage.bak"
+                    let existingProxyStashData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: proxyStashPath)
                     CodexCredentialPolicy.flushLiveAuthToManagedCopies(
-                        candidatePaths: [targetPath, "\(targetPath).bak"],
+                        candidatePaths: existingProxyStashData != nil
+                            ? [targetPath, "\(targetPath).bak", proxyStashPath]
+                            : [targetPath, "\(targetPath).bak"],
                         excludingIdentity: reconciled.identity,
                         loadCredentials: { AccountCredentialStore.shared.loadCredentials(for: "codex") },
                         fm: lockedFM
                     )
-                    try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
+                    let preparedCookies = needsCookieCleanup
+                        ? try CodexCredentialPolicy.prepareCodexDesktopSessionCookieCleanup(forCodexDir: codexDir)
+                        : nil
+                    defer { preparedCookies?.rollbackAndClose() }
+                    let shouldTrackCookieCleanup = preparedCookies?.hasStagedStores == true
+                    if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
+                        try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
+                    }
+                    do {
+                        try CodexConfigManager.shared.restore()
+                        try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
+                    } catch {
+                        let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                            targetPath: targetPath,
+                            existingLiveData: existingLiveData,
+                            existingBackupData: existingBackupData,
+                            proxyStashPath: proxyStashPath,
+                            existingProxyStashData: existingProxyStashData,
+                            fm: lockedFM
+                        )
+                        if restoredCleanly {
+                            if !hadPendingCookieCleanup {
+                                try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                            }
+                            throw error
+                        }
+                        if shouldTrackCookieCleanup || hadPendingCookieCleanup || ((try? CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)) == true) {
+                            throw ProviderError(
+                                "codex_cookie_cleanup_incomplete",
+                                "Could not finish restoring credentials or clearing Codex Desktop session cookies after a write failure. Retry switching accounts before opening Codex."
+                            )
+                        }
+                        throw ProviderError(
+                            "codex_auth_rollback_incomplete",
+                            "Could not fully restore the previous Codex credentials and backup after a write failure. Verify your account before opening Codex."
+                        )
+                    }
+                    if let preparedCookies {
+                        do {
+                            _ = try preparedCookies.commit()
+                        } catch let commitError as ProviderError where commitError.code == "codex_cookie_cleanup_failed" {
+                            let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                                targetPath: targetPath,
+                                existingLiveData: existingLiveData,
+                                existingBackupData: existingBackupData,
+                                proxyStashPath: proxyStashPath,
+                                existingProxyStashData: existingProxyStashData,
+                                fm: lockedFM
+                            )
+                            if restoredCleanly {
+                                if !hadPendingCookieCleanup {
+                                    try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                                }
+                                throw commitError
+                            }
+                            throw ProviderError(
+                                "codex_cookie_cleanup_incomplete",
+                                "Could not finish clearing all Codex Desktop session cookies after updating credentials. Retry switching accounts before opening Codex."
+                            )
+                        }
+                        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                    } else if !hadPendingCookieCleanup {
+                        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                    }
                     if reconciled.adoptedLiveCandidate,
                        let healedManagedData = reconciled.healedManagedData,
                        !CodexCredentialPolicy.isLegacyCPAArchivePath(managedURL.path),
                        managedURL.standardizedFileURL.path != URL(fileURLWithPath: targetPath).standardizedFileURL.path,
                        lockedFM.contents(atPath: resolved) == sourceData {
                         try? CodexCredentialPolicy.writePrivateAuthData(healedManagedData, to: managedURL, fm: lockedFM)
+                    }
+                    if !CodexCredentialPolicy.isLegacyCPAArchivePath(managedURL.path),
+                       case .failed(let err) = CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: managedURL) {
+                        self.lastCodexPermissionDiagnostic = "Could not tighten Codex managed auth permissions (errno \(err))."
+                        providerActivationLog.warning("Could not tighten Codex managed auth permissions errno=\(err, privacy: .public)")
                     }
 
                     // Codex Desktop is guaranteed stopped here, so apply the owner transition once before relaunch.
@@ -713,10 +863,13 @@ final class ProviderActivationManager: ObservableObject {
         persistActiveIds()
 
         let label = email ?? accountId ?? "Codex"
-        let msg = settings.t(
+        var msg = settings.t(
             "Switched to \(label)",
             "已切换到 \(label)"
         )
+        if let permissionDiagnostic = lastCodexPermissionDiagnostic {
+            msg += " (\(permissionDiagnostic))"
+        }
         activationResult = .success(msg)
     }
 
@@ -800,11 +953,39 @@ final class ProviderActivationManager: ObservableObject {
         return nil
     }
 
+    func flushPendingCodexDesktopCookieCleanupIfNeeded(
+        codexDir: String? = nil
+    ) async throws {
+        let resolvedCodexDir = codexDir ?? NSString(string: "~/.codex").expandingTildeInPath
+        guard try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: resolvedCodexDir) else {
+            return
+        }
+        try await CodexCredentialPolicy.withSerializedAuthSwitch(
+            codexDir: resolvedCodexDir,
+            identityLockKeys: []
+        ) {
+            try await MainActor.run {
+                guard !self.isCodexDesktopRunning() else {
+                    throw ProviderError("codex_still_running", "Quit Codex before changing its credentials.")
+                }
+                guard try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: resolvedCodexDir) else {
+                    return
+                }
+                _ = try CodexCredentialPolicy.clearCodexDesktopSessionCookies(forCodexDir: resolvedCodexDir)
+                try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: resolvedCodexDir)
+            }
+        }
+    }
+
     func reapplyCodexAccountForRestart(fallbackEntry: ProviderAccountEntry?) async throws {
         let hasTarget = await MainActor.run {
-            self.activeProviderAccountIds["codex"] != nil || self.lastActivatedCodexTarget != nil
+            self.lastCodexPermissionDiagnostic = nil
+            return self.activeProviderAccountIds["codex"] != nil || self.lastActivatedCodexTarget != nil
         }
-        guard hasTarget else { return }
+        guard hasTarget else {
+            try await flushPendingCodexDesktopCookieCleanupIfNeeded()
+            return
+        }
         guard !Self.codexUsesKeyring() else {
             throw ProviderError("codex_keyring_storage", "Codex uses keychain/auto credential storage. File-only switching is disabled.")
         }
@@ -847,7 +1028,10 @@ final class ProviderActivationManager: ObservableObject {
                 )
                 return (self.codexSwitchGeneration, candidate)
             }
-            guard let selected else { return }
+            guard let selected else {
+                try await flushPendingCodexDesktopCookieCleanupIfNeeded()
+                return
+            }
 
             let codexDir = NSString(string: "~/.codex").expandingTildeInPath
             let targetPath = "\(codexDir)/auth.json"
@@ -907,21 +1091,105 @@ final class ProviderActivationManager: ObservableObject {
                         additionalHashes.remove(targetOwnerHash)
                     }
 
+                    self.lastCodexPermissionDiagnostic = nil
                     try Self.validateNativeCodexWriteTargets(targetDir: codexDir, targetPath: targetPath)
-                    try CodexConfigManager.shared.restore()
+                    let existingLiveData = lockedFM.fileExists(atPath: targetPath)
+                        ? try Data(contentsOf: URL(fileURLWithPath: targetPath))
+                        : nil
+                    let previousLiveIdentity: CodexAccountIdentity? = existingLiveData
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                        .map { CodexAccountIdentity(authJSON: $0) }
+                    let didChangeIdentity = previousLiveIdentity.map {
+                        !CodexCredentialPolicy.identitiesMatchExactly($0, reconciled.identity)
+                    } ?? true
+                    let hadPendingCookieCleanup = try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)
+                    let needsCookieCleanup = didChangeIdentity || hadPendingCookieCleanup
+                    let existingBackupData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: "\(targetPath).bak")
+                    let proxyStashPath = "\(targetPath).aiusage.bak"
+                    let existingProxyStashData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: proxyStashPath)
                     CodexCredentialPolicy.flushLiveAuthToManagedCopies(
-                        candidatePaths: [targetPath, "\(targetPath).bak"],
+                        candidatePaths: existingProxyStashData != nil
+                            ? [targetPath, "\(targetPath).bak", proxyStashPath]
+                            : [targetPath, "\(targetPath).bak"],
                         excludingIdentity: reconciled.identity,
                         loadCredentials: { AccountCredentialStore.shared.loadCredentials(for: "codex") },
                         fm: lockedFM
                     )
-                    try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
+                    let preparedCookies = needsCookieCleanup
+                        ? try CodexCredentialPolicy.prepareCodexDesktopSessionCookieCleanup(forCodexDir: codexDir)
+                        : nil
+                    defer { preparedCookies?.rollbackAndClose() }
+                    let shouldTrackCookieCleanup = preparedCookies?.hasStagedStores == true
+                    if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
+                        try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
+                    }
+                    do {
+                        try CodexConfigManager.shared.restore()
+                        try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
+                    } catch {
+                        let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                            targetPath: targetPath,
+                            existingLiveData: existingLiveData,
+                            existingBackupData: existingBackupData,
+                            proxyStashPath: proxyStashPath,
+                            existingProxyStashData: existingProxyStashData,
+                            fm: lockedFM
+                        )
+                        if restoredCleanly {
+                            if !hadPendingCookieCleanup {
+                                try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                            }
+                            throw error
+                        }
+                        if shouldTrackCookieCleanup || hadPendingCookieCleanup || ((try? CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)) == true) {
+                            throw ProviderError(
+                                "codex_cookie_cleanup_incomplete",
+                                "Could not finish restoring credentials or clearing Codex Desktop session cookies after a write failure. Retry switching accounts before opening Codex."
+                            )
+                        }
+                        throw ProviderError(
+                            "codex_auth_rollback_incomplete",
+                            "Could not fully restore the previous Codex credentials and backup after a write failure. Verify your account before opening Codex."
+                        )
+                    }
+                    if let preparedCookies {
+                        do {
+                            _ = try preparedCookies.commit()
+                        } catch let commitError as ProviderError where commitError.code == "codex_cookie_cleanup_failed" {
+                            let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                                targetPath: targetPath,
+                                existingLiveData: existingLiveData,
+                                existingBackupData: existingBackupData,
+                                proxyStashPath: proxyStashPath,
+                                existingProxyStashData: existingProxyStashData,
+                                fm: lockedFM
+                            )
+                            if restoredCleanly {
+                                if !hadPendingCookieCleanup {
+                                    try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                                }
+                                throw commitError
+                            }
+                            throw ProviderError(
+                                "codex_cookie_cleanup_incomplete",
+                                "Could not finish clearing all Codex Desktop session cookies after updating credentials. Retry switching accounts before opening Codex."
+                            )
+                        }
+                        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                    } else if !hadPendingCookieCleanup {
+                        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
+                    }
                     if reconciled.adoptedLiveCandidate,
                        let healedManagedData = reconciled.healedManagedData,
                        !CodexCredentialPolicy.isLegacyCPAArchivePath(selected.authFileURL.path),
                        selected.authFileURL.standardizedFileURL.path != URL(fileURLWithPath: targetPath).standardizedFileURL.path,
                        lockedFM.contents(atPath: selected.authFileURL.path) == sourceData {
                         try? CodexCredentialPolicy.writePrivateAuthData(healedManagedData, to: selected.authFileURL, fm: lockedFM)
+                    }
+                    if !CodexCredentialPolicy.isLegacyCPAArchivePath(selected.authFileURL.path),
+                       case .failed(let err) = CodexCredentialPolicy.tightenPrivateAuthFilePermissionsIfNeeded(at: selected.authFileURL) {
+                        self.lastCodexPermissionDiagnostic = "Could not tighten Codex managed auth permissions (errno \(err))."
+                        providerActivationLog.warning("Could not tighten Codex managed auth permissions errno=\(err, privacy: .public)")
                     }
                     _ = CodexGlobalStateSync.syncWorkspaceProjects(
                         codexDir: codexDir,
@@ -948,6 +1216,7 @@ final class ProviderActivationManager: ObservableObject {
                 return
             }
         }
+        try await flushPendingCodexDesktopCookieCleanupIfNeeded()
     }
 
     nonisolated static func isCodexChildHelperExecutablePath(_ rawPath: String, appBundlePath: String) -> Bool {
@@ -1018,6 +1287,7 @@ final class ProviderActivationManager: ObservableObject {
         }
         isCodexRestarting = true
         defer { isCodexRestarting = false }
+        lastCodexPermissionDiagnostic = nil
 
         phase("resolve_app")
         guard let appURL = Self.resolveInstalledCodexAppURL() else {
@@ -1079,6 +1349,16 @@ final class ProviderActivationManager: ObservableObject {
                 try await reapplyCodexAccountForRestart(fallbackEntry: fallbackEntry)
             }
         } catch {
+            if let providerError = error as? ProviderError,
+               ["codex_cookie_cleanup_failed", "codex_cookie_cleanup_incomplete", "codex_cookie_store_unsafe", "codex_auth_rollback_incomplete"].contains(providerError.code) {
+                let detail = providerError.redactedMessage
+                throw failure(
+                    "reapply_account",
+                    "Codex quit, but \(detail)",
+                    "Codex 已退出，但无法安全清理桌面会话 Cookie：\(detail)",
+                    underlying: error
+                )
+            }
             throw failure("reapply_account", "Codex quit, but the selected account could not be reapplied safely. Reconnect or select the account again before retrying.", "Codex 已退出，但无法安全重新应用所选账号。请重新连接或选择账号后重试。", underlying: error)
         }
 
@@ -1324,6 +1604,21 @@ final class ProviderActivationManager: ObservableObject {
             return !CodexCredentialPolicy.identitiesMatchExactly(incomingIdentity, targetIdentity)
                 || CodexCredentialPolicy.identitiesMatchExactly(incomingIdentity, backupIdentity)
         }()
+        var existingBackupData: Data?
+        if shouldUpdateBackup {
+            do {
+                existingBackupData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(
+                    at: backupPath,
+                    homeDirectory: homeDirectory
+                )
+            } catch {
+                let redactedError = SensitiveDataRedactor.redactedMessage(for: error)
+                let msg = settings.t("Switch failed: \(redactedError)", "切换失败：\(redactedError)")
+                activationResult = .failure(msg)
+                throw error
+            }
+        }
+        var didWriteBackup = false
         if shouldUpdateBackup, let existingTargetData {
             do {
                 try CodexCredentialPolicy.writePrivateAuthData(
@@ -1332,6 +1627,7 @@ final class ProviderActivationManager: ObservableObject {
                     fm: fm,
                     homeDirectory: homeDirectory
                 )
+                didWriteBackup = true
             } catch {
                 let redactedError = SensitiveDataRedactor.redactedMessage(for: error)
                 let msg = settings.t("Switch failed: \(redactedError)", "切换失败：\(redactedError)")
@@ -1348,8 +1644,16 @@ final class ProviderActivationManager: ObservableObject {
                 homeDirectory: homeDirectory
             )
         } catch {
-            // Restore only the pre-write target snapshot; never overwrite target with a preserved foreign .bak.
-            if let existingTargetData, fm.contents(atPath: targetPath) != existingTargetData {
+            // Restore only the pre-write snapshots (including removing/restoring any rotated .bak); never copy a foreign .bak onto target.
+            if didWriteBackup {
+                _ = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                    targetPath: targetPath,
+                    existingLiveData: existingTargetData,
+                    existingBackupData: existingBackupData,
+                    fm: fm,
+                    homeDirectory: homeDirectory
+                )
+            } else if let existingTargetData, fm.contents(atPath: targetPath) != existingTargetData {
                 try? CodexCredentialPolicy.writePrivateAuthData(
                     existingTargetData,
                     to: URL(fileURLWithPath: targetPath),

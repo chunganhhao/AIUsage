@@ -54,16 +54,20 @@ enum Boundary {
     static var installed = true, running = true, quitAccepted = true, stuck = false, helpers = false
     static var helpersExitOnTerminate = false, helperTerminateCalls = 0, quitPollsRemaining = 0
     static var reapplyFails = false, launchFails = false, quitRequested = false, reapplied = false, opened = false
+    static var permissionDiagnostic: String? = nil
+    static var reapplyError: Error? = nil
     static func reset() {
         installed = true; running = true; quitAccepted = true; stuck = false; helpers = false
         helpersExitOnTerminate = false; helperTerminateCalls = 0; quitPollsRemaining = 0
         reapplyFails = false; launchFails = false; quitRequested = false; reapplied = false; opened = false
+        permissionDiagnostic = nil; reapplyError = nil
     }
 }
 final class ProviderActivationManager: ObservableObject {
     static let shared = ProviderActivationManager()
     let settings = Settings()
     @Published var isCodexRestarting = false
+    @Published var lastCodexPermissionDiagnostic: String? = nil
     var isCodexAppInstalled: Bool { Boundary.installed }
     static let codexBundleIdentifier = "fixture-only"
     static func resolveInstalledCodexAppURL() -> URL? { Boundary.installed ? URL(fileURLWithPath: "/tmp/fixture-only.app") : nil }
@@ -74,9 +78,15 @@ final class ProviderActivationManager: ObservableObject {
             Boundary.helpers = false
         }
     }
-    func activateCodexAccount(entry: ProviderAccountEntry) async throws { Boundary.reapplied = true }
+    func activateCodexAccount(entry: ProviderAccountEntry) async throws {
+        Boundary.reapplied = true
+        lastCodexPermissionDiagnostic = Boundary.permissionDiagnostic
+        if let err = Boundary.reapplyError { throw err }
+    }
     func reapplyCodexAccountForRestart(fallbackEntry: ProviderAccountEntry?) async throws {
         Boundary.reapplied = true
+        lastCodexPermissionDiagnostic = Boundary.permissionDiagnostic
+        if let err = Boundary.reapplyError { throw err }
         if Boundary.reapplyFails { throw NSError(domain: "fixture-secret-domain", code: 41, userInfo: [NSLocalizedDescriptionKey: "fixture-secret-token"]) }
     }
     func restartAntigravityApp(fallbackEntry: ProviderAccountEntry?) async -> Bool { false }
@@ -174,6 +184,98 @@ struct DiagnosticBanner: View {
             check(menu.activationSuccess == !fails, "Menu caller success state")
             check(menu.activationMessage?.contains("codex_restart_resolve_app") == fails, "Menu caller lost phase")
         }
+        Boundary.reset(); Boundary.permissionDiagnostic = "Could not tighten Codex managed auth permissions (errno 1)."
+        let localPerm = LocalCaller(); localPerm.restartCodex()
+        for _ in 0..<200 where localPerm.isRestartingCodex { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(!localPerm.statusBannerIsError
+              && (localPerm.statusBannerMessage?.contains("Codex.app restarted") == true)
+              && (localPerm.statusBannerMessage?.contains("errno 1") == true),
+              "Local restart success must include redacted permission diagnostic when set")
+        let menuPerm = MenuCaller(); menuPerm.pendingRestartPrompt = .init(); menuPerm.confirmAndRestartApp(for: .init())
+        for _ in 0..<200 where menuPerm.isConfirmingRestart { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(menuPerm.activationSuccess
+              && (menuPerm.activationMessage?.contains("restarted") == true)
+              && (menuPerm.activationMessage?.contains("errno 1") == true),
+              "Menu restart success must include redacted permission diagnostic when set")
+
+        Boundary.reset(); Boundary.permissionDiagnostic = nil
+        let localClean = LocalCaller(); localClean.restartCodex()
+        for _ in 0..<200 where localClean.isRestartingCodex { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(manager.lastCodexPermissionDiagnostic == nil
+              && (localClean.statusBannerMessage?.contains("errno") == false),
+              "Clean follow-up Local restart must reset stale permission diagnostic")
+        let menuClean = MenuCaller(); menuClean.pendingRestartPrompt = .init(); menuClean.confirmAndRestartApp(for: .init())
+        for _ in 0..<200 where menuClean.isConfirmingRestart { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(manager.lastCodexPermissionDiagnostic == nil
+              && (menuClean.activationMessage?.contains("errno") == false),
+              "Clean follow-up Menu restart must reset stale permission diagnostic")
+
+        Boundary.reset()
+        Boundary.reapplyError = ProviderError(
+            "codex_cookie_cleanup_failed",
+            "Could not clear Codex Desktop session cookies because a cookie store is busy or unavailable. Quit Codex and try again."
+        )
+        let localBusy = LocalCaller(); localBusy.restartCodex()
+        for _ in 0..<200 where localBusy.isRestartingCodex { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(localBusy.statusBannerIsError && !Boundary.opened
+              && (localBusy.statusBannerMessage?.contains("codex_restart_reapply_account") == true)
+              && (localBusy.statusBannerMessage?.contains("cookie store is busy") == true)
+              && (localBusy.statusBannerMessage?.contains("Reconnect") == false),
+              "Local busy-store restart failure must preserve sanitized retry guidance without relaunch")
+        let menuBusy = MenuCaller(); menuBusy.pendingRestartPrompt = .init(); menuBusy.confirmAndRestartApp(for: .init())
+        for _ in 0..<200 where menuBusy.isConfirmingRestart { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(!menuBusy.activationSuccess && !Boundary.opened
+              && (menuBusy.activationMessage?.contains("codex_restart_reapply_account") == true)
+              && (menuBusy.activationMessage?.contains("cookie store is busy") == true)
+              && (menuBusy.activationMessage?.contains("Reconnect") == false),
+              "Menu busy-store restart failure must preserve sanitized retry guidance without relaunch")
+
+        Boundary.reset()
+        Boundary.reapplyError = ProviderError(
+            "codex_cookie_cleanup_incomplete",
+            "Could not finish clearing all Codex Desktop session cookies after updating credentials. Retry switching accounts before opening Codex."
+        )
+        let localIncomplete = LocalCaller(); localIncomplete.restartCodex()
+        for _ in 0..<200 where localIncomplete.isRestartingCodex { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(localIncomplete.statusBannerIsError && !Boundary.opened
+              && (localIncomplete.statusBannerMessage?.contains("codex_restart_reapply_account") == true)
+              && (localIncomplete.statusBannerMessage?.contains("Could not finish clearing all Codex Desktop session cookies") == true)
+              && (localIncomplete.statusBannerMessage?.contains("Reconnect") == false),
+              "Local incomplete-cookie restart failure must preserve sanitized retry guidance without relaunch")
+
+        Boundary.reset()
+        Boundary.reapplyError = ProviderError(
+            "codex_cookie_cleanup_incomplete",
+            "Could not finalize Codex Desktop session cookie cleanup state. Quit Codex and retry before opening Codex."
+        )
+        let localMarkerFinalize = LocalCaller(); localMarkerFinalize.restartCodex()
+        for _ in 0..<200 where localMarkerFinalize.isRestartingCodex { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(localMarkerFinalize.statusBannerIsError && !Boundary.opened
+              && (localMarkerFinalize.statusBannerMessage?.contains("codex_restart_reapply_account") == true)
+              && (localMarkerFinalize.statusBannerMessage?.contains("finalize Codex Desktop session cookie cleanup state") == true)
+              && (localMarkerFinalize.statusBannerMessage?.contains("Reconnect") == false),
+              "Local marker-finalize restart failure must preserve sanitized retry guidance without relaunch")
+        let menuMarkerFinalize = MenuCaller(); menuMarkerFinalize.pendingRestartPrompt = .init(); menuMarkerFinalize.confirmAndRestartApp(for: .init())
+        for _ in 0..<200 where menuMarkerFinalize.isConfirmingRestart { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(!menuMarkerFinalize.activationSuccess && !Boundary.opened
+              && (menuMarkerFinalize.activationMessage?.contains("codex_restart_reapply_account") == true)
+              && (menuMarkerFinalize.activationMessage?.contains("finalize Codex Desktop session cookie cleanup state") == true)
+              && (menuMarkerFinalize.activationMessage?.contains("Reconnect") == false),
+              "Menu marker-finalize restart failure must preserve sanitized retry guidance without relaunch")
+
+        Boundary.reset()
+        Boundary.reapplyError = ProviderError(
+            "codex_auth_rollback_incomplete",
+            "Could not fully restore the previous Codex credentials and backup after a write failure. Verify your account before opening Codex."
+        )
+        let localRollbackErr = LocalCaller(); localRollbackErr.restartCodex()
+        for _ in 0..<200 where localRollbackErr.isRestartingCodex { try? await Task.sleep(nanoseconds: 10_000_000) }
+        check(localRollbackErr.statusBannerIsError && !Boundary.opened
+              && (localRollbackErr.statusBannerMessage?.contains("codex_restart_reapply_account") == true)
+              && (localRollbackErr.statusBannerMessage?.contains("restore the previous Codex credentials") == true)
+              && (localRollbackErr.statusBannerMessage?.contains("Reconnect") == false),
+              "Local auth-rollback-incomplete restart failure must preserve sanitized retry guidance without relaunch")
+
         Boundary.reset(); Boundary.reapplyFails = true
         let local = LocalCaller(); local.restartCodex()
         for _ in 0..<200 where local.isRestartingCodex { try? await Task.sleep(nanoseconds: 10_000_000) }
