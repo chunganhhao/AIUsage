@@ -233,6 +233,31 @@ final class OpenCodeConfigManager {
         try expect(try codexText().contains("\"medium\""), "Codex per-node did not update")
         ProxyViewModel.shared.activeID = nil
         GlobalProxyManager.codex.isEnabled = true
+
+        let manager = CodexConfigManager.shared
+        let merged = manager.mergeBaseFragments(
+            global: #"model_reasoning_effort = "high""#,
+            node: #"'model_reasoning_effort' = "low""#
+        )
+        let quotedConfig = manager.injectManagedConfig(
+            into: """
+            "model" = "user-model"
+            'openai_base_url' = "https://example.invalid/v1"
+            model_reasoning_effort = "xhigh"
+            "custom.key" = "preserved"
+            """,
+            baseURL: "http://127.0.0.1:9876/v1",
+            bearerToken: "",
+            model: "proxy-model",
+            baseTopLevel: merged.topLevel,
+            baseTables: merged.tables
+        )
+        try expect(quotedConfig.contains(#"model = "proxy-model""#), "Codex proxy model missing")
+        try expect(!quotedConfig.contains("user-model"), "Codex output kept a duplicate quoted model key")
+        try expect(!quotedConfig.contains("example.invalid"), "Codex output kept a duplicate quoted base URL key")
+        try expect(quotedConfig.contains(#"'model_reasoning_effort' = "low""#), "Codex quoted node override missing")
+        try expect(!quotedConfig.contains("\"high\"") && !quotedConfig.contains("\"xhigh\""), "Codex output kept overridden reasoning effort keys")
+        try expect(quotedConfig.contains(#""custom.key" = "preserved""#), "Codex output changed an unrelated quoted key")
     }
 
     static func claude() throws {

@@ -606,7 +606,15 @@ final class CodexConfigManager {
         guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix("[") else { return nil }
         guard let eq = trimmed.firstIndex(of: "=") else { return nil }
         let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
-        return key.isEmpty ? nil : key
+        guard let quote = key.first else { return nil }
+        if (quote == "\"" || quote == "'"), key.last == quote {
+            let bare = key.dropFirst().dropLast()
+            if !bare.isEmpty,
+               bare.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) {
+                return String(bare)
+            }
+        }
+        return key
     }
 
     /// 规范化表头：去掉首尾空白与外层括号内容前后的空白，返回括号内文本（如 model_providers.foo）。
@@ -1068,11 +1076,7 @@ final class CodexConfigManager {
 
     /// 判断某行是否为指定顶层 key 的赋值（精确匹配，避免误伤 model_reasoning_effort 等）。
     private func isTopLevelKey(_ trimmed: String, key: String) -> Bool {
-        guard trimmed.hasPrefix(key) else { return false }
-        let rest = trimmed.dropFirst(key.count)
-        // key 后必须紧跟可选空白再接 '='。
-        let afterKey = rest.drop(while: { $0 == " " || $0 == "\t" })
-        return afterKey.first == "="
+        topLevelKeyName(of: trimmed) == key
     }
 
     /// 生成 TOML basic string（转义反斜杠与双引号）。
