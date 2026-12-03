@@ -257,8 +257,13 @@ private func check(_ value: Bool, file: StaticString = #fileID, line: UInt = #li
         try? await Task.sleep(nanoseconds: 85_000_000)
         // At 165ms (past the first 140ms timer deadline), feedback must still be true because the first timer was cancelled
         check(controllerA.copiedDiagnostic && controllerA.copiedBrewCommand)
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        // After the replacement timer expires (~265ms), feedback resets to false
+        // After the replacement timer expires, feedback resets to false (poll with bounded timeout for CI scheduling jitter)
+        let expiryDeadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        while (controllerA.copiedDiagnostic || controllerA.copiedBrewCommand)
+            && DispatchTime.now().uptimeNanoseconds < expiryDeadline
+        {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
         check(!controllerA.copiedDiagnostic && !controllerA.copiedBrewCommand)
         check(copiedTexts.count == 4 && copiedTexts[1] == "brew install rtk" && copiedTexts[3] == "brew install rtk")
 
