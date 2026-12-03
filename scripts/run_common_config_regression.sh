@@ -47,7 +47,7 @@ end
 output += "}\n"
 codex = read.call('AIUsage/ViewModels/CodexConfigManager.swift')
 output += "\nextension CodexConfigManager {\n"
-%w[injectManagedConfig stripManagedBlocks normalizeLegacyProviderReferences mergeBaseFragments splitFragment topLevelKeyName normalizedTableHeader firstTableHeader tomlInlineStringValue isManagedHeaderKey isTopLevelKey tomlString writeConfig writeBackup applyRestrictivePermissions].each do |method|
+%w[injectManagedConfig stripManagedBlocks normalizeLegacyProviderReferences mergeBaseFragments splitFragment tomlLogicalLines topLevelKeyName normalizedTableHeader firstTableHeader tomlInlineStringValue isManagedHeaderKey isTopLevelKey tomlString writeConfig writeBackup applyRestrictivePermissions].each do |method|
   output += extract(codex, /^    (private )?func #{method}\(/)
 end
 output += "}\n"

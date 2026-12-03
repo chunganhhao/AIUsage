@@ -21,10 +21,6 @@ extension String {
 enum FixtureError: Error { case failed(String) }
 enum CodexConfigError: Error { case failedToWriteFile, failedToCreateDirectory }
 enum OpenCodeConfigError: Error { case failedToWriteFile }
-enum CodexSessionProviderMigrator {
-    static let currentProvider = "openai"
-    static let legacyAIUsageProvider = "aiusage"
-}
 enum CommonConfigMode {
     case followGlobal, alwaysMerge, neverMerge
     func shouldMerge(globalEnabled: Bool) -> Bool {
@@ -233,6 +229,67 @@ final class OpenCodeConfigManager {
         try expect(try codexText().contains("\"medium\""), "Codex per-node did not update")
         ProxyViewModel.shared.activeID = nil
         GlobalProxyManager.codex.isEnabled = true
+
+        let manager = CodexConfigManager.shared
+        let merged = manager.mergeBaseFragments(
+            global: #"model_reasoning_effort = "high""#,
+            node: #"'model_reasoning_effort' = "low""#
+        )
+        let quotedConfig = manager.injectManagedConfig(
+            into: """
+            "model" = "user-model"
+            'openai_base_url' = "https://example.invalid/v1"
+            model_reasoning_effort = "xhigh"
+            "custom.key" = "preserved"
+            """,
+            baseURL: "http://127.0.0.1:9876/v1",
+            bearerToken: "",
+            model: "proxy-model",
+            baseTopLevel: merged.topLevel,
+            baseTables: merged.tables
+        )
+        try expect(quotedConfig.contains(#"model = "proxy-model""#), "Codex proxy model missing")
+        try expect(!quotedConfig.contains("user-model"), "Codex output kept a duplicate quoted model key")
+        try expect(!quotedConfig.contains("example.invalid"), "Codex output kept a duplicate quoted base URL key")
+        try expect(quotedConfig.contains(#"'model_reasoning_effort' = "low""#), "Codex quoted node override missing")
+        try expect(!quotedConfig.contains("\"high\"") && !quotedConfig.contains("\"xhigh\""), "Codex output kept overridden reasoning effort keys")
+        try expect(quotedConfig.contains(#""custom.key" = "preserved""#), "Codex output changed an unrelated quoted key")
+
+        let literalInstructions = #"""
+        developer_instructions = '''
+        'model_provider' = "aiusage-proxy"
+        'model' = "example-model"'''
+        """#
+        let basicInstructions = #"""
+        developer_instructions = """
+        Example with escaped triple quotes: \"""
+        model = "example-model" """
+        """#
+        for instructions in [literalInstructions, basicInstructions] {
+            let original = instructions + "\nmodel = \"user-model\""
+            let clean = manager.normalizeLegacyProviderReferences(in: original)
+            try expect(clean == original, "Codex rewrote model examples while normalizing the backup")
+            let injected = manager.injectManagedConfig(
+                into: original,
+                baseURL: "http://127.0.0.1:9876/v1",
+                bearerToken: "",
+                model: "proxy-model"
+            )
+            try expect(injected.contains(instructions), "Codex removed part of a multiline TOML value")
+            try expect(!injected.contains("user-model"), "Codex did not replace the real model after a multiline value")
+            let fragment = manager.mergeBaseFragments(global: instructions, node: "")
+            try expect(fragment.topLevel == [instructions], "Codex did not keep the complete multiline fragment value")
+        }
+
+        let damagedManagedConfig = #"""
+        keep_before = true
+        \#(CodexConfigManager.baseBegin)
+        developer_instructions = """
+        \#(CodexConfigManager.baseEnd)
+        keep_after = true
+        """#
+        let stripped = manager.stripManagedBlocks(from: damagedManagedConfig)
+        try expect(stripped == "keep_before = true\nkeep_after = true", "Codex recovery removed user settings after a damaged managed block")
     }
 
     static func claude() throws {
