@@ -89,7 +89,7 @@ final class CodexConfigManager {
     static let shared = CodexConfigManager()
     var restoreCount = 0
     var onRestore: (() throws -> Void)? = nil
-    func restore() throws {
+    func restore(registerConfigRollback: ((@escaping () -> Bool) -> Void)? = nil) throws {
         restoreCount += 1
         try onRestore?()
     }
@@ -528,6 +528,45 @@ struct RealConfigManagerProbe {
                       "RealConfig: failed publish must preserve outgoing cookies in \(db.path)")
             }
         }
+        let envPath = dotCodex.appendingPathComponent(".env")
+        let modelCatalog = dotCodex.appendingPathComponent(".aiusage-global-proxy-model-catalog.json")
+        let proxyConfig = Data("model = \"o3\"\nforced_login_method = \"api\"\nopenai_base_url = \"http://127.0.0.1:9000/v1\"\n".utf8)
+        let nativeConfig = Data("model = \"o3\"\n".utf8)
+        let catalogData = Data("{}".utf8)
+        var rollbackChecks: [Bool] = []
+        for isRestart in [false, true] {
+            try proxyStub.write(to: liveAuth)
+            try dataC.write(to: liveBak)
+            try dataD.write(to: liveStash)
+            try proxyConfig.write(to: configToml)
+            try nativeConfig.write(to: configBak)
+            try catalogData.write(to: modelCatalog)
+            try CodexNoProxyFixer.apply(openAIBaseURL: "http://127.0.0.1:9000/v1", openAIAPIKey: "sk-proxy")
+            let envData = try Data(contentsOf: envPath)
+            check(Darwin.chflags(liveBak.path, UInt32(UF_IMMUTABLE)) == 0, "RealConfig: mark proxy rollback .bak immutable")
+            let harness = ActivationHarness()
+            let target = ActivationTarget(authFileURL: managedB, expectedIdentity: identityB)
+            var failed = false
+            do {
+                if isRestart {
+                    try await harness.reapplySlice(selected: target, testCodexDir: dotCodex.path)
+                } else {
+                    harness.deactivateCodexProxyBeforeSwitch = {}
+                    try await harness.activateSlice(selected: target, testCodexDir: dotCodex.path)
+                }
+            } catch {
+                failed = true
+            }
+            _ = Darwin.chflags(liveBak.path, 0)
+            let authRestored = (try? Data(contentsOf: liveAuth)) == proxyStub && (try? Data(contentsOf: liveStash)) == dataD
+            let configRestored = (try? Data(contentsOf: configToml)) == proxyConfig
+            let configBackupRestored = (try? Data(contentsOf: configBak)) == nativeConfig
+            let envRestored = (try? Data(contentsOf: envPath)) == envData
+            let catalogRestored = (try? Data(contentsOf: modelCatalog)) == catalogData
+            print("PROXY_CONFIG_ROLLBACK restart=\(isRestart) failed=\(failed) auth=\(authRestored) config=\(configRestored) backup=\(configBackupRestored) env=\(envRestored) catalog=\(catalogRestored)")
+            rollbackChecks.append(failed && authRestored && configRestored && configBackupRestored && envRestored && catalogRestored)
+        }
+        check(rollbackChecks.allSatisfy { $0 }, "RealConfig: failed switch and restart must restore proxy config with proxy auth")
         print("REAL_CONFIG_MANAGER_PROBE_OK")
     }
 }
