@@ -300,7 +300,7 @@ final class CodexConfigManager {
 
     /// 还原 config.toml：有备份则整文覆盖回原文并删除备份；无备份则剥离受管理块（必要时删文件）。
     /// 无论 config 走哪条路径，都把暂存的 ChatGPT `auth.json` 还原回去。
-    func restore(registerConfigRollback: ((@escaping () -> Bool) -> Void)? = nil) throws {
+    func restore() throws {
         try validateManagedPathsNotInLegacyArchive()
         try migrateLegacySessionsIfNeeded()
         let stashedAuthData: Data?
@@ -356,23 +356,6 @@ final class CodexConfigManager {
         defer { isRestoringChatGPTAuth = false }
         var didWriteNewPendingMarker = false
         var mutatedPaths = Set<String>()
-        if let registerConfigRollback {
-            let configSnapshots = snapshots.filter { $0.path != authPath && $0.path != authBackupPath }
-            registerConfigRollback {
-                var restored = true
-                for snapshot in configSnapshots where mutatedPaths.contains(snapshot.path) {
-                    do {
-                        try self.restoreManagedFiles(from: [snapshot])
-                    } catch {
-                        restored = false
-                        codexConfigLog.error("Failed to roll back Codex proxy configuration")
-                    }
-                }
-                self.lastProxyAPIKey = previousProxyAPIKey
-                if restored && wasWatching && self.authDirWatch == nil { self.startAuthWatch() }
-                return restored
-            }
-        }
         do {
             if needsPendingMarker {
                 let hadPending = try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)
