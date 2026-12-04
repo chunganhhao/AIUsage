@@ -934,12 +934,6 @@ public enum CodexGlobalStateSync {
     }
 }
 
-public typealias CodexProxyConfigRollback = (_ authRestored: Bool) -> Bool
-
-public protocol CodexProxyConfigRollbackProviding {
-    func restore(registerConfigRollback: ((@escaping CodexProxyConfigRollback) -> Void)?) throws
-}
-
 public enum CodexCredentialPolicy {
     private static let policyLog = Logger(subsystem: "com.aiusage.quotabackend", category: "CodexCredentialPolicy")
 
@@ -2108,18 +2102,6 @@ public enum CodexCredentialPolicy {
             throw cookieStoreUnsafeError()
         }
         return try Data(contentsOf: URL(fileURLWithPath: backupPath))
-    }
-
-    public static func restoreCodexProxyConfig(
-        using manager: Any,
-        fallback: () throws -> Void,
-        registerRollback: @escaping (@escaping CodexProxyConfigRollback) -> Void
-    ) throws {
-        if let manager = manager as? CodexProxyConfigRollbackProviding {
-            try manager.restore(registerConfigRollback: registerRollback)
-        } else {
-            try fallback()
-        }
     }
 
     /// Restores `auth.json`, `auth.json.bak`, and (when supplied) the proxy stash file to their pre-attempt snapshots

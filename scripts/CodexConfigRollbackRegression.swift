@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import QuotaBackend
+import SQLite3
 
 enum AppSettings {
     struct Shared {
@@ -17,6 +18,37 @@ private func check(_ cond: @autoclosure () -> Bool, _ msg: String) {
         fputs("FAIL: \(msg)\n", stderr)
         exit(1)
     }
+}
+
+private func execSQL(_ dbPath: String, _ sql: String) {
+    var db: OpaquePointer?
+    check(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK && db != nil, "open \(dbPath)")
+    defer { if let db { sqlite3_close(db) } }
+    check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "sql \(sql)")
+}
+
+private func seedCookies(_ dbPath: String) {
+    execSQL(dbPath, """
+        CREATE TABLE IF NOT EXISTS cookies(host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL);
+        DELETE FROM cookies;
+        INSERT INTO cookies(host_key, name, value) VALUES
+            ('.chatgpt.com', '_puid', 'old-puid'),
+            ('.chatgpt.com', 'oai-sc', 'old-sc'),
+            ('.openai.com', '_cfuvid', 'old-cfuvid'),
+            ('github.com', '_gh_sess', 'keep-me');
+        """)
+}
+
+private func countCookies(_ dbPath: String, whereClause: String) -> Int {
+    var db: OpaquePointer?
+    check(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK && db != nil, "open \(dbPath)")
+    defer { if let db { sqlite3_close(db) } }
+    var stmt: OpaquePointer?
+    let q = "SELECT COUNT(*) FROM cookies WHERE \(whereClause)"
+    check(sqlite3_prepare_v2(db, q, -1, &stmt, nil) == SQLITE_OK && stmt != nil, "prep \(q)")
+    defer { sqlite3_finalize(stmt) }
+    check(sqlite3_step(stmt) == SQLITE_ROW, "step \(q)")
+    return Int(sqlite3_column_int(stmt, 0))
 }
 
 private func makeAuth(account: String, user: String, email: String, refresh: String) throws -> Data {
@@ -78,7 +110,15 @@ struct CodexConfigRollbackRegression {
         let liveStash = dotCodex.appendingPathComponent("auth.json.aiusage.bak")
         let configToml = dotCodex.appendingPathComponent("config.toml")
         let configBak = dotCodex.appendingPathComponent("config.toml.aiusage.bak")
-        defer { _ = Darwin.chflags(liveBak.path, 0) }
+        let pendingMarker = dotCodex.appendingPathComponent(".aiusage-cookie-cleanup-pending")
+        let appSupportCodex = home.appendingPathComponent("Library/Application Support/Codex", isDirectory: true)
+        let defaultCookies = appSupportCodex.appendingPathComponent("Default/Cookies")
+        let defaultJournal = "\(defaultCookies.path)-journal"
+        defer {
+            _ = Darwin.chflags(liveBak.path, 0)
+            _ = Darwin.chflags(defaultJournal, 0)
+            try? fm.removeItem(at: configBak)
+        }
 
         let envPath = dotCodex.appendingPathComponent(".env")
         let modelCatalog = dotCodex.appendingPathComponent(".aiusage-global-proxy-model-catalog.json")
@@ -159,6 +199,138 @@ struct CodexConfigRollbackRegression {
         let watchRestored = (try? Data(contentsOf: liveAuth)) == watchedProxyStub
         print("PROXY_CONFIG_ROLLBACK watchRestored=\(watchRestored)")
         check(watchRestored, "RealConfig: rolled back proxy must keep watching for auth changes")
+
+        // Case 1: preparedCookies.commit() throws codex_cookie_cleanup_failed after writeAuthFileWithBackup succeeds
+        try configManager.restore()
+        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path)
+        try fm.createDirectory(at: defaultCookies.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var cookieCommitChecks: [Bool] = []
+        for isRestart in [false, true] {
+            _ = Darwin.chflags(defaultJournal, 0)
+            try? fm.removeItem(atPath: defaultJournal)
+            seedCookies(defaultCookies.path)
+            try proxyStub.write(to: liveAuth)
+            try dataC.write(to: liveBak)
+            try dataD.write(to: liveStash)
+            try proxyConfig.write(to: configToml)
+            try nativeConfig.write(to: configBak)
+            if fm.fileExists(atPath: modelCatalog.path) {
+                try fm.removeItem(at: modelCatalog)
+            }
+            try catalogData.write(to: modelCatalog)
+            try CodexNoProxyFixer.apply(openAIBaseURL: "http://127.0.0.1:9000/v1", openAIAPIKey: "sk-proxy")
+            let envData = try Data(contentsOf: envPath)
+            try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path)
+
+            let harness = ActivationHarness()
+            harness.afterWriteAuthFileWithBackup = {
+                check(fm.fileExists(atPath: defaultJournal), "CookieCommitFailure: Default Cookies-journal must exist before commit")
+                check(Darwin.chflags(defaultJournal, UInt32(UF_IMMUTABLE)) == 0, "CookieCommitFailure: mark Default Cookies-journal immutable")
+            }
+            let target = ActivationTarget(authFileURL: managedB, expectedIdentity: identityB)
+            var caughtCode: String?
+            do {
+                if isRestart {
+                    try await harness.reapplySlice(selected: target, testCodexDir: dotCodex.path)
+                } else {
+                    harness.deactivateCodexProxyBeforeSwitch = {}
+                    try await harness.activateSlice(selected: target, testCodexDir: dotCodex.path)
+                }
+            } catch let err as ProviderError {
+                caughtCode = err.code
+            }
+            _ = Darwin.chflags(defaultJournal, 0)
+
+            let authRestored = (try? Data(contentsOf: liveAuth)) == proxyStub
+                && (try? Data(contentsOf: liveBak)) == dataC
+                && (try? Data(contentsOf: liveStash)) == dataD
+            let configRestored = (try? Data(contentsOf: configToml)) == proxyConfig
+                && (try? Data(contentsOf: configBak)) == nativeConfig
+                && (try? Data(contentsOf: envPath)) == envData
+                && (try? Data(contentsOf: modelCatalog)) == catalogData
+            let markerCleared = !fm.fileExists(atPath: pendingMarker.path)
+            let cookiesIntact = countCookies(defaultCookies.path, whereClause: "host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%'") == 3
+                && countCookies(defaultCookies.path, whereClause: "host_key = 'github.com'") == 1
+            print("PROXY_CONFIG_ROLLBACK cookieCommitFailure restart=\(isRestart) code=\(caughtCode ?? "nil") auth=\(authRestored) config=\(configRestored) markerCleared=\(markerCleared) cookiesIntact=\(cookiesIntact)")
+            cookieCommitChecks.append(caughtCode == "codex_cookie_cleanup_failed" && authRestored && configRestored && markerCleared && cookiesIntact)
+        }
+        try? fm.removeItem(at: appSupportCodex)
+        check(cookieCommitChecks.allSatisfy { $0 }, "RealConfig: codex_cookie_cleanup_failed must roll back auth, proxy config, pending marker, and cookies")
+
+        // Case 2a: configRestored == false with pending cookie cleanup -> codex_cookie_cleanup_incomplete & watcher stays off
+        try dataD.write(to: liveAuth)
+        try? fm.removeItem(at: liveBak)
+        try? fm.removeItem(at: liveStash)
+        try? fm.removeItem(at: configBak)
+        try? fm.removeItem(at: modelCatalog)
+        try? fm.removeItem(at: envPath)
+        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path)
+        try nativeConfig.write(to: configToml)
+        try fm.createDirectory(at: defaultCookies.deletingLastPathComponent(), withIntermediateDirectories: true)
+        seedCookies(defaultCookies.path)
+
+        try configManager.activate(baseURL: "http://127.0.0.1:9000/v1", bearerToken: "sk-proxy", model: "o3")
+        let partialWatchedStub = try Data(contentsOf: liveAuth)
+        try dataC.write(to: liveBak)
+        check(Darwin.chflags(liveBak.path, UInt32(UF_IMMUTABLE)) == 0, "PartialRollback2a: mark .bak immutable")
+        var partialCode2a: String?
+        do {
+            let harness = ActivationHarness()
+            harness.deactivateCodexProxyBeforeSwitch = {}
+            harness.beforeWriteAuthFileWithBackup = {
+                try fm.createDirectory(at: configBak, withIntermediateDirectories: true)
+            }
+            try await harness.activateSlice(
+                selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB),
+                testCodexDir: dotCodex.path
+            )
+        } catch let err as ProviderError {
+            partialCode2a = err.code
+        }
+        _ = Darwin.chflags(liveBak.path, 0)
+        try? fm.removeItem(at: configBak)
+        try? fm.removeItem(at: appSupportCodex)
+        let partialAuthRestored2a = (try? Data(contentsOf: liveAuth)) == partialWatchedStub
+            && (try? Data(contentsOf: liveStash)) == dataD
+        let pendingExists2a = fm.fileExists(atPath: pendingMarker.path)
+        try dataD.write(to: liveAuth, options: .atomic)
+        try await Task.sleep(for: .milliseconds(250))
+        let watcherStayedOff = (try? Data(contentsOf: liveAuth)) == dataD
+        print("PROXY_CONFIG_ROLLBACK partial2a code=\(partialCode2a ?? "nil") auth=\(partialAuthRestored2a) pending=\(pendingExists2a) watcherStayedOff=\(watcherStayedOff)")
+        check(partialCode2a == "codex_cookie_cleanup_incomplete" && partialAuthRestored2a && pendingExists2a && watcherStayedOff,
+              "RealConfig: configRestored == false with pending cookie cleanup must throw codex_cookie_cleanup_incomplete and keep authDirWatch off")
+
+        // Case 2b: configRestored == false without pending cookie cleanup -> codex_auth_rollback_incomplete
+        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path)
+        try? fm.removeItem(at: liveStash)
+        try? fm.removeItem(at: modelCatalog)
+        try? fm.removeItem(at: envPath)
+        try dataD.write(to: liveAuth)
+        try dataC.write(to: liveBak)
+        try proxyConfig.write(to: configToml)
+        try nativeConfig.write(to: configBak)
+        check(Darwin.chflags(liveBak.path, UInt32(UF_IMMUTABLE)) == 0, "PartialRollback2b: mark .bak immutable")
+        var partialCode2b: String?
+        do {
+            let harness = ActivationHarness()
+            harness.deactivateCodexProxyBeforeSwitch = {}
+            harness.beforeWriteAuthFileWithBackup = {
+                try fm.createDirectory(at: configBak, withIntermediateDirectories: true)
+            }
+            try await harness.activateSlice(
+                selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB),
+                testCodexDir: dotCodex.path
+            )
+        } catch let err as ProviderError {
+            partialCode2b = err.code
+        }
+        _ = Darwin.chflags(liveBak.path, 0)
+        try? fm.removeItem(at: configBak)
+        let partialAuthRestored2b = (try? Data(contentsOf: liveAuth)) == dataD
+        let noPendingMarker2b = !fm.fileExists(atPath: pendingMarker.path)
+        print("PROXY_CONFIG_ROLLBACK partial2b code=\(partialCode2b ?? "nil") auth=\(partialAuthRestored2b) noPending=\(noPendingMarker2b)")
+        check(partialCode2b == "codex_auth_rollback_incomplete" && partialAuthRestored2b && noPendingMarker2b,
+              "RealConfig: configRestored == false without pending cookie cleanup must throw codex_auth_rollback_incomplete")
         print("CODEX_CONFIG_ROLLBACK_REGRESSION_OK")
     }
 }

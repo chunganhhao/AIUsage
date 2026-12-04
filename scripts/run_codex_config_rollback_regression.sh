@@ -47,7 +47,11 @@ helpers = "\n".join([
     function_slice("    private static func loadJSON"),
     function_slice("    static func validateNativeCodexWriteTargets"),
     function_slice("    private func convertToCodexNativeFormat"),
-    function_slice("    func writeAuthFileWithBackup"),
+    function_slice("    func writeAuthFileWithBackup").replace(
+        "    func writeAuthFileWithBackup(",
+        "    private func realWriteAuthFileWithBackup(",
+        1
+    ),
 ])
 
 generated = """import Foundation
@@ -82,11 +86,19 @@ final class ActivationHarness {
     var deactivateCodexProxyBeforeSwitch: (@MainActor () async -> Void)? = nil
     var isCodexProxyActive: (() -> Bool)? = nil
     var isCodexProxyBusy: (() -> Bool)? = nil
+    var beforeWriteAuthFileWithBackup: (() throws -> Void)? = nil
+    var afterWriteAuthFileWithBackup: (() throws -> Void)? = nil
     private var isCodexProxyBlockingSwitch: Bool {
         isCodexProxyActive?() == true || isCodexProxyBusy?() == true
     }
     func isCodexDesktopRunning() -> Bool { false }
     func allKnownCodexOwnerHashes(excluding: String? = nil) -> Set<String> { [] }
+
+    func writeAuthFileWithBackup(targetDir: String, targetPath: String, data: Data, fm: FileManager, homeDirectory: String? = nil) throws {
+        try beforeWriteAuthFileWithBackup?()
+        try realWriteAuthFileWithBackup(targetDir: targetDir, targetPath: targetPath, data: data, fm: fm, homeDirectory: homeDirectory)
+        try afterWriteAuthFileWithBackup?()
+    }
 
     @MainActor
     func activateSlice(selected: ActivationTarget, testCodexDir: String) async throws {

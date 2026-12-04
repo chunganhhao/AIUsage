@@ -58,7 +58,8 @@ enum CodexConfigError: LocalizedError {
     }
 }
 
-final class CodexConfigManager: CodexProxyConfigRollbackProviding {
+final class CodexConfigManager {
+    typealias ProxyConfigRollback = (_ authRestored: Bool) -> Bool
     static let shared = CodexConfigManager()
 
     /// 账号与代理始终使用同一个内置 provider，避免会话固定到临时自定义 provider 后无法恢复。
@@ -304,7 +305,7 @@ final class CodexConfigManager: CodexProxyConfigRollbackProviding {
         try restore(registerConfigRollback: nil)
     }
 
-    func restore(registerConfigRollback: ((@escaping CodexProxyConfigRollback) -> Void)?) throws {
+    func restore(registerConfigRollback: ((@escaping ProxyConfigRollback) -> Void)?) throws {
         try validateManagedPathsNotInLegacyArchive()
         try migrateLegacySessionsIfNeeded()
         let stashedAuthData: Data?

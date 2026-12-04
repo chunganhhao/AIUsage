@@ -766,10 +766,9 @@ final class ProviderActivationManager: ObservableObject {
                     if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
                         try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
                     }
-                    var rollbackConfig: CodexProxyConfigRollback?
+                    var rollbackConfig: CodexConfigManager.ProxyConfigRollback?
                     do {
-                        let configManager = CodexConfigManager.shared
-                        try CodexCredentialPolicy.restoreCodexProxyConfig(using: configManager, fallback: configManager.restore) {
+                        try CodexConfigManager.shared.restore {
                             rollbackConfig = $0
                         }
                         try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
@@ -1129,10 +1128,9 @@ final class ProviderActivationManager: ObservableObject {
                     if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
                         try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
                     }
-                    var rollbackConfig: CodexProxyConfigRollback?
+                    var rollbackConfig: CodexConfigManager.ProxyConfigRollback?
                     do {
-                        let configManager = CodexConfigManager.shared
-                        try CodexCredentialPolicy.restoreCodexProxyConfig(using: configManager, fallback: configManager.restore) {
+                        try CodexConfigManager.shared.restore {
                             rollbackConfig = $0
                         }
                         try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
