@@ -30,6 +30,7 @@ jobs:
           bash scripts/run_codex_reset_cards_regression.sh
           bash scripts/run_global_proxy_cancellation_regression.sh
           bash scripts/run_common_config_regression.sh
+          bash scripts/run_codex_config_rollback_regression.sh
           bash scripts/run_proxy_usage_archive_regression.sh
           bash scripts/run_claude_desktop_regression.sh
       - name: Opt-in pool protection offline regression

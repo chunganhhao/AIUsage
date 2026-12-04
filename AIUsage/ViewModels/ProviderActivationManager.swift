@@ -766,11 +766,14 @@ final class ProviderActivationManager: ObservableObject {
                     if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
                         try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
                     }
+                    var rollbackConfig: CodexConfigManager.ProxyConfigRollback?
                     do {
-                        try CodexConfigManager.shared.restore()
+                        try CodexConfigManager.shared.restore {
+                            rollbackConfig = $0
+                        }
                         try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
                     } catch {
-                        let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                        let authRestored = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
                             targetPath: targetPath,
                             existingLiveData: existingLiveData,
                             existingBackupData: existingBackupData,
@@ -778,7 +781,8 @@ final class ProviderActivationManager: ObservableObject {
                             existingProxyStashData: existingProxyStashData,
                             fm: lockedFM
                         )
-                        if restoredCleanly {
+                        let configRestored = rollbackConfig?(authRestored) ?? true
+                        if authRestored && configRestored {
                             if !hadPendingCookieCleanup {
                                 try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
                             }
@@ -799,7 +803,7 @@ final class ProviderActivationManager: ObservableObject {
                         do {
                             _ = try preparedCookies.commit()
                         } catch let commitError as ProviderError where commitError.code == "codex_cookie_cleanup_failed" {
-                            let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                            let authRestored = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
                                 targetPath: targetPath,
                                 existingLiveData: existingLiveData,
                                 existingBackupData: existingBackupData,
@@ -807,7 +811,8 @@ final class ProviderActivationManager: ObservableObject {
                                 existingProxyStashData: existingProxyStashData,
                                 fm: lockedFM
                             )
-                            if restoredCleanly {
+                            let configRestored = rollbackConfig?(authRestored) ?? true
+                            if authRestored && configRestored {
                                 if !hadPendingCookieCleanup {
                                     try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
                                 }
@@ -1123,11 +1128,14 @@ final class ProviderActivationManager: ObservableObject {
                     if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
                         try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
                     }
+                    var rollbackConfig: CodexConfigManager.ProxyConfigRollback?
                     do {
-                        try CodexConfigManager.shared.restore()
+                        try CodexConfigManager.shared.restore {
+                            rollbackConfig = $0
+                        }
                         try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
                     } catch {
-                        let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                        let authRestored = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
                             targetPath: targetPath,
                             existingLiveData: existingLiveData,
                             existingBackupData: existingBackupData,
@@ -1135,7 +1143,8 @@ final class ProviderActivationManager: ObservableObject {
                             existingProxyStashData: existingProxyStashData,
                             fm: lockedFM
                         )
-                        if restoredCleanly {
+                        let configRestored = rollbackConfig?(authRestored) ?? true
+                        if authRestored && configRestored {
                             if !hadPendingCookieCleanup {
                                 try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
                             }
@@ -1156,7 +1165,7 @@ final class ProviderActivationManager: ObservableObject {
                         do {
                             _ = try preparedCookies.commit()
                         } catch let commitError as ProviderError where commitError.code == "codex_cookie_cleanup_failed" {
-                            let restoredCleanly = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
+                            let authRestored = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
                                 targetPath: targetPath,
                                 existingLiveData: existingLiveData,
                                 existingBackupData: existingBackupData,
@@ -1164,7 +1173,8 @@ final class ProviderActivationManager: ObservableObject {
                                 existingProxyStashData: existingProxyStashData,
                                 fm: lockedFM
                             )
-                            if restoredCleanly {
+                            let configRestored = rollbackConfig?(authRestored) ?? true
+                            if authRestored && configRestored {
                                 if !hadPendingCookieCleanup {
                                     try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
                                 }

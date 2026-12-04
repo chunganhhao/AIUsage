@@ -59,6 +59,7 @@ enum CodexConfigError: LocalizedError {
 }
 
 final class CodexConfigManager {
+    typealias ProxyConfigRollback = (_ authRestored: Bool) -> Bool
     static let shared = CodexConfigManager()
 
     /// 账号与代理始终使用同一个内置 provider，避免会话固定到临时自定义 provider 后无法恢复。
@@ -301,6 +302,10 @@ final class CodexConfigManager {
     /// 还原 config.toml：有备份则整文覆盖回原文并删除备份；无备份则剥离受管理块（必要时删文件）。
     /// 无论 config 走哪条路径，都把暂存的 ChatGPT `auth.json` 还原回去。
     func restore() throws {
+        try restore(registerConfigRollback: nil)
+    }
+
+    func restore(registerConfigRollback: ((@escaping ProxyConfigRollback) -> Void)?) throws {
         try validateManagedPathsNotInLegacyArchive()
         try migrateLegacySessionsIfNeeded()
         let stashedAuthData: Data?
@@ -356,6 +361,25 @@ final class CodexConfigManager {
         defer { isRestoringChatGPTAuth = false }
         var didWriteNewPendingMarker = false
         var mutatedPaths = Set<String>()
+        if let registerConfigRollback {
+            let configSnapshots = snapshots.filter { $0.path != authPath && $0.path != authBackupPath }
+            registerConfigRollback { authRestored in
+                var configRestored = true
+                for snapshot in configSnapshots where mutatedPaths.contains(snapshot.path) {
+                    do {
+                        try self.restoreManagedFiles(from: [snapshot])
+                    } catch {
+                        configRestored = false
+                        codexConfigLog.error("Failed to roll back Codex proxy configuration: \(String(describing: error), privacy: .private)")
+                    }
+                }
+                if authRestored && configRestored {
+                    self.lastProxyAPIKey = previousProxyAPIKey
+                    if wasWatching && self.authDirWatch == nil { self.startAuthWatch() }
+                }
+                return configRestored
+            }
+        }
         do {
             if needsPendingMarker {
                 let hadPending = try CodexCredentialPolicy.hasPendingCodexDesktopCookieCleanup(forCodexDir: codexDir)
@@ -1211,6 +1235,7 @@ final class CodexConfigManager {
         let path: String
         let data: Data?
         let permissions: NSNumber?
+        let symlinkDestination: String?
     }
 
     private func snapshotManagedFiles() throws -> [ManagedFileSnapshot] {
@@ -1222,14 +1247,18 @@ final class CodexConfigManager {
             CodexNoProxyFixer.envFilePath,
             globalProxyModelCatalogPath,
         ].map { path in
-            guard fileManager.fileExists(atPath: path) else {
-                return ManagedFileSnapshot(path: path, data: nil, permissions: nil)
-            }
             do {
+                var st = stat()
+                let isConfigSymlink = path != authPath && path != authBackupPath
+                    && Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+                let destination = isConfigSymlink ? try fileManager.destinationOfSymbolicLink(atPath: path) : nil
+                guard fileManager.fileExists(atPath: path) else {
+                    return ManagedFileSnapshot(path: path, data: nil, permissions: nil, symlinkDestination: destination)
+                }
                 let data = try Data(contentsOf: URL(fileURLWithPath: path))
                 let attributes = try? fileManager.attributesOfItem(atPath: path)
                 let permissions = attributes?[.posixPermissions] as? NSNumber
-                return ManagedFileSnapshot(path: path, data: data, permissions: permissions)
+                return ManagedFileSnapshot(path: path, data: data, permissions: permissions, symlinkDestination: destination)
             } catch {
                 codexConfigLog.error("Failed to snapshot Codex file \(path, privacy: .private): \(String(describing: error), privacy: .public)")
                 throw CodexConfigError.unreadableManagedFile((path as NSString).lastPathComponent)
@@ -1242,7 +1271,14 @@ final class CodexConfigManager {
             if let onlyPaths, !onlyPaths.contains(snapshot.path) {
                 continue
             }
-            if let data = snapshot.data {
+            if let destination = snapshot.symlinkDestination {
+                if (try? fileManager.destinationOfSymbolicLink(atPath: snapshot.path)) == destination { continue }
+                var st = stat()
+                if Darwin.lstat(snapshot.path, &st) == 0 {
+                    try fileManager.removeItem(atPath: snapshot.path)
+                }
+                try fileManager.createSymbolicLink(atPath: snapshot.path, withDestinationPath: destination)
+            } else if let data = snapshot.data {
                 var st = stat()
                 if Darwin.lstat(snapshot.path, &st) == 0,
                    (st.st_mode & S_IFMT) == S_IFREG,
@@ -1253,9 +1289,7 @@ final class CodexConfigManager {
                     }
                     continue
                 }
-                let directory = (snapshot.path as NSString).deletingLastPathComponent
-                try fileManager.createDirectory(atPath: directory, withIntermediateDirectories: true)
-                try data.write(to: URL(fileURLWithPath: snapshot.path), options: .atomic)
+                try CodexCredentialPolicy.writePrivateAuthData(data, to: URL(fileURLWithPath: snapshot.path), fm: fileManager)
                 if let permissions = snapshot.permissions {
                     try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: snapshot.path)
                 }
