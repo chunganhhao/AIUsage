@@ -750,7 +750,6 @@ final class ProviderActivationManager: ObservableObject {
                     let existingBackupData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: "\(targetPath).bak")
                     let proxyStashPath = "\(targetPath).aiusage.bak"
                     let existingProxyStashData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: proxyStashPath)
-                    let rollbackConfig = try CodexCredentialPolicy.snapshotCodexProxyConfigForRollback(forCodexDir: codexDir, fm: lockedFM)
                     CodexCredentialPolicy.flushLiveAuthToManagedCopies(
                         candidatePaths: existingProxyStashData != nil
                             ? [targetPath, "\(targetPath).bak", proxyStashPath]
@@ -767,8 +766,12 @@ final class ProviderActivationManager: ObservableObject {
                     if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
                         try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
                     }
+                    var rollbackConfig: CodexProxyConfigRollback?
                     do {
-                        try CodexConfigManager.shared.restore()
+                        let configManager = CodexConfigManager.shared
+                        try CodexCredentialPolicy.restoreCodexProxyConfig(using: configManager, fallback: configManager.restore) {
+                            rollbackConfig = $0
+                        }
                         try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
                     } catch {
                         let authRestored = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
@@ -779,7 +782,7 @@ final class ProviderActivationManager: ObservableObject {
                             existingProxyStashData: existingProxyStashData,
                             fm: lockedFM
                         )
-                        let configRestored = rollbackConfig()
+                        let configRestored = rollbackConfig?(authRestored) ?? true
                         if authRestored && configRestored {
                             if !hadPendingCookieCleanup {
                                 try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
@@ -809,7 +812,7 @@ final class ProviderActivationManager: ObservableObject {
                                 existingProxyStashData: existingProxyStashData,
                                 fm: lockedFM
                             )
-                            let configRestored = rollbackConfig()
+                            let configRestored = rollbackConfig?(authRestored) ?? true
                             if authRestored && configRestored {
                                 if !hadPendingCookieCleanup {
                                     try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
@@ -1110,7 +1113,6 @@ final class ProviderActivationManager: ObservableObject {
                     let existingBackupData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: "\(targetPath).bak")
                     let proxyStashPath = "\(targetPath).aiusage.bak"
                     let existingProxyStashData = try CodexCredentialPolicy.snapshotCodexBackupForRollback(at: proxyStashPath)
-                    let rollbackConfig = try CodexCredentialPolicy.snapshotCodexProxyConfigForRollback(forCodexDir: codexDir, fm: lockedFM)
                     CodexCredentialPolicy.flushLiveAuthToManagedCopies(
                         candidatePaths: existingProxyStashData != nil
                             ? [targetPath, "\(targetPath).bak", proxyStashPath]
@@ -1127,8 +1129,12 @@ final class ProviderActivationManager: ObservableObject {
                     if shouldTrackCookieCleanup && !hadPendingCookieCleanup {
                         try CodexCredentialPolicy.markCodexDesktopCookieCleanupPending(forCodexDir: codexDir, fm: lockedFM)
                     }
+                    var rollbackConfig: CodexProxyConfigRollback?
                     do {
-                        try CodexConfigManager.shared.restore()
+                        let configManager = CodexConfigManager.shared
+                        try CodexCredentialPolicy.restoreCodexProxyConfig(using: configManager, fallback: configManager.restore) {
+                            rollbackConfig = $0
+                        }
                         try self.writeAuthFileWithBackup(targetDir: codexDir, targetPath: targetPath, data: effectiveData, fm: lockedFM)
                     } catch {
                         let authRestored = CodexCredentialPolicy.rollbackNativeAuthAndBackup(
@@ -1139,7 +1145,7 @@ final class ProviderActivationManager: ObservableObject {
                             existingProxyStashData: existingProxyStashData,
                             fm: lockedFM
                         )
-                        let configRestored = rollbackConfig()
+                        let configRestored = rollbackConfig?(authRestored) ?? true
                         if authRestored && configRestored {
                             if !hadPendingCookieCleanup {
                                 try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)
@@ -1169,7 +1175,7 @@ final class ProviderActivationManager: ObservableObject {
                                 existingProxyStashData: existingProxyStashData,
                                 fm: lockedFM
                             )
-                            let configRestored = rollbackConfig()
+                            let configRestored = rollbackConfig?(authRestored) ?? true
                             if authRestored && configRestored {
                                 if !hadPendingCookieCleanup {
                                     try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: codexDir)

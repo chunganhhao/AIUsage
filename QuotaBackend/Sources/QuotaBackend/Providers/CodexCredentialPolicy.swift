@@ -934,6 +934,12 @@ public enum CodexGlobalStateSync {
     }
 }
 
+public typealias CodexProxyConfigRollback = (_ authRestored: Bool) -> Bool
+
+public protocol CodexProxyConfigRollbackProviding {
+    func restore(registerConfigRollback: ((@escaping CodexProxyConfigRollback) -> Void)?) throws
+}
+
 public enum CodexCredentialPolicy {
     private static let policyLog = Logger(subsystem: "com.aiusage.quotabackend", category: "CodexCredentialPolicy")
 
@@ -2104,66 +2110,15 @@ public enum CodexCredentialPolicy {
         return try Data(contentsOf: URL(fileURLWithPath: backupPath))
     }
 
-    public static func snapshotCodexProxyConfigForRollback(
-        forCodexDir codexDir: String,
-        fm: FileManager = .default
-    ) throws -> () -> Bool {
-        enum ConfigFile: Equatable {
-            case missing
-            case regular(Data, mode_t)
-            case symlink(String)
-        }
-        func snapshot(_ url: URL) throws -> ConfigFile {
-            guard !isLegacyCPAArchivePath(url.path) else {
-                throw ProviderError("read_only_archive", "Legacy CPA archive files are read-only.")
-            }
-            var st = stat()
-            guard Darwin.lstat(url.path, &st) == 0 else {
-                if errno == ENOENT { return .missing }
-                throw CocoaError(.fileReadUnknown)
-            }
-            switch st.st_mode & S_IFMT {
-            case S_IFREG: return .regular(try Data(contentsOf: url), st.st_mode & 0o777)
-            case S_IFLNK: return .symlink(try fm.destinationOfSymbolicLink(atPath: url.path))
-            default: throw CocoaError(.fileReadUnknown)
-            }
-        }
-
-        let directory = URL(fileURLWithPath: codexDir, isDirectory: true)
-        let urls = ["config.toml", "config.toml.aiusage.bak", ".env", ".aiusage-global-proxy-model-catalog.json"]
-            .map { directory.appendingPathComponent($0) }
-        let snapshots = try urls.map { ($0, try snapshot($0)) }
-        return {
-            var restored = true
-            for (url, previous) in snapshots {
-                do {
-                    let current = try snapshot(url)
-                    guard previous != current else { continue }
-                    if case .symlink = current {
-                        throw CocoaError(.fileWriteUnknown)
-                    }
-                    switch previous {
-                    case .missing:
-                        try fm.removeItem(at: url)
-                    case .regular(let bytes, let mode):
-                        if case .regular(let currentBytes, _) = current, currentBytes == bytes {
-                            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
-                        } else {
-                            try writePrivateAuthData(bytes, to: url, fm: fm)
-                            if mode != 0o600 {
-                                try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
-                            }
-                        }
-                    case .symlink(let destination):
-                        if current != .missing { try fm.removeItem(at: url) }
-                        try fm.createSymbolicLink(atPath: url.path, withDestinationPath: destination)
-                    }
-                } catch {
-                    restored = false
-                    policyLog.error("Failed to restore Codex proxy configuration")
-                }
-            }
-            return restored
+    public static func restoreCodexProxyConfig(
+        using manager: Any,
+        fallback: () throws -> Void,
+        registerRollback: @escaping (@escaping CodexProxyConfigRollback) -> Void
+    ) throws {
+        if let manager = manager as? CodexProxyConfigRollbackProviding {
+            try manager.restore(registerConfigRollback: registerRollback)
+        } else {
+            try fallback()
         }
     }
 

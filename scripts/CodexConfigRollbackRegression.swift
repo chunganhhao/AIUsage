@@ -82,6 +82,7 @@ struct CodexConfigRollbackRegression {
 
         let envPath = dotCodex.appendingPathComponent(".env")
         let modelCatalog = dotCodex.appendingPathComponent(".aiusage-global-proxy-model-catalog.json")
+        let catalogTarget = home.appendingPathComponent("catalog-source.json")
         let proxyConfig = Data("model = \"o3\"\nforced_login_method = \"api\"\nopenai_base_url = \"http://127.0.0.1:9000/v1\"\n".utf8)
         let nativeConfig = Data("model = \"o3\"\n".utf8)
         let catalogData = Data("{}".utf8)
@@ -92,7 +93,15 @@ struct CodexConfigRollbackRegression {
             try dataD.write(to: liveStash)
             try proxyConfig.write(to: configToml)
             try nativeConfig.write(to: configBak)
-            try catalogData.write(to: modelCatalog)
+            if isRestart {
+                if fm.fileExists(atPath: modelCatalog.path) {
+                    try fm.removeItem(at: modelCatalog)
+                }
+                try catalogData.write(to: catalogTarget)
+                try fm.createSymbolicLink(at: modelCatalog, withDestinationURL: catalogTarget)
+            } else {
+                try catalogData.write(to: modelCatalog)
+            }
             try CodexNoProxyFixer.apply(openAIBaseURL: "http://127.0.0.1:9000/v1", openAIAPIKey: "sk-proxy")
             let envData = try Data(contentsOf: envPath)
             check(Darwin.chflags(liveBak.path, UInt32(UF_IMMUTABLE)) == 0, "RealConfig: mark proxy rollback .bak immutable")
@@ -115,10 +124,41 @@ struct CodexConfigRollbackRegression {
             let configBackupRestored = (try? Data(contentsOf: configBak)) == nativeConfig
             let envRestored = (try? Data(contentsOf: envPath)) == envData
             let catalogRestored = (try? Data(contentsOf: modelCatalog)) == catalogData
+                && (!isRestart || (try? fm.destinationOfSymbolicLink(atPath: modelCatalog.path)) == catalogTarget.path)
             print("PROXY_CONFIG_ROLLBACK restart=\(isRestart) failed=\(failed) auth=\(authRestored) config=\(configRestored) backup=\(configBackupRestored) env=\(envRestored) catalog=\(catalogRestored)")
             rollbackChecks.append(failed && authRestored && configRestored && configBackupRestored && envRestored && catalogRestored)
         }
         check(rollbackChecks.allSatisfy { $0 }, "RealConfig: failed switch and restart must restore proxy config with proxy auth")
+
+        let configManager = CodexConfigManager.shared
+        try configManager.restore()
+        try CodexCredentialPolicy.clearCodexDesktopCookieCleanupPending(forCodexDir: dotCodex.path)
+        try configManager.activate(baseURL: "http://127.0.0.1:9000/v1", bearerToken: "sk-proxy", model: "o3")
+        let watchedProxyStub = try Data(contentsOf: liveAuth)
+        check(Darwin.chflags(liveBak.path, UInt32(UF_IMMUTABLE)) == 0, "RealConfig: mark watched proxy .bak immutable")
+        var watchedSwitchFailed = false
+        do {
+            let harness = ActivationHarness()
+            harness.deactivateCodexProxyBeforeSwitch = {}
+            try await harness.activateSlice(
+                selected: ActivationTarget(authFileURL: managedB, expectedIdentity: identityB),
+                testCodexDir: dotCodex.path
+            )
+        } catch {
+            watchedSwitchFailed = true
+        }
+        _ = Darwin.chflags(liveBak.path, 0)
+        check(watchedSwitchFailed && (try? Data(contentsOf: liveAuth)) == watchedProxyStub,
+              "RealConfig: failed switch must restore the watched proxy auth stub")
+        try dataD.write(to: liveAuth, options: .atomic)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while clock.now < deadline && (try? Data(contentsOf: liveAuth)) != watchedProxyStub {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let watchRestored = (try? Data(contentsOf: liveAuth)) == watchedProxyStub
+        print("PROXY_CONFIG_ROLLBACK watchRestored=\(watchRestored)")
+        check(watchRestored, "RealConfig: rolled back proxy must keep watching for auth changes")
         print("CODEX_CONFIG_ROLLBACK_REGRESSION_OK")
     }
 }
