@@ -86,10 +86,14 @@ enum ActivationStateResult {
 }
 
 final class CodexConfigManager {
+    typealias ProxyConfigRollback = (_ authRestored: Bool) -> Bool
     static let shared = CodexConfigManager()
     var restoreCount = 0
     var onRestore: (() throws -> Void)? = nil
     func restore() throws {
+        try restore(registerConfigRollback: nil)
+    }
+    func restore(registerConfigRollback: ((@escaping ProxyConfigRollback) -> Void)?) throws {
         restoreCount += 1
         try onRestore?()
     }
