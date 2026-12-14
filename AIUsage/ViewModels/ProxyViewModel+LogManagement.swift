@@ -6,14 +6,18 @@ extension ProxyViewModel {
 
     // MARK: - Statistics Management
 
-    func loadStatistics() {
+    func loadStatistics(notify: Bool = true) {
         guard let data = UserDefaults.standard.data(forKey: DefaultsKey.proxyStatistics) else {
             return
         }
 
         do {
             statistics = try JSONDecoder().decode([String: ProxyStatistics].self, from: data)
-            flushLogsRefresh()
+            if notify {
+                flushLogsRefresh()
+            } else {
+                invalidateLogCaches()
+            }
         } catch {
             logPersistenceError("load proxy statistics", error: error)
         }
@@ -21,6 +25,7 @@ extension ProxyViewModel {
 
     /// 主线程只取值快照，JSON 编码与 UserDefaults 写入在持久化队列上执行。
     func saveStatistics() {
+        guard hasLoadedStatisticsAndLogs else { return }
         let snapshot = statistics
         ProxyPersistence.queue.async {
             do {
@@ -33,6 +38,7 @@ extension ProxyViewModel {
     }
 
     func recordRequest(_ log: ProxyRequestLog) {
+        ensureLogsLoadedIfNeeded(notify: false)
         var stats = statistics[log.configId] ?? .empty
         stats.totalRequests += 1
         if log.success {
@@ -95,6 +101,7 @@ extension ProxyViewModel {
     func flushPersistence() {
         persistenceWorkItem?.cancel()
         persistenceWorkItem = nil
+        guard hasLoadedStatisticsAndLogs else { return }
         // 折叠脏日期进永久归档须早于 saveLogs（后者会清空 logsDirtyDays）。
         foldDaysIntoUsageArchive(logsDirtyDays)
         saveStatistics()
@@ -113,6 +120,7 @@ extension ProxyViewModel {
     /// Fill in pricing for logs that were recorded before their model had a configured price.
     /// Logs with existing non-zero costs are preserved as-is.
     func recalculateCosts(for configId: String) {
+        ensureLogsLoadedIfNeeded(notify: false)
         guard let config = configurations.first(where: { $0.id == configId }),
               let logs = recentLogs[configId] else { return }
 
@@ -180,7 +188,7 @@ extension ProxyViewModel {
     // to avoid rewriting the entire log corpus on every proxied request.
     // Only days that received new entries are written during each persistence cycle.
 
-    func loadLogs() {
+    func loadLogs(notify: Bool = true) {
         let fm = FileManager.default
         let shardDir = URL(fileURLWithPath: logsShardDirPath, isDirectory: true)
 
@@ -204,8 +212,12 @@ extension ProxyViewModel {
         loadShardFiles(from: shardDir)
         // 裁剪前先把所有已加载日期折叠进永久用量归档，确保即将被裁剪的日期不丢聚合值。
         foldAllLoadedDaysIntoUsageArchive()
-        pruneOldLogs()
-        flushLogsRefresh()
+        pruneOldLogs(notify: notify)
+        if notify {
+            flushLogsRefresh()
+        } else {
+            invalidateLogCaches()
+        }
     }
 
     /// 主线程只做日志字典快照（CoW，O(1)），按日过滤、JSON 编码与写盘
@@ -252,7 +264,7 @@ extension ProxyViewModel {
         }
     }
 
-    func pruneOldLogs() {
+    func pruneOldLogs(notify: Bool = true) {
         let cutoff = Calendar.current.date(byAdding: .day, value: -logRetentionDays, to: Date()) ?? .distantPast
         let cutoffKey = shardDayKey(cutoff)
 
@@ -285,11 +297,16 @@ extension ProxyViewModel {
         }
 
         if pruned {
-            flushLogsRefresh()
+            if notify {
+                flushLogsRefresh()
+            } else {
+                invalidateLogCaches()
+            }
         }
     }
 
     func clearLogs(for configId: String) {
+        ensureLogsLoadedIfNeeded(notify: false)
         guard let logs = recentLogs[configId], !logs.isEmpty else { return }
         let dayKeys = Set(logs.map { shardDayKey($0.timestamp) })
         retainUsageBeforeRemovingLogs([configId: logs])
@@ -300,6 +317,7 @@ extension ProxyViewModel {
     }
 
     func clearAllLogs() {
+        ensureLogsLoadedIfNeeded(notify: false)
         retainUsageBeforeRemovingLogs(recentLogs)
         recentLogs.removeAll()
         logsDirtyDays.removeAll()

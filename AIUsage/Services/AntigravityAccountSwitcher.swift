@@ -56,6 +56,7 @@ struct AntigravityIDECandidatePayload: Equatable {
     let expiryDate: Date?
     let idToken: String?
     let projectId: String?
+    let userScope: String?
 
     init(
         email: String?,
@@ -65,7 +66,8 @@ struct AntigravityIDECandidatePayload: Equatable {
         databasePath: String,
         expiryDate: Date? = nil,
         idToken: String? = nil,
-        projectId: String? = nil
+        projectId: String? = nil,
+        userScope: String? = nil
     ) {
         self.email = email
         self.name = name
@@ -75,6 +77,7 @@ struct AntigravityIDECandidatePayload: Equatable {
         self.expiryDate = expiryDate
         self.idToken = idToken
         self.projectId = projectId
+        self.userScope = userScope
     }
 }
 
@@ -108,6 +111,8 @@ struct AntigravityEnvironmentSummary: Equatable {
     let artifactReviewPolicy: String?
     let securityMode: String?
     let workspaceCount: Int
+    let activeProjectId: String?
+    let activeWorkspaceVerified: Bool
 
     init(
         isAppInstalled: Bool,
@@ -125,7 +130,9 @@ struct AntigravityEnvironmentSummary: Equatable {
         executionPolicy: String? = nil,
         artifactReviewPolicy: String? = nil,
         securityMode: String? = nil,
-        workspaceCount: Int = 0
+        workspaceCount: Int = 0,
+        activeProjectId: String? = nil,
+        activeWorkspaceVerified: Bool = false
     ) {
         self.isAppInstalled = isAppInstalled
         self.isAppRunning = isAppRunning
@@ -143,6 +150,8 @@ struct AntigravityEnvironmentSummary: Equatable {
         self.artifactReviewPolicy = artifactReviewPolicy
         self.securityMode = securityMode
         self.workspaceCount = workspaceCount
+        self.activeProjectId = activeProjectId
+        self.activeWorkspaceVerified = activeWorkspaceVerified
     }
 
     static let empty = AntigravityEnvironmentSummary(
@@ -163,6 +172,7 @@ enum AntigravityAccountSwitcher {
     static let bundleIdentifier = "com.google.antigravity"
     static let keyringService = "gemini"
     static let keyringAccount = "antigravity"
+    static let unifiedKeyringAccount = "antigravity-unified"
     static let keyringBase64Prefix = "go-keyring-base64:"
     static let keyringHexPrefix = "go-keyring-encoded:"
 
@@ -175,8 +185,7 @@ enum AntigravityAccountSwitcher {
     private static let snapshotStoredTokenRefreshKey = "storedTokenRefreshToken"
 
     private static let keyringCacheLock = NSLock()
-    private static var cachedLiveKeyringEntry: (secret: String, modifiedAt: Date?)?
-    private static var cachedLiveKeyringTimestamp: Date = .distantPast
+    private static var cachedLiveKeyringEntries: [String: (entry: (secret: String, modifiedAt: Date?)?, timestamp: Date)] = [:]
 
     // MARK: - Paths
 
@@ -199,6 +208,17 @@ enum AntigravityAccountSwitcher {
 
     static func credentialUserScopePath(homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
         "\(homeDirectory)/Library/Application Support/Antigravity/credential-user-scope"
+    }
+
+    static func readCredentialUserScope(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> String? {
+        let path = credentialUserScopePath(homeDirectory: homeDirectory)
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     static func computeUserScope(fromIDToken idToken: String?) -> String? {
@@ -234,6 +254,10 @@ enum AntigravityAccountSwitcher {
         "\(homeDirectory)/.gemini/.keychain-gemini-antigravity"
     }
 
+    static func testUnifiedKeyringFilePath(homeDirectory: String) -> String {
+        "\(homeDirectory)/.gemini/.keychain-gemini-antigravity-unified"
+    }
+
     private static func isRealUserHomeDirectory(_ homeDirectory: String) -> Bool {
         let lhs = URL(fileURLWithPath: homeDirectory).standardizedFileURL.path
         let rhs = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path).standardizedFileURL.path
@@ -245,6 +269,9 @@ enum AntigravityAccountSwitcher {
     ) -> String {
         if let best = resolveActiveStorageCandidates(homeDirectory: homeDirectory).first {
             return best.displayPath
+        }
+        if FileManager.default.fileExists(atPath: credentialUserScopePath(homeDirectory: homeDirectory)) {
+            return "Keychain (gemini/antigravity-unified)"
         }
         if FileManager.default.fileExists(atPath: appStoragePath(homeDirectory: homeDirectory)) {
             return "Keychain (gemini/antigravity)"
@@ -383,10 +410,13 @@ enum AntigravityAccountSwitcher {
     }
 
     static func readKeyringRawEntry(
+        account: String = keyringAccount,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> (secret: String, modifiedAt: Date?)? {
         if !isRealUserHomeDirectory(homeDirectory) {
-            let path = testKeyringFilePath(homeDirectory: homeDirectory)
+            let path = account == unifiedKeyringAccount
+                ? testUnifiedKeyringFilePath(homeDirectory: homeDirectory)
+                : testKeyringFilePath(homeDirectory: homeDirectory)
             guard let data = FileManager.default.contents(atPath: path),
                   let secret = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !secret.isEmpty else {
@@ -396,19 +426,18 @@ enum AntigravityAccountSwitcher {
         }
 
         keyringCacheLock.lock()
-        if Date().timeIntervalSince(cachedLiveKeyringTimestamp) < 1.0 {
-            let cached = cachedLiveKeyringEntry
+        if let cached = cachedLiveKeyringEntries[account],
+           Date().timeIntervalSince(cached.timestamp) < 1.0 {
             keyringCacheLock.unlock()
-            return cached
+            return cached.entry
         }
         keyringCacheLock.unlock()
 
         guard let secretRes = runSecurityCommand(arguments: [
-            "find-generic-password", "-s", keyringService, "-wa", keyringAccount
+            "find-generic-password", "-s", keyringService, "-wa", account
         ]), secretRes.exitCode == 0 else {
             keyringCacheLock.lock()
-            cachedLiveKeyringEntry = nil
-            cachedLiveKeyringTimestamp = Date()
+            cachedLiveKeyringEntries[account] = (entry: nil, timestamp: Date())
             keyringCacheLock.unlock()
             return nil
         }
@@ -418,15 +447,14 @@ enum AntigravityAccountSwitcher {
 
         var modifiedAt: Date?
         if let metaRes = runSecurityCommand(arguments: [
-            "find-generic-password", "-s", keyringService, "-a", keyringAccount
+            "find-generic-password", "-s", keyringService, "-a", account
         ]), metaRes.exitCode == 0 {
             modifiedAt = parseKeychainAttributesModificationDate(metaRes.stdout)
         }
 
         let entry = (secret: secret, modifiedAt: modifiedAt)
         keyringCacheLock.lock()
-        cachedLiveKeyringEntry = entry
-        cachedLiveKeyringTimestamp = Date()
+        cachedLiveKeyringEntries[account] = (entry: entry, timestamp: Date())
         keyringCacheLock.unlock()
         return entry
     }
@@ -461,8 +489,7 @@ enum AntigravityAccountSwitcher {
         }
 
         keyringCacheLock.lock()
-        cachedLiveKeyringEntry = (secret: clean, modifiedAt: Date())
-        cachedLiveKeyringTimestamp = Date()
+        cachedLiveKeyringEntries[keyringAccount] = (entry: (secret: clean, modifiedAt: Date()), timestamp: Date())
         keyringCacheLock.unlock()
     }
 
@@ -480,54 +507,53 @@ enum AntigravityAccountSwitcher {
         let expiryDate: Date?
         let idToken: String?
         let projectId: String?
+        let userScope: String?
     }
 
     // Authoritative storage resolution shared across detection, IDE import, and default refresh extraction:
-    //   - Tier 2 (Antigravity 2.0 CompositeTokenStorage): Keyring (gemini/antigravity) and ~/.gemini/jetski-standalone-oauth-token.
-    //     Within Tier 2, the more recently modified authenticated StoredToken wins (tie-breaker: Keyring > standalone).
-    //   - Tier 1 (Legacy Antigravity 1.x): state.vscdb. Used only when Tier 2 has no authenticated StoredToken,
-    //     so non-auth SQLite writes (e.g. window.layout) never override an active Antigravity 2.0 Keyring/standalone session.
+    //   - Tier 4 (Antigravity 2.40+ Selector-Matched Unified Keyring): gemini/antigravity-unified matching
+    //     credential-user-scope beats all other stores regardless of timestamps or malformed legacy entries.
+    //   - Tier 3 (Selector-Matched Legacy Keyring / Standalone): legacy gemini/antigravity or standalone file whose
+    //     ID token matches credential-user-scope beats unbound records regardless of timestamps.
+    //   - Tier 2 (Unbound CompositeTokenStorage): unbound Keyring or standalone token ranked by mtime then priority
+    //     (fails closed when an active selector has conflicting unbound emails and no Tier 3/4 match).
+    //   - Tier 1 (Legacy Antigravity 1.x): state.vscdb. Used only when Tier 2–4 has no authenticated StoredToken and no
+    //     Antigravity 2.x credential-user-scope / unified Keyring migration evidence invalidates the SQLite row.
     private static func resolveActiveStorageCandidates(
         homeDirectory: String
     ) -> [StorageCandidate] {
-        var candidates: [StorageCandidate] = []
-
-        if let keyring = detectAccountFromKeyring(homeDirectory: homeDirectory) {
-            candidates.append(StorageCandidate(
-                account: keyring.account,
-                accessToken: keyring.accessToken,
-                refreshToken: keyring.refreshToken,
-                tier: 2,
-                modifiedAt: keyring.modifiedAt ?? .distantPast,
-                priority: 3,
-                displayPath: "Keychain (gemini/antigravity)",
-                sourcePath: "Keychain (gemini/antigravity)",
-                expiryDate: keyring.expiryDate,
-                idToken: keyring.idToken,
-                projectId: keyring.projectId
-            ))
+        let preferredScope = readCredentialUserScope(homeDirectory: homeDirectory)
+        guard var candidates = resolveKeyringCandidates(
+            homeDirectory: homeDirectory,
+            preferredScope: preferredScope
+        ) else {
+            return []
         }
 
         let standalonePath = standaloneTokenPath(homeDirectory: homeDirectory)
-        if let standalone = detectAccountFromStandaloneFile(at: standalonePath) {
+        if let standalone = detectAccountFromStandaloneFile(at: standalonePath, preferredUserScope: preferredScope) {
             let mtime = fileModificationDate(atPath: standalonePath) ?? .distantPast
             candidates.append(StorageCandidate(
                 account: standalone.account,
                 accessToken: standalone.accessToken,
                 refreshToken: standalone.refreshToken,
-                tier: 2,
+                tier: standalone.isScopeMatched ? 3 : 2,
                 modifiedAt: mtime,
                 priority: 2,
                 displayPath: "~/.gemini/jetski-standalone-oauth-token",
                 sourcePath: standalonePath,
                 expiryDate: standalone.expiryDate,
                 idToken: standalone.idToken,
-                projectId: standalone.projectId
+                projectId: standalone.projectId,
+                userScope: preferredScope
             ))
         }
 
         let dbPath = primaryDBPath(homeDirectory: homeDirectory)
-        if FileManager.default.fileExists(atPath: dbPath),
+        let hasUnifiedMigrationEvidence = FileManager.default.fileExists(atPath: credentialUserScopePath(homeDirectory: homeDirectory))
+            || readKeyringRawEntry(account: unifiedKeyringAccount, homeDirectory: homeDirectory) != nil
+        if !hasUnifiedMigrationEvidence,
+           FileManager.default.fileExists(atPath: dbPath),
            let detectedDB = detectAccountFromDB(at: dbPath) {
             let mtime = sqliteModificationDate(atPath: dbPath) ?? .distantPast
             candidates.append(StorageCandidate(
@@ -541,11 +567,12 @@ enum AntigravityAccountSwitcher {
                 sourcePath: dbPath,
                 expiryDate: nil,
                 idToken: nil,
-                projectId: nil
+                projectId: nil,
+                userScope: preferredScope
             ))
         }
 
-        return candidates.sorted { lhs, rhs in
+        let sorted = candidates.sorted { lhs, rhs in
             if lhs.tier != rhs.tier {
                 return lhs.tier > rhs.tier
             }
@@ -554,6 +581,107 @@ enum AntigravityAccountSwitcher {
             }
             return lhs.priority > rhs.priority
         }
+        if preferredScope != nil,
+           let topTier = sorted.first?.tier,
+           topTier < 3 {
+            let distinctEmails = Set(sorted.compactMap { normalizeEmail($0.account.email) })
+            if distinctEmails.count > 1 {
+                return []
+            }
+        }
+        return sorted
+    }
+
+    struct LiveActiveDetection: Equatable {
+        let account: AntigravityDetectedAccount
+        let projectId: String?
+        let storageDisplayPath: String
+        let isWorkspaceVerified: Bool
+
+        init(
+            account: AntigravityDetectedAccount,
+            projectId: String?,
+            storageDisplayPath: String,
+            isWorkspaceVerified: Bool = true
+        ) {
+            self.account = account
+            self.projectId = projectId
+            self.storageDisplayPath = storageDisplayPath
+            self.isWorkspaceVerified = isWorkspaceVerified
+        }
+    }
+
+    /// Detects the active Antigravity IDE account, prioritizing the live running `language_server`
+    /// loopback RPC session (Antigravity 2.40.0+ unified token storage) before falling back to
+    /// Keychain / standalone / legacy SQLite storage.
+    static func detectActiveAccountLive(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        probeLiveSession: (() async -> AntigravityProvider.LocalActiveSessionInfo?)? = nil
+    ) async -> LiveActiveDetection? {
+        let session: AntigravityProvider.LocalActiveSessionInfo?
+        if let probeLiveSession {
+            session = await probeLiveSession()
+        } else {
+            switch await AntigravityProvider(homeDirectory: homeDirectory)
+                .probeLocalActiveSessionResult(allowCached: false, resolveSummaryProject: true) {
+            case .session(let info):
+                session = info
+            case .conflict(let info):
+                guard let info else {
+                    return LiveActiveDetection(
+                        account: AntigravityDetectedAccount(
+                            email: nil,
+                            name: nil,
+                            hasAccessToken: false,
+                            hasRefreshToken: false
+                        ),
+                        projectId: nil,
+                        storageDisplayPath: "Antigravity IDE (Loopback RPC)",
+                        isWorkspaceVerified: false
+                    )
+                }
+                session = info
+            case .unavailable:
+                session = nil
+            }
+        }
+        if let session {
+            let email = session.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !email.isEmpty && email.contains("@") {
+                let name = email.components(separatedBy: "@").first ?? email
+                return LiveActiveDetection(
+                    account: AntigravityDetectedAccount(
+                        email: email,
+                        name: name,
+                        hasAccessToken: true,
+                        hasRefreshToken: false
+                    ),
+                    projectId: session.projectId,
+                    storageDisplayPath: "Antigravity IDE (Loopback RPC)",
+                    isWorkspaceVerified: session.isWorkspaceVerified
+                )
+            }
+            return LiveActiveDetection(
+                account: AntigravityDetectedAccount(
+                    email: nil,
+                    name: nil,
+                    hasAccessToken: false,
+                    hasRefreshToken: false
+                ),
+                projectId: nil,
+                storageDisplayPath: "Antigravity IDE (Loopback RPC)",
+                isWorkspaceVerified: false
+            )
+        }
+        guard let storage = resolveActiveStorageCandidates(homeDirectory: homeDirectory).first else {
+            return nil
+        }
+        return LiveActiveDetection(
+            account: storage.account,
+            projectId: storage.projectId,
+            storageDisplayPath: storage.displayPath,
+            isWorkspaceVerified: AntigravityProvider.normalizedProjectId(storage.projectId) != nil
+        )
     }
 
     static func detectActiveAccount(
@@ -587,38 +715,211 @@ enum AntigravityAccountSwitcher {
         let expiryDate: Date?
         let idToken: String?
         let projectId: String?
+        let isScopeMatched: Bool
     }
 
-    private static func parseStoredTokenJSON(_ data: Data) -> ParsedStoredToken? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    private static func jwtEmailClaim(from idToken: String?) -> String? {
+        guard let raw = idToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
             return nil
         }
-        let token = (json["token"] as? [String: Any]) ?? json
-        let access = ((token["access_token"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let refresh = ((token["refresh_token"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let segments = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 2 else { return nil }
+        var b64 = String(segments[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = b64.count % 4
+        if remainder > 0 {
+            b64 += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let payloadData = Data(base64Encoded: b64),
+              let claims = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+              let email = (claims["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              email.contains("@") else {
+            return nil
+        }
+        return email
+    }
+
+    private static func isUserScopeKey(_ key: String) -> Bool {
+        guard key.hasPrefix("u"), key.count >= 9 else { return false }
+        return key.dropFirst().allSatisfy { $0.isHexDigit }
+    }
+
+    private static func parseStoredTokenObject(
+        _ json: [String: Any],
+        preferredUserScope: String? = nil,
+        hasExternalSelector: Bool? = nil,
+        matchedScopeKey: Bool = false,
+        depth: Int = 0
+    ) -> ParsedStoredToken? {
+        guard depth <= 2 else { return nil }
+        let selectorActive = hasExternalSelector ?? (preferredUserScope != nil)
+
+        // Reject mixed ambiguous shapes (scoped map + flat token/identity fields, or multiple scoped containers).
+        let hasFlatFields = json["token"] != nil
+            || json["access_token"] != nil
+            || json["refresh_token"] != nil
+            || json["id_token"] != nil
+            || json["id_token_email"] != nil
+        let scopedContainers = ["scopes", "users", "accounts"].compactMap { key -> [String: Any]? in
+            guard let map = json[key] as? [String: Any], !map.isEmpty else { return nil }
+            return map
+        }
+        let scopeKeys = json.keys.filter { isUserScopeKey($0) }
+        let hasScopedMap = !scopedContainers.isEmpty || !scopeKeys.isEmpty
+        if hasScopedMap && hasFlatFields {
+            return nil
+        }
+        if scopedContainers.count > 1 || (!scopedContainers.isEmpty && !scopeKeys.isEmpty) {
+            return nil
+        }
+
+        // Support Antigravity 2.40+ unified Keychain envelopes keyed by user scope (`u<sha256[:16]>`).
+        if let scopedMap = scopedContainers.first {
+            if let preferred = preferredUserScope {
+                guard let match = scopedMap[preferred] as? [String: Any] else {
+                    return nil
+                }
+                return parseStoredTokenObject(
+                    match,
+                    preferredUserScope: preferred,
+                    hasExternalSelector: selectorActive,
+                    matchedScopeKey: true,
+                    depth: depth + 1
+                )
+            }
+            if scopedMap.count == 1,
+               let (onlyKey, onlyValue) = scopedMap.first,
+               let only = onlyValue as? [String: Any] {
+                return parseStoredTokenObject(
+                    only,
+                    preferredUserScope: isUserScopeKey(onlyKey) ? onlyKey : nil,
+                    hasExternalSelector: false,
+                    matchedScopeKey: false,
+                    depth: depth + 1
+                )
+            }
+            return nil
+        }
+
+        if !scopeKeys.isEmpty {
+            let scopeEntries = json.filter { isUserScopeKey($0.key) && ($0.value is [String: Any]) }
+            guard scopeEntries.count == scopeKeys.count else {
+                return nil
+            }
+            if let preferred = preferredUserScope {
+                guard let match = scopeEntries[preferred] as? [String: Any] else {
+                    return nil
+                }
+                return parseStoredTokenObject(
+                    match,
+                    preferredUserScope: preferred,
+                    hasExternalSelector: selectorActive,
+                    matchedScopeKey: true,
+                    depth: depth + 1
+                )
+            }
+            if scopeEntries.count == 1,
+               let (onlyKey, onlyValue) = scopeEntries.first,
+               let only = onlyValue as? [String: Any] {
+                return parseStoredTokenObject(
+                    only,
+                    preferredUserScope: onlyKey,
+                    hasExternalSelector: false,
+                    matchedScopeKey: false,
+                    depth: depth + 1
+                )
+            }
+            return nil
+        }
+
+        func nonEmptyTrimmed(_ raw: Any?) -> String? {
+            guard let trimmed = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+
+        let nestedToken = json["token"] as? [String: Any]
+        let token = nestedToken ?? json
+        let access = nonEmptyTrimmed(token["access_token"]) ?? nonEmptyTrimmed(json["access_token"]) ?? ""
+        let refresh = nonEmptyTrimmed(token["refresh_token"]) ?? nonEmptyTrimmed(json["refresh_token"]) ?? ""
         let hasAccess = !access.isEmpty
         let hasRefresh = !refresh.isEmpty
         guard hasAccess || hasRefresh else {
             return nil
         }
 
+        // Collect all non-empty outer/nested ID tokens so blank outer fields cannot mask nested tokens
+        // and two conflicting subjects cannot coexist in the same record.
+        let availableIdTokens = [
+            nonEmptyTrimmed(json["id_token"]),
+            nestedToken.flatMap { nonEmptyTrimmed($0["id_token"]) }
+        ].compactMap { $0 }
+        let derivedScopes = availableIdTokens.compactMap { computeUserScope(fromIDToken: $0) }
+        if let firstScope = derivedScopes.first,
+           derivedScopes.contains(where: { $0.caseInsensitiveCompare(firstScope) != .orderedSame }) {
+            return nil
+        }
+        let derivedScope = derivedScopes.first
+        if let preferred = preferredUserScope,
+           let derivedScope,
+           derivedScope.caseInsensitiveCompare(preferred) != .orderedSame {
+            return nil
+        }
+        let isScopeMatched = selectorActive && (
+            matchedScopeKey
+                || (preferredUserScope.flatMap { preferred in
+                    derivedScope?.caseInsensitiveCompare(preferred) == .orderedSame
+                } ?? false)
+        )
+
+        // Trim and skip empty email fields before selecting, then verify all nonblank aliases and JWT emails agree.
+        let emailCandidates = [
+            nonEmptyTrimmed(json["id_token_email"]),
+            nonEmptyTrimmed(json["email"]),
+            nestedToken.flatMap { nonEmptyTrimmed($0["id_token_email"]) },
+            nestedToken.flatMap { nonEmptyTrimmed($0["email"]) },
+            nonEmptyTrimmed((json["user_info"] as? [String: Any])?["email"]),
+            nonEmptyTrimmed((json["account"] as? [String: Any])?["email"]),
+            nonEmptyTrimmed((json["user"] as? [String: Any])?["email"])
+        ].compactMap { $0 }.filter { $0.contains("@") }
+        let tokenEmails = availableIdTokens.compactMap { jwtEmailClaim(from: $0) }
+        let allEmails = emailCandidates + tokenEmails
+
         // Identity must be bound directly to the StoredToken payload itself;
         // never substitute agy.onboarding.lastLoginUsername from app_storage.json.
-        let explicitEmail = ((json["id_token_email"] as? String)
-            ?? (json["email"] as? String)
-            ?? (token["email"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let email = explicitEmail, !email.isEmpty, email.contains("@") else {
+        guard let email = allEmails.first,
+              let normalizedSelectedEmail = normalizeEmail(email) else {
+            return nil
+        }
+        let normalizedEmails = allEmails.compactMap { normalizeEmail($0) }
+        if normalizedEmails.contains(where: { $0 != normalizedSelectedEmail }) {
             return nil
         }
 
-        let expiryStr = (token["expiry"] as? String) ?? (token["expired"] as? String)
+        let expiryStr = nonEmptyTrimmed(token["expiry"]) ?? nonEmptyTrimmed(token["expired"])
         let expiryDate = expiryStr.flatMap { parseISO8601($0) }
-        let rawIdToken = ((json["id_token"] as? String) ?? (token["id_token"] as? String))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawProjectId = ((json["project_id"] as? String) ?? (token["project_id"] as? String))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let outerProject = nonEmptyTrimmed(json["project_id"])
+        let nestedProject = nestedToken.flatMap { nonEmptyTrimmed($0["project_id"]) }
+        let outerConcreteProject = normalizedConcreteProjectId(outerProject)
+        let nestedConcreteProject = normalizedConcreteProjectId(nestedProject)
+        if let outerConcreteProject,
+           let nestedConcreteProject,
+           outerConcreteProject != nestedConcreteProject {
+            return nil
+        }
+        let rawProjectId: String?
+        if outerConcreteProject != nil {
+            rawProjectId = outerProject
+        } else if nestedConcreteProject != nil {
+            rawProjectId = nestedProject
+        } else {
+            rawProjectId = [outerProject, nestedProject].compactMap { $0 }.first { !$0.contains("@") }
+        }
+        let rawIdToken = availableIdTokens.first(where: { computeUserScope(fromIDToken: $0) != nil }) ?? availableIdTokens.first
         let name = email.components(separatedBy: "@").first ?? email
         let detected = AntigravityDetectedAccount(
             email: email,
@@ -631,31 +932,83 @@ enum AntigravityAccountSwitcher {
             accessToken: access,
             refreshToken: refresh,
             expiryDate: expiryDate,
-            idToken: rawIdToken?.isEmpty == false ? rawIdToken : nil,
-            projectId: rawProjectId?.isEmpty == false ? rawProjectId : nil
+            idToken: rawIdToken,
+            projectId: rawProjectId,
+            isScopeMatched: isScopeMatched
         )
     }
 
-    private static func detectAccountFromKeyring(
-        homeDirectory: String
-    ) -> (account: AntigravityDetectedAccount, accessToken: String, refreshToken: String, modifiedAt: Date?, expiryDate: Date?, idToken: String?, projectId: String?)? {
-        guard let entry = readKeyringRawEntry(homeDirectory: homeDirectory),
-              let jsonData = decodeKeyringSecret(entry.secret),
-              let parsed = parseStoredTokenJSON(jsonData) else {
+    private static func parseStoredTokenJSON(_ data: Data, preferredUserScope: String? = nil) -> ParsedStoredToken? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        let effectiveDate = entry.modifiedAt ?? parsed.expiryDate?.addingTimeInterval(-3600)
-        return (parsed.account, parsed.accessToken, parsed.refreshToken, effectiveDate, parsed.expiryDate, parsed.idToken, parsed.projectId)
+        return parseStoredTokenObject(json, preferredUserScope: preferredUserScope)
+    }
+
+    private static func resolveKeyringCandidates(
+        homeDirectory: String,
+        preferredScope: String?
+    ) -> [StorageCandidate]? {
+        var candidates: [StorageCandidate] = []
+        if let unifiedEntry = readKeyringRawEntry(account: unifiedKeyringAccount, homeDirectory: homeDirectory) {
+            guard let jsonData = decodeKeyringSecret(unifiedEntry.secret),
+                  let parsed = parseStoredTokenJSON(jsonData, preferredUserScope: preferredScope) else {
+                return nil
+            }
+            let effectiveDate = unifiedEntry.modifiedAt ?? parsed.expiryDate?.addingTimeInterval(-3600)
+            let unifiedCandidate = StorageCandidate(
+                account: parsed.account,
+                accessToken: parsed.accessToken,
+                refreshToken: parsed.refreshToken,
+                tier: parsed.isScopeMatched ? 4 : 2,
+                modifiedAt: effectiveDate ?? .distantPast,
+                priority: 4,
+                displayPath: "Keychain (gemini/antigravity-unified)",
+                sourcePath: "Keychain (gemini/antigravity-unified)",
+                expiryDate: parsed.expiryDate,
+                idToken: parsed.idToken,
+                projectId: parsed.projectId,
+                userScope: preferredScope
+            )
+            // Fast path: matched unified record always wins and cannot be vetoed by malformed legacy Keychain.
+            if parsed.isScopeMatched {
+                return [unifiedCandidate]
+            }
+            candidates.append(unifiedCandidate)
+        }
+        guard let legacyEntry = readKeyringRawEntry(account: keyringAccount, homeDirectory: homeDirectory) else {
+            return candidates
+        }
+        guard let jsonData = decodeKeyringSecret(legacyEntry.secret),
+              let parsed = parseStoredTokenJSON(jsonData, preferredUserScope: preferredScope) else {
+            return preferredScope != nil ? nil : candidates
+        }
+        let effectiveDate = legacyEntry.modifiedAt ?? parsed.expiryDate?.addingTimeInterval(-3600)
+        candidates.append(StorageCandidate(
+            account: parsed.account,
+            accessToken: parsed.accessToken,
+            refreshToken: parsed.refreshToken,
+            tier: parsed.isScopeMatched ? 3 : 2,
+            modifiedAt: effectiveDate ?? .distantPast,
+            priority: 3,
+            displayPath: "Keychain (gemini/antigravity)",
+            sourcePath: "Keychain (gemini/antigravity)",
+            expiryDate: parsed.expiryDate,
+            idToken: parsed.idToken,
+            projectId: parsed.projectId,
+            userScope: preferredScope
+        ))
+        return candidates
     }
 
     private static func detectAccountFromStandaloneFile(
-        at path: String
-    ) -> (account: AntigravityDetectedAccount, accessToken: String, refreshToken: String, expiryDate: Date?, idToken: String?, projectId: String?)? {
-        guard let data = FileManager.default.contents(atPath: path),
-              let parsed = parseStoredTokenJSON(data) else {
+        at path: String,
+        preferredUserScope: String? = nil
+    ) -> ParsedStoredToken? {
+        guard let data = FileManager.default.contents(atPath: path) else {
             return nil
         }
-        return (parsed.account, parsed.accessToken, parsed.refreshToken, parsed.expiryDate, parsed.idToken, parsed.projectId)
+        return parseStoredTokenJSON(data, preferredUserScope: preferredUserScope)
     }
 
     static func extractRefreshToken(
@@ -682,12 +1035,15 @@ enum AntigravityAccountSwitcher {
 
         let fm = FileManager.default
 
-        if let keyringEntry = readKeyringRawEntry(homeDirectory: homeDirectory),
-           let keyringData = decodeKeyringSecret(keyringEntry.secret),
-           let parsedKeyring = parseStoredTokenJSON(keyringData),
-           !parsedKeyring.refreshToken.isEmpty,
-           normalizeEmail(parsedKeyring.account.email) == targetEmail {
-            return parsedKeyring.refreshToken
+        let preferredScope = readCredentialUserScope(homeDirectory: homeDirectory)
+        for accountName in [unifiedKeyringAccount, keyringAccount] {
+            if let keyringEntry = readKeyringRawEntry(account: accountName, homeDirectory: homeDirectory),
+               let keyringData = decodeKeyringSecret(keyringEntry.secret),
+               let parsedKeyring = parseStoredTokenJSON(keyringData, preferredUserScope: preferredScope),
+               !parsedKeyring.refreshToken.isEmpty,
+               normalizeEmail(parsedKeyring.account.email) == targetEmail {
+                return parsedKeyring.refreshToken
+            }
         }
 
         for dbPath in candidateDBPaths(homeDirectory: homeDirectory) where fm.fileExists(atPath: dbPath) {
@@ -751,8 +1107,22 @@ enum AntigravityAccountSwitcher {
             databasePath: active.sourcePath,
             expiryDate: active.expiryDate,
             idToken: active.idToken,
-            projectId: active.projectId
+            projectId: active.projectId,
+            userScope: active.userScope
         )
+    }
+
+    private static func normalizedConcreteProjectId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains("@") else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if lower == "unknown" || lower == "aicode-consumers" {
+            return nil
+        }
+        return lower
     }
 
     private static func normalizeEmail(_ email: String?) -> String? {
@@ -1921,9 +2291,11 @@ enum AntigravityAccountSwitcher {
         let activeCandidates = resolveActiveStorageCandidates(homeDirectory: homeDirectory)
         let activeAccountEmail = activeCandidates.first?.account.email
         let activeStoragePath = activeCandidates.first?.displayPath
-            ?? (fm.fileExists(atPath: appStoragePath(homeDirectory: homeDirectory))
-                ? "Keychain (gemini/antigravity)"
-                : "~/Library/Application Support/Antigravity/.../state.vscdb")
+            ?? (fm.fileExists(atPath: credentialUserScopePath(homeDirectory: homeDirectory))
+                ? "Keychain (gemini/antigravity-unified)"
+                : (fm.fileExists(atPath: appStoragePath(homeDirectory: homeDirectory))
+                    ? "Keychain (gemini/antigravity)"
+                    : "~/Library/Application Support/Antigravity/.../state.vscdb"))
 
         let runtime = inspectRuntimeAndWorkspaces(homeDirectory: homeDirectory)
 
@@ -1943,12 +2315,15 @@ enum AntigravityAccountSwitcher {
             executionPolicy: runtime.executionPolicy,
             artifactReviewPolicy: runtime.artifactReviewPolicy,
             securityMode: runtime.securityMode,
-            workspaceCount: runtime.workspaceCount
+            workspaceCount: runtime.workspaceCount,
+            activeProjectId: activeCandidates.first?.projectId,
+            activeWorkspaceVerified: AntigravityProvider.normalizedProjectId(activeCandidates.first?.projectId) != nil
         )
     }
 
     static func inspectEnvironmentAsync(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        probeLiveSession: (() async -> AntigravityProvider.LocalActiveSessionInfo?)? = nil
     ) async -> AntigravityEnvironmentSummary {
         #if canImport(AppKit)
         let isRunning = await MainActor.run {
@@ -1959,9 +2334,37 @@ enum AntigravityAccountSwitcher {
         #else
         let isRunning = false
         #endif
-        return await Task.detached(priority: .userInitiated) {
+        async let summaryTask = Task.detached(priority: .userInitiated) {
             inspectEnvironment(homeDirectory: homeDirectory, isRunningOverride: isRunning)
         }.value
+        async let liveDetectionTask = detectActiveAccountLive(
+            homeDirectory: homeDirectory,
+            probeLiveSession: probeLiveSession
+        )
+        let base = await summaryTask
+        guard let liveDetection = await liveDetectionTask else {
+            return base
+        }
+        return AntigravityEnvironmentSummary(
+            isAppInstalled: base.isAppInstalled,
+            isAppRunning: base.isAppRunning,
+            appVersion: base.appVersion,
+            mcpServerCount: base.mcpServerCount,
+            skillCount: base.skillCount,
+            brainSessionCount: base.brainSessionCount,
+            geminiRulesPath: base.geminiRulesPath,
+            mcpConfigPath: base.mcpConfigPath,
+            activeAccountEmail: liveDetection.account.email ?? (liveDetection.isWorkspaceVerified ? base.activeAccountEmail : nil),
+            activeStoragePath: liveDetection.storageDisplayPath,
+            activeModel: base.activeModel,
+            thinkingEffort: base.thinkingEffort,
+            executionPolicy: base.executionPolicy,
+            artifactReviewPolicy: base.artifactReviewPolicy,
+            securityMode: base.securityMode,
+            workspaceCount: base.workspaceCount,
+            activeProjectId: liveDetection.projectId,
+            activeWorkspaceVerified: liveDetection.isWorkspaceVerified
+        )
     }
 
     private struct RuntimeTelemetry {

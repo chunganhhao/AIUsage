@@ -157,12 +157,18 @@ final class ProviderRefreshCoordinator: ObservableObject {
                     self.syncCallAnalytics()
                 }
 
+                let costTrackingBecameVisible = previousHidden.contains(AppSection.costTracking.rawValue)
+                    && !hidden.contains(AppSection.costTracking.rawValue)
+                if costTrackingBecameVisible {
+                    self.refreshLocalTokenStatsOnly()
+                }
+
                 let newlyVisibleAgents = AgentKind.allCases.filter {
                     AgentVisibility.isHidden($0, hidden: previousHidden) && AgentVisibility.isVisible($0, hidden: hidden)
                 }
                 guard !newlyVisibleAgents.isEmpty else { return }
                 let selected = self.selectedProviderIds()
-                if newlyVisibleAgents.contains(where: { selected.contains($0.costProviderId) }) {
+                if !costTrackingBecameVisible, newlyVisibleAgents.contains(where: { selected.contains($0.costProviderId) }) {
                     self.refreshLocalTokenStatsOnly()
                 }
                 let newlyVisibleQuotaIds = newlyVisibleAgents.flatMap { agent -> [String] in
@@ -534,6 +540,17 @@ final class ProviderRefreshCoordinator: ObservableObject {
         guard selectedProviderIDList().contains(providerId),
               result.shouldUpdateErrorBanner else { return }
         completeProviderRefresh(providerId: providerId, result: result)
+        if providerId == "antigravity" {
+            NotificationCenter.default.post(
+                name: Notification.Name("com.aiusage.antigravityRefreshCompleted"),
+                object: nil
+            )
+        } else if providerId == "codex" {
+            NotificationCenter.default.post(
+                name: Notification.Name("com.aiusage.codexRefreshCompleted"),
+                object: nil
+            )
+        }
         refreshError = result.userMessage.map { ($0, providerId, nil) }
     }
 
@@ -553,6 +570,17 @@ final class ProviderRefreshCoordinator: ObservableObject {
         guard selectedProviderIDList().contains(providerId),
               result.shouldUpdateErrorBanner else { return }
         completeAccountRefresh(refreshKey: refreshKey, result: result)
+        if providerId == "antigravity" {
+            NotificationCenter.default.post(
+                name: Notification.Name("com.aiusage.antigravityRefreshCompleted"),
+                object: nil
+            )
+        } else if providerId == "codex" {
+            NotificationCenter.default.post(
+                name: Notification.Name("com.aiusage.codexRefreshCompleted"),
+                object: nil
+            )
+        }
         refreshError = result.userMessage.map { ($0, providerId, credentialId) }
     }
 
@@ -608,8 +636,9 @@ final class ProviderRefreshCoordinator: ObservableObject {
         }
 
         completeGlobalRefresh(result)
-        clearStaleOwnedRefreshErrorIfNeeded()
         let visibleIds = selectedProviderIDList()
+        Self.postGlobalRefreshCompletionNotifications(result: result, selectedProviderIDs: visibleIds)
+        clearStaleOwnedRefreshErrorIfNeeded()
         if let banner = refreshError, let owner = banner.providerId, visibleIds.contains(owner) {
             // A dashboard batch may succeed for only a subset of the visible providers.
             if result.refreshedProviders.contains(where: { row in
@@ -625,6 +654,28 @@ final class ProviderRefreshCoordinator: ObservableObject {
         isLoading = false
         hasCompletedInitialLoad = true
         return result
+    }
+
+    static func postGlobalRefreshCompletionNotifications(
+        result: ProviderRefreshResult,
+        selectedProviderIDs: [String],
+        notificationCenter: NotificationCenter = .default
+    ) {
+        let isRelevant = result.shouldUpdateErrorBanner || !result.refreshedProviders.isEmpty
+        if result.refreshedProviders.contains(where: { $0.baseProviderId == "antigravity" })
+            || (isRelevant && selectedProviderIDs.contains("antigravity")) {
+            notificationCenter.post(
+                name: Notification.Name("com.aiusage.antigravityRefreshCompleted"),
+                object: nil
+            )
+        }
+        if result.refreshedProviders.contains(where: { $0.baseProviderId == "codex" })
+            || (isRelevant && selectedProviderIDs.contains("codex")) {
+            notificationCenter.post(
+                name: Notification.Name("com.aiusage.codexRefreshCompleted"),
+                object: nil
+            )
+        }
     }
 
     nonisolated static func shouldSkipImmediateProviderRefresh(for providerId: String) -> Bool {

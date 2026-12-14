@@ -105,6 +105,16 @@ struct ContentView: View {
         SidebarNavigation.visible(SidebarNavigation.secondary, hidden: hiddenSections)
     }
 
+    private var hasVisibleProxyOrActiveRoute: Bool {
+        if !visibleProxies.isEmpty { return true }
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: DefaultsKey.proxyActivatedConfigId) != nil
+            || defaults.string(forKey: DefaultsKey.proxyActivatedCodexConfigId) != nil {
+            return true
+        }
+        return !(defaults.stringArray(forKey: DefaultsKey.proxyOnlyRunningIds) ?? []).isEmpty
+    }
+
     private var hasVisiblePrimary: Bool {
         !(visiblePrimaryTop.isEmpty && visibleLocal.isEmpty && visibleProxies.isEmpty && visiblePrimaryBottom.isEmpty)
     }
@@ -263,8 +273,8 @@ struct ContentView: View {
                     SubscriptionGatewayView()
                         .navigationTitle(L("CPA Gateway", "CPA 网关"))
                 case .apiProviders:
-                    ProvidersView(category: .apiProviders)
-                        .navigationTitle(L("API Providers", "API 提供商"))
+                    ProvidersView(category: .accounts)
+                        .navigationTitle(L("Subscriptions", "订阅账号"))
                 case .costTracking:
                     StatsHubView()
                         .navigationTitle(L("Usage Stats", "用量统计"))
@@ -309,9 +319,17 @@ struct ContentView: View {
             sparkle.startLaunchUpdateProbeIfNeeded()
         }
         .onAppear {
+            if appState.selectedSection == .apiProviders {
+                selectionRelay.schedule(
+                    .providerAccounts,
+                    current: { appState.selectedSection },
+                    isSelectable: { SidebarNavigation.isVisible($0, hidden: appState.settings.hiddenSidebarSections) },
+                    commit: { appState.selectedSection = $0 }
+                )
+            }
             appState.registerMainWindowPresenter { section in
                 selectionRelay.cancelPending()
-                appState.selectedSection = section
+                appState.selectedSection = section == .apiProviders ? .providerAccounts : section
                 openWindow(id: AppState.mainWindowID)
                 DispatchQueue.main.async {
                     appState.bringMainWindowToFront()
@@ -323,7 +341,11 @@ struct ContentView: View {
                 .environmentObject(appState)
                 .interactiveDismissDisabled(mode == .initialSetup)
         }
-        .background(UnusedNodeRuntimeAlertHost())
+        .background {
+            if hasVisibleProxyOrActiveRoute {
+                UnusedNodeRuntimeAlertHost()
+            }
+        }
     }
 }
 
@@ -428,18 +450,11 @@ private struct SidebarFooterView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.blue, Color.indigo],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .shadow(color: Color.blue.opacity(0.28), radius: 5, y: 2)
+                    .fill(AppAccent.control(colorScheme))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(.white.opacity(0.18), lineWidth: 0.5)
+                    .stroke(.white.opacity(0.16), lineWidth: 0.5)
             )
         }
         .buttonStyle(.plain)

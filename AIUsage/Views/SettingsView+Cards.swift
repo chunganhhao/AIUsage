@@ -312,6 +312,14 @@ extension SettingsView {
             title: L("Menu Bar", "菜单栏"),
             subtitle: L("Configure what appears next to the menu bar icon.", "配置菜单栏图标旁显示的内容。")
         ) {
+            menuBarAutoFollowPicker
+
+            Divider()
+
+            menuBarQuotaFormatPicker
+
+            Divider()
+
             menuBarQuotaAccountsPicker
 
             Divider()

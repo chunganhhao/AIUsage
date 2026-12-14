@@ -26,13 +26,17 @@ struct MenuBarView: View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 menuBarHeader
-                Divider()
-                controlDeck
+                if hasVisibleProxyControls {
+                    Divider()
+                    controlDeck
+                }
                 Divider()
                 TokenSaverMenuBarSection(onOpenSettings: openTokenSaverSettings)
                 Divider()
                 quotaSection
-                costTrackingSection
+                if !settings.hiddenSidebarSections.contains(AppSection.costTracking.rawValue) {
+                    costTrackingSection
+                }
                 if !settings.hiddenSidebarSections.contains(AppSection.sessions.rawValue) {
                     MenuBarRecentSessionsSection { openMainWindow(section: .sessions) }
                 }
@@ -69,21 +73,31 @@ struct MenuBarView: View {
         }
     }
 
+    private var hasVisibleProxyControls: Bool {
+        let hidden = settings.hiddenSidebarSections
+        return !hidden.contains(AppSection.codexProxyManagement.rawValue)
+            || !hidden.contains(AppSection.opencodeManagement.rawValue)
+            || !hidden.contains(AppSection.proxyManagement.rawValue)
+            || proxyVM.activatedId(isCodex: true) != nil
+            || proxyVM.activatedId(isCodex: false) != nil
+            || globalCodex.isEnabled
+            || globalClaude.isEnabled
+            || globalOpenCode.isEnabled
+    }
+
     // 轨道顺序与侧边栏一致：Codex → OpenCode → Claude Code。被侧边栏隐藏的 agent 同步隐藏其切换器。
     private var controlDeck: some View {
         let hidden = settings.hiddenSidebarSections
         return HStack(spacing: 0) {
-            compactAccountsBadge
-                .frame(maxWidth: .infinity)
-            if AgentVisibility.isVisible(.codex, hidden: hidden) {
+            if !hidden.contains(AppSection.codexProxyManagement.rawValue) || proxyVM.activatedId(isCodex: true) != nil || globalCodex.isEnabled {
                 proxyTrackSwitcher(family: .codex)
                     .frame(maxWidth: .infinity)
             }
-            if AgentVisibility.isVisible(.opencode, hidden: hidden) {
+            if !hidden.contains(AppSection.opencodeManagement.rawValue) || globalOpenCode.isEnabled {
                 openCodeTrackSwitcher()
                     .frame(maxWidth: .infinity)
             }
-            if AgentVisibility.isVisible(.claude, hidden: hidden) {
+            if !hidden.contains(AppSection.proxyManagement.rawValue) || proxyVM.activatedId(isCodex: false) != nil || globalClaude.isEnabled {
                 proxyTrackSwitcher(family: .claude)
                     .frame(maxWidth: .infinity)
             }
@@ -142,6 +156,8 @@ struct MenuBarView: View {
             }
 
             Spacer()
+
+            compactAccountsBadge
 
             Button {
                 refreshCoordinator.refreshAllProviders()
@@ -207,9 +223,9 @@ struct MenuBarView: View {
     private func isMenuBarTrackVisible(_ track: GlobalProxyTrack) -> Bool {
         let hidden = settings.hiddenSidebarSections
         switch track {
-        case .codex: return AgentVisibility.isVisible(.codex, hidden: hidden)
-        case .opencode: return AgentVisibility.isVisible(.opencode, hidden: hidden)
-        case .claude, .desktop, .science: return AgentVisibility.isVisible(.claude, hidden: hidden)
+        case .codex: return !hidden.contains(AppSection.codexProxyManagement.rawValue) || proxyVM.activatedId(isCodex: true) != nil || globalCodex.isEnabled
+        case .opencode: return !hidden.contains(AppSection.opencodeManagement.rawValue) || globalOpenCode.isEnabled
+        case .claude, .desktop, .science: return !hidden.contains(AppSection.proxyManagement.rawValue) || proxyVM.activatedId(isCodex: false) != nil || globalClaude.isEnabled
         }
     }
 

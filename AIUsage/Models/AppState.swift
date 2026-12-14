@@ -145,6 +145,11 @@ class AppState: ObservableObject {
         }
     }
 
+    func clearTransientCachesOnBackground() {
+        cachedProviderAccountGroups = nil
+        providerGroupsCacheDirty = true
+    }
+
     private init() {
         settings.onRemoteSettingsChanged = { url in
             APIService.shared.updateBaseURL(url)
@@ -153,8 +158,10 @@ class AppState: ObservableObject {
         accountStore.bootstrapFromDisk(providerCatalogOrder: Self.providerCatalogItems.map(\.id))
 
         // 补回 AuthImports 中尚未进入订阅列表的 Codex（已存在 / 永久删除则跳过）。
-        Task { @MainActor in
-            await CLIProxyGatewayManager.shared.backfillSubscriptionAccountsFromAuthImportsIfNeeded()
+        if SidebarNavigation.isVisible(.subscriptionGateway, hidden: settings.hiddenSidebarSections) {
+            Task { @MainActor in
+                await CLIProxyGatewayManager.shared.backfillSubscriptionAccountsFromAuthImportsIfNeeded()
+            }
         }
 
         // 「共享给其他设备」跟随设置启停；关闭时不监听任何端口。

@@ -15,6 +15,7 @@ struct ProviderCard: View {
     @EnvironmentObject var activationManager: ProviderActivationManager
     @EnvironmentObject var settings: AppSettings
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     @State private var showingDetail = false
     @State private var showingNoteEditor = false
@@ -57,12 +58,13 @@ struct ProviderCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             VStack(alignment: .leading, spacing: 9) {
-                HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
                     providerIcon
 
                     Text(headerTitle)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
+                        .layoutPriority(1)
 
                     if showsActiveAccountIndicator {
                         activeAccountBadge
@@ -75,11 +77,11 @@ struct ProviderCard: View {
                     if isPinnedToMenuBar {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(accentColor.opacity(0.7))
+                            .foregroundStyle(accentColor.opacity(0.75))
                             .rotationEffect(.degrees(45))
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 6)
 
                     if let membership = provider.membershipLabel {
                         GatewayQuietBadge(text: membership, tint: membershipBadgeTint(for: membership))
@@ -110,9 +112,10 @@ struct ProviderCard: View {
                 )
                 if useMultiWindowLayout {
                     MultiWindowQuotaView(
-                        windows: provider.windows,
+                        windows: Self.orderedWindows(provider.windows, providerId: provider.baseProviderId),
                         accentColor: accentColor,
-                        visibleWindowLimit: Self.multiWindowVisibleLimit(for: provider.providerId)
+                        visibleWindowLimit: Self.multiWindowVisibleLimit(for: provider.providerId),
+                        suppressWindowPastResetWarning: cardLevelStaleResetBanner != nil
                     )
                 } else if let remaining = provider.remainingPercent {
                     QuotaIndicatorView(remainingPercent: remaining, accentColor: accentColor, resetAt: provider.nextResetAt)
@@ -136,15 +139,10 @@ struct ProviderCard: View {
                                          summaryFetchedAt: provider.fetchedAt, refreshUsage: refreshResetTarget)
             }
 
-            if provider.status != .error,
-               provider.baseProviderId == "antigravity" || provider.baseProviderId == "codex",
-               let healthBanner = QuotaResetFormatter.snapshotHealthBannerText(
-                for: QuotaResetFormatter.snapshotHealth(for: provider),
-                language: appState.language
-               ) {
+            if let healthBanner = cardLevelStaleResetBanner {
                 Label(healthBanner, systemImage: "clock.badge.exclamationmark")
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(AppStatusColor.watch(colorScheme))
                     .lineLimit(2)
             }
 
@@ -205,15 +203,15 @@ struct ProviderCard: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: AppRadius.card + 2, style: .continuous)
                 .fill(cardBackgroundColor)
-                .shadow(color: cardShadowColor, radius: isHovered ? 10 : 3, x: 0, y: isHovered ? 4 : 1)
+                .shadow(color: cardShadowColor, radius: isHovered ? 8 : 3, x: 0, y: isHovered ? 3 : 1)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(cardBorderColor, lineWidth: 1)
+            RoundedRectangle(cornerRadius: AppRadius.card + 2, style: .continuous)
+                .stroke(cardBorderColor, lineWidth: showsActiveAccountIndicator ? 1.25 : 1)
         )
-        .animation(.easeInOut(duration: 0.18), value: isHovered)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isHovered)
         .onHover { hovering in
             isHovered = hovering
         }
@@ -471,8 +469,46 @@ struct ProviderCard: View {
         accountEntry.map(activationManager.isRemoteViewOnly) ?? false
     }
 
+    private var cardLevelStaleResetBanner: String? {
+        guard provider.status != .error,
+              provider.baseProviderId == "antigravity" || provider.baseProviderId == "codex" else {
+            return nil
+        }
+        return QuotaResetFormatter.snapshotHealthBannerText(
+            for: QuotaResetFormatter.snapshotHealth(for: provider),
+            language: appState.language
+        )
+    }
+
+    static func orderedWindows(_ windows: [QuotaWindow], providerId: String) -> [QuotaWindow] {
+        guard providerId == "antigravity" else { return windows }
+        return windows.enumerated().sorted { lhs, rhs in
+            let lRank = antigravityWindowRank(lhs.element.label)
+            let rRank = antigravityWindowRank(rhs.element.label)
+            if lRank != rRank { return lRank < rRank }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private static func antigravityWindowRank(_ label: String) -> Int {
+        let lower = label.lowercased()
+        if lower.contains("argon") || lower.contains("carbon") { return 6 }
+        let isGemini = lower.contains("gemini")
+        let isClaude = lower.contains("claude") || lower.contains("gpt")
+        let is5h = lower.contains("5h") || lower.contains("5 giờ") || lower.contains("5小时") || lower.contains("5 小时")
+        let isWeekly = lower.contains("week") || lower.contains("hàng tuần") || lower.contains("周") || lower.contains("7 ngày")
+        if isGemini && is5h { return 0 }
+        if isGemini && isWeekly { return 1 }
+        if isGemini { return 2 }
+        if isClaude && is5h { return 3 }
+        if isClaude && isWeekly { return 4 }
+        if isClaude { return 5 }
+        return 6
+    }
+
     private var cpaSyncCandidate: CLIProxyAccountSyncCandidate? {
-        guard let entry = accountEntry,
+        guard !settings.hiddenSidebarSections.contains("subscriptionGateway"),
+              let entry = accountEntry,
               let credentialID = entry.storedAccount?.credentialId else { return nil }
         return CLIProxyGatewayManager.shared.syncCandidate(
             providerId: entry.providerId,
@@ -504,29 +540,24 @@ struct ProviderCard: View {
     }
 
     private var activeAccountBadge: some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(Color.green)
-                .frame(width: 6, height: 6)
-            Text(L("Active", "当前", "Đang dùng"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.green)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2.5)
-        .background(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
-        .help(
-            provider.baseProviderId == "antigravity"
-                ? L("Active account in Antigravity IDE", "Antigravity IDE 当前活跃账号", "Tài khoản đang bật trên Antigravity IDE")
-                : L("Active CLI account", "当前 CLI 账号", "Tài khoản CLI đang dùng")
-        )
-        .accessibilityLabel(
-            provider.baseProviderId == "antigravity"
-                ? L("IDE Active", "当前生效", "Đang bật trên IDE")
-                : L("Active CLI account", "当前 CLI 账号", "Tài khoản CLI đang dùng")
-        )
+        Text(L("Active", "当前", "Đang dùng"))
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(AppStatusColor.active(colorScheme))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(AppStatusColor.active(colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+            .help(
+                provider.baseProviderId == "antigravity"
+                    ? L("Active account in Antigravity IDE", "Antigravity IDE 当前活跃账号", "Tài khoản đang bật trên Antigravity IDE")
+                    : L("Active CLI account", "当前 CLI 账号", "Tài khoản CLI đang dùng")
+            )
+            .accessibilityLabel(
+                provider.baseProviderId == "antigravity"
+                    ? L("IDE Active", "当前生效", "Đang bật trên IDE")
+                    : L("Active CLI account", "当前 CLI 账号", "Tài khoản CLI đang dùng")
+            )
     }
 
     private var canActivateCodex: Bool { canActivateProvider }

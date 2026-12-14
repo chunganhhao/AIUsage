@@ -83,7 +83,7 @@ struct ProvidersView: View {
     // MARK: - Accounts Chrome (stats + status filter)
 
     private var accountsChrome: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             if attentionCount > 0 {
                 attentionBanner
             }
@@ -93,14 +93,9 @@ struct ProvidersView: View {
                     options: appScopeOptions,
                     selection: $selectedProviderFilter
                 )
-                summaryRow
-            }
 
-            GatewayCapsuleFilterBar(
-                values: SubscriptionAccountFilter.allCases,
-                selection: $statusFilter,
-                title: \.title
-            )
+                unifiedStatusFilterBar
+            }
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 10)
@@ -120,46 +115,69 @@ struct ProvidersView: View {
         return options
     }
 
-    private var summaryRow: some View {
+    private var unifiedStatusFilterBar: some View {
         let entries = flatEntries
         let loading = isLoadingClosure
-        return GatewayStatCapsuleRow(items: [
-            .init(
-                id: "total",
-                value: "\(entries.count)",
-                title: L("accounts", "账号"),
-                systemImage: "person.2.fill",
-                tint: .indigo
-            ),
-            .init(
-                id: "ready",
-                value: "\(SubscriptionAccountListLogic.count(.ready, in: entries, isLoading: loading))",
-                title: L("online", "在线"),
-                systemImage: "checkmark.circle.fill",
-                tint: .green
-            ),
-            .init(
-                id: "attention",
-                value: "\(SubscriptionAccountListLogic.count(.attention, in: entries, isLoading: loading))",
-                title: L("need attention", "需处理"),
-                systemImage: "exclamationmark.triangle.fill",
-                tint: .orange
-            ),
-            .init(
-                id: "offline",
-                value: "\(SubscriptionAccountListLogic.count(.offline, in: entries, isLoading: loading))",
-                title: L("offline", "离线"),
-                systemImage: "icloud.slash",
-                tint: .secondary
-            ),
-            .init(
-                id: "needsConnection",
-                value: "\(SubscriptionAccountListLogic.count(.needsConnection, in: entries, isLoading: loading))",
-                title: L("not connected", "未连接"),
-                systemImage: "link.badge.plus",
-                tint: .blue
-            ),
-        ])
+        let allCount = entries.count
+        let readyCount = SubscriptionAccountListLogic.count(.ready, in: entries, isLoading: loading)
+        let attnCount = SubscriptionAccountListLogic.count(.attention, in: entries, isLoading: loading)
+        let offlineCount = SubscriptionAccountListLogic.count(.offline, in: entries, isLoading: loading)
+        let disconnectedCount = SubscriptionAccountListLogic.count(.needsConnection, in: entries, isLoading: loading)
+
+        let pills: [(filter: SubscriptionAccountFilter, count: Int, tint: Color)] = [
+            (.all, allCount, AppAccent.control(colorScheme)),
+            (.ready, readyCount, AppStatusColor.healthy(colorScheme)),
+            (.attention, attnCount, AppStatusColor.watch(colorScheme)),
+            (.offline, offlineCount, AppContent.secondary(colorScheme)),
+            (.needsConnection, disconnectedCount, AppAccent.control(colorScheme))
+        ]
+        .filter { item in
+            switch item.filter {
+            case .all, .ready:
+                return true
+            case .attention, .offline, .needsConnection:
+                return item.count > 0 || statusFilter == item.filter
+            }
+        }
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(pills, id: \.filter) { item in
+                    let isSelected = statusFilter == item.filter
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            statusFilter = item.filter
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(item.filter.title)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Text("\(item.count)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(isSelected ? item.tint : AppContent.tertiary(colorScheme))
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(isSelected ? item.tint : AppContent.secondary(colorScheme))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? item.tint.opacity(colorScheme == .dark ? 0.18 : 0.12) : AppSurface.chip(colorScheme))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isSelected ? item.tint.opacity(0.35) : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L("Account filter", "账号筛选"))
     }
 
     private var attentionBanner: some View {
@@ -371,6 +389,7 @@ struct ProvidersView: View {
                 : L("Search API providers...", "搜索 API 提供商..."),
             text: $searchText
         )
+        .frame(minWidth: 160, maxWidth: .infinity)
     }
 
     /// 右侧操作区：按当前类目渲染对应操作。
@@ -410,8 +429,8 @@ struct ProvidersView: View {
             } label: {
                 ProviderActionLabel(
                     title: isPageBatchManaging
-                        ? L("Done", "完成")
-                        : L("Page Batch", "整页批量"),
+                        ? L("Done", "完成", "Xong")
+                        : L("Batch", "批量", "Hàng loạt"),
                     systemImage: isPageBatchManaging ? "checkmark" : "checklist"
                 )
             }
@@ -426,12 +445,13 @@ struct ProvidersView: View {
                 appState.presentManageProviderPicker()
             } label: {
                 ProviderActionLabel(
-                    title: L("Manage Sources", "管理来源", key: "providers.manage_sources"),
+                    title: L("Sources", "来源", "Nguồn"),
                     systemImage: "slider.horizontal.3"
                 )
             }
             .buttonStyle(.plain)
             .disabled(isPageBatchManaging)
+            .help(L("Manage Sources", "管理来源", key: "providers.manage_sources"))
 
             if !hiddenAccounts.isEmpty {
                 Menu {
@@ -449,12 +469,13 @@ struct ProvidersView: View {
                     }
                 } label: {
                     ProviderActionLabel(
-                        title: L("Hidden Accounts", "已隐藏账号", key: "providers.hidden_accounts"),
+                        title: L("Hidden", "已隐藏", "Đã ẩn"),
                         systemImage: "eye.slash"
                     )
                 }
                 .buttonStyle(.plain)
                 .disabled(isPageBatchManaging)
+                .help(L("Hidden Accounts", "已隐藏账号", key: "providers.hidden_accounts"))
             }
 
             Button {
@@ -465,14 +486,14 @@ struct ProvidersView: View {
                 }
             } label: {
                 ProviderActionLabel(
-                    title: L("Add App", "添加应用", key: "providers.add_app"),
+                    title: L("Add App", "添加应用", "Thêm App"),
                     systemImage: "plus",
-                    style: .primary,
-                    minWidth: 96
+                    style: .primary
                 )
             }
             .buttonStyle(.plain)
             .disabled(isPageBatchManaging)
+            .help(L("Add App", "添加应用", key: "providers.add_app"))
         }
     }
 
@@ -602,6 +623,7 @@ struct ProviderActionLabel: View {
                 .font(.system(size: 12, weight: .semibold))
                 .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(foregroundColor)
         .padding(.horizontal, 11)
         .frame(minWidth: minWidth, minHeight: 32)

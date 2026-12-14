@@ -8,6 +8,7 @@ struct MultiWindowQuotaView: View {
     let windows: [QuotaWindow]
     let accentColor: Color
     var visibleWindowLimit: Int = 2
+    var suppressWindowPastResetWarning: Bool = false
 
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var settings: AppSettings
@@ -58,7 +59,12 @@ struct MultiWindowQuotaView: View {
     private var barLayout: some View {
         VStack(spacing: 10) {
             ForEach(displayedWindows) { window in
-                MultiWindowBarRow(window: window, label: windowLabel(window.label), accentColor: accentColor)
+                MultiWindowBarRow(
+                    window: window,
+                    label: windowLabel(window.label),
+                    accentColor: accentColor,
+                    suppressPastResetWarning: suppressWindowPastResetWarning
+                )
                     .environmentObject(appState)
                     .environmentObject(settings)
             }
@@ -84,7 +90,8 @@ struct MultiWindowQuotaView: View {
                             window: window,
                             label: windowLabel(window.label),
                             accentColor: accentColor,
-                            ringSize: ringSize
+                            ringSize: ringSize,
+                            suppressPastResetWarning: suppressWindowPastResetWarning
                         )
                             .frame(maxWidth: .infinity)
                             .environmentObject(appState)
@@ -101,7 +108,12 @@ struct MultiWindowQuotaView: View {
     private var segmentsLayout: some View {
         VStack(spacing: 10) {
             ForEach(displayedWindows) { window in
-                MultiWindowSegmentsRow(window: window, label: windowLabel(window.label), accentColor: accentColor)
+                MultiWindowSegmentsRow(
+                    window: window,
+                    label: windowLabel(window.label),
+                    accentColor: accentColor,
+                    suppressPastResetWarning: suppressWindowPastResetWarning
+                )
                     .environmentObject(appState)
                     .environmentObject(settings)
             }
@@ -115,6 +127,7 @@ struct MultiWindowBarRow: View {
     let window: QuotaWindow
     let label: String
     let accentColor: Color
+    var suppressPastResetWarning: Bool = false
 
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var settings: AppSettings
@@ -137,19 +150,7 @@ struct MultiWindowBarRow: View {
     }
 
     private var riskColor: Color {
-        switch clampedRemaining {
-        case 70...: return Color(red: 0.15, green: 0.78, blue: 0.40)
-        case 35...: return Color(red: 0.96, green: 0.64, blue: 0.18)
-        default:    return Color(red: 0.92, green: 0.25, blue: 0.28)
-        }
-    }
-
-    private var gradientColors: [Color] {
-        switch clampedRemaining {
-        case 70...: return [Color(red: 0.37, green: 0.94, blue: 0.62), Color(red: 0.11, green: 0.74, blue: 0.39)]
-        case 35...: return [Color(red: 1.00, green: 0.84, blue: 0.34), Color(red: 0.96, green: 0.56, blue: 0.17)]
-        default:    return [Color(red: 1.00, green: 0.54, blue: 0.28), Color(red: 0.90, green: 0.20, blue: 0.29)]
-        }
+        AppStatusColor.quota(percent: clampedRemaining, colorScheme: colorScheme)
     }
 
     private var trackColor: Color {
@@ -171,7 +172,8 @@ struct MultiWindowBarRow: View {
 
                 Text(L(settings.quotaIndicatorMetric == .remaining ? "Remaining " : "Used ", settings.quotaIndicatorMetric == .remaining ? "剩余 " : "已用 ") + displayText)
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(LinearGradient(colors: gradientColors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .monospacedDigit()
+                    .foregroundStyle(riskColor)
 
                 if let resetText = compactResetText {
                     Text("·")
@@ -179,32 +181,38 @@ struct MultiWindowBarRow: View {
                         .foregroundStyle(.tertiary)
                     Text(resetText)
                         .font(.caption2)
+                        .monospacedDigit()
                         .foregroundStyle(resetHighlightColor)
                 }
             }
 
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 5)
+                    RoundedRectangle(cornerRadius: 4)
                         .fill(trackColor)
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(borderColor, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(borderColor, lineWidth: 0.75))
 
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(LinearGradient(colors: gradientColors, startPoint: .leading, endPoint: .trailing))
-                        .frame(width: max(geometry.size.width * (displayPercent / 100), displayPercent > 0 ? 8 : 0))
-                        .shadow(color: riskColor.opacity(colorScheme == .dark ? 0.28 : 0.12), radius: 6, x: 0, y: 2)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(riskColor)
+                        .frame(width: max(geometry.size.width * (displayPercent / 100), displayPercent > 0 ? 6 : 0))
                 }
             }
-            .frame(height: 8)
+            .frame(height: 7)
         }
     }
 
     private var compactResetText: String? {
-        QuotaResetFormatter.compactText(resetAt: window.resetAt, language: appState.language)
+        if suppressPastResetWarning, QuotaResetFormatter.isPastReset(resetAt: window.resetAt) {
+            return L("Past", "已过", "Đã qua")
+        }
+        return QuotaResetFormatter.compactText(resetAt: window.resetAt, language: appState.language)
     }
 
     private var resetHighlightColor: Color {
-        QuotaResetFormatter.highlightColor(resetAt: window.resetAt)
+        if suppressPastResetWarning, QuotaResetFormatter.isPastReset(resetAt: window.resetAt) {
+            return AppContent.tertiary(colorScheme)
+        }
+        return QuotaResetFormatter.highlightColor(resetAt: window.resetAt)
     }
 }
 
@@ -215,6 +223,7 @@ struct MultiWindowRingItem: View {
     let label: String
     let accentColor: Color
     var ringSize: CGFloat = 62
+    var suppressPastResetWarning: Bool = false
 
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var settings: AppSettings
@@ -236,50 +245,27 @@ struct MultiWindowRingItem: View {
         return String(format: "%.1f%%", rounded)
     }
 
-    private var gradientColors: [Color] {
-        switch clampedRemaining {
-        case 70...: return [Color(red: 0.37, green: 0.94, blue: 0.62), Color(red: 0.11, green: 0.74, blue: 0.39)]
-        case 35...: return [Color(red: 1.00, green: 0.84, blue: 0.34), Color(red: 0.96, green: 0.56, blue: 0.17)]
-        default:    return [Color(red: 1.00, green: 0.54, blue: 0.28), Color(red: 0.90, green: 0.20, blue: 0.29)]
-        }
-    }
-
     private var riskColor: Color {
-        switch clampedRemaining {
-        case 70...: return Color(red: 0.15, green: 0.78, blue: 0.40)
-        case 35...: return Color(red: 0.96, green: 0.64, blue: 0.18)
-        default:    return Color(red: 0.92, green: 0.25, blue: 0.28)
-        }
+        AppStatusColor.quota(percent: clampedRemaining, colorScheme: colorScheme)
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 4) {
             ZStack {
                 Circle()
-                    .fill(accentColor.opacity(colorScheme == .dark ? 0.08 : 0.06))
-                Circle()
-                    .stroke(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), lineWidth: 7)
+                    .stroke(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), lineWidth: 5.5)
                 Circle()
                     .trim(from: 0, to: displayPercent / 100)
                     .stroke(
-                        AngularGradient(colors: [
-                            gradientColors.first?.opacity(0.45) ?? riskColor.opacity(0.45),
-                            gradientColors.first ?? riskColor,
-                            gradientColors.last ?? riskColor,
-                            gradientColors.last?.opacity(0.45) ?? riskColor.opacity(0.45)
-                        ], center: .center),
-                        style: StrokeStyle(lineWidth: 7, lineCap: .round)
+                        riskColor,
+                        style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
 
-                VStack(spacing: 1) {
-                    Text(displayText)
-                        .font(.system(size: ringSize >= 62 ? 15 : 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(LinearGradient(colors: gradientColors, startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Text(settings.quotaIndicatorMetric == .remaining ? L("Left", "剩余") : L("Used", "已用"))
-                        .font(.system(size: 8))
-                        .foregroundStyle(.secondary)
-                }
+                Text(displayText)
+                    .font(.system(size: ringSize >= 62 ? 14 : 11.5, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(AppContent.primary(colorScheme))
             }
             .frame(width: ringSize, height: ringSize)
 
@@ -291,17 +277,24 @@ struct MultiWindowRingItem: View {
             if let resetText = compactResetText {
                 Text(resetText)
                     .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(resetHighlightColor)
             }
         }
     }
 
     private var compactResetText: String? {
-        QuotaResetFormatter.compactText(resetAt: window.resetAt, language: appState.language)
+        if suppressPastResetWarning, QuotaResetFormatter.isPastReset(resetAt: window.resetAt) {
+            return L("Past", "已过", "Đã qua")
+        }
+        return QuotaResetFormatter.compactText(resetAt: window.resetAt, language: appState.language)
     }
 
     private var resetHighlightColor: Color {
-        QuotaResetFormatter.highlightColor(resetAt: window.resetAt)
+        if suppressPastResetWarning, QuotaResetFormatter.isPastReset(resetAt: window.resetAt) {
+            return AppContent.tertiary(colorScheme)
+        }
+        return QuotaResetFormatter.highlightColor(resetAt: window.resetAt)
     }
 }
 
@@ -311,6 +304,7 @@ struct MultiWindowSegmentsRow: View {
     let window: QuotaWindow
     let label: String
     let accentColor: Color
+    var suppressPastResetWarning: Bool = false
 
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var settings: AppSettings
@@ -334,14 +328,6 @@ struct MultiWindowSegmentsRow: View {
         return String(format: "%.1f%%", rounded)
     }
 
-    private var gradientColors: [Color] {
-        switch clampedRemaining {
-        case 70...: return [Color(red: 0.37, green: 0.94, blue: 0.62), Color(red: 0.11, green: 0.74, blue: 0.39)]
-        case 35...: return [Color(red: 1.00, green: 0.84, blue: 0.34), Color(red: 0.96, green: 0.56, blue: 0.17)]
-        default:    return [Color(red: 1.00, green: 0.54, blue: 0.28), Color(red: 0.90, green: 0.20, blue: 0.29)]
-        }
-    }
-
     private var trackColor: Color {
         colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
     }
@@ -351,11 +337,7 @@ struct MultiWindowSegmentsRow: View {
     }
 
     private var riskColor: Color {
-        switch clampedRemaining {
-        case 70...: return Color(red: 0.15, green: 0.78, blue: 0.40)
-        case 35...: return Color(red: 0.96, green: 0.64, blue: 0.18)
-        default:    return Color(red: 0.92, green: 0.25, blue: 0.28)
-        }
+        AppStatusColor.quota(percent: clampedRemaining, colorScheme: colorScheme)
     }
 
     var body: some View {
@@ -367,13 +349,15 @@ struct MultiWindowSegmentsRow: View {
                 Spacer()
                 Text(L(settings.quotaIndicatorMetric == .remaining ? "Remaining " : "Used ", settings.quotaIndicatorMetric == .remaining ? "剩余 " : "已用 ") + displayText)
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(LinearGradient(colors: gradientColors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .monospacedDigit()
+                    .foregroundStyle(riskColor)
                 if let resetText = compactResetText {
                     Text("·")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                     Text(resetText)
                         .font(.caption2)
+                        .monospacedDigit()
                         .foregroundStyle(resetHighlightColor)
                 }
             }
@@ -388,11 +372,17 @@ struct MultiWindowSegmentsRow: View {
     }
 
     private var compactResetText: String? {
-        QuotaResetFormatter.compactText(resetAt: window.resetAt, language: appState.language)
+        if suppressPastResetWarning, QuotaResetFormatter.isPastReset(resetAt: window.resetAt) {
+            return L("Past", "已过", "Đã qua")
+        }
+        return QuotaResetFormatter.compactText(resetAt: window.resetAt, language: appState.language)
     }
 
     private var resetHighlightColor: Color {
-        QuotaResetFormatter.highlightColor(resetAt: window.resetAt)
+        if suppressPastResetWarning, QuotaResetFormatter.isPastReset(resetAt: window.resetAt) {
+            return AppContent.tertiary(colorScheme)
+        }
+        return QuotaResetFormatter.highlightColor(resetAt: window.resetAt)
     }
 
     private func segmentView(at index: Int, height: CGFloat) -> some View {
@@ -400,11 +390,10 @@ struct MultiWindowSegmentsRow: View {
         return ZStack(alignment: .bottom) {
             RoundedRectangle(cornerRadius: 4)
                 .fill(trackColor)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(borderColor, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(borderColor, lineWidth: 0.75))
             RoundedRectangle(cornerRadius: 4)
-                .fill(LinearGradient(colors: gradientColors, startPoint: .leading, endPoint: .trailing))
+                .fill(riskColor)
                 .frame(height: max(height * ratio, ratio > 0 ? 6 : 0))
-                .shadow(color: riskColor.opacity(colorScheme == .dark ? 0.2 : 0.08), radius: 3, x: 0, y: 1)
         }
         .frame(maxWidth: .infinity)
         .frame(height: height, alignment: .bottom)

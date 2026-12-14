@@ -274,6 +274,8 @@ struct ProviderAuthCandidate {{
     var identityScope = IdentityScope.sharedSource
     var workspaceId: String? = nil
     var capturesWorkspaceIdentity: Bool = false
+    var requiresLiveSessionVerification: Bool = false
+    var storageUserScope: String? = nil
 }}
 
 enum ProviderRegistry {{
@@ -560,6 +562,7 @@ coord_banner_start = coord_src.index('    @Published private var refreshError:')
 coord_banner_end = coord_src.index('    @Published var lastRefreshTime:', coord_banner_start)
 coord_banner_state = coord_src[coord_banner_start:coord_banner_end].rstrip()
 coord_fetch_dashboard = function(coord_src, '    @MainActor\n    @discardableResult\n    func fetchDashboard(')
+coord_post_global_notifs = function(coord_src, '    static func postGlobalRefreshCompletionNotifications(')
 coord_fetch_single = function(coord_src, '    @MainActor\n    func fetchSingleProvider(')
 coord_refresh_provider_now = function(coord_src, '    @MainActor\n    func refreshProviderNow(')
 coord_refresh_acct_now = function(coord_src, '    @MainActor\n    func refreshAccountNow(')
@@ -916,6 +919,7 @@ struct StubDashboardResponse {{
     let engine = EngineStub()
 
 {coord_fetch_single}
+{coord_post_global_notifs}
 {coord_fetch_dashboard}
 {coord_refresh_provider_now}
 {coord_refresh_acct_now}
@@ -965,6 +969,8 @@ struct ProviderAuthCandidate {{
     let identityScope: IdentityScope
     var workspaceId: String? = nil
     var capturesWorkspaceIdentity: Bool = false
+    var requiresLiveSessionVerification: Bool = false
+    var storageUserScope: String? = nil
 }}
 
 {monitored_index_struct}
@@ -1030,9 +1036,11 @@ struct AntigravityIDECandidatePayload {{
     let expiryDate: Date?
     let idToken: String?
     let projectId: String?
+    var userScope: String? = nil
 }}
 enum AntigravityAccountSwitcher {{
     static var injectedPayload: AntigravityIDECandidatePayload?
+    static func readCredentialUserScope(homeDirectory _: String) -> String? {{ injectedPayload?.userScope }}
     static func discoverIDECandidatePayload(homeDirectory _: String) -> AntigravityIDECandidatePayload? {{
         injectedPayload
     }}

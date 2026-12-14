@@ -119,6 +119,9 @@ struct ProxyManagementView: View {
             }
         }
         .appPageChrome(colorScheme)
+        .onAppear {
+            viewModel.ensureLogsLoadedIfNeeded()
+        }
         .fileImporter(
             isPresented: $showingImporter,
             allowedContentTypes: [.json, .folder],

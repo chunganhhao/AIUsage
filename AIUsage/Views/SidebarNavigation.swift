@@ -57,10 +57,7 @@ enum SidebarNavigation {
                        tint: .indigo, isHideable: true),
         SidebarNavItem(section: .subscriptionGateway, titleEn: "CPA Gateway", titleZh: "CPA 网关",
                        localizationKey: "nav.subscription_gateway", icon: .providerAsset("cliproxyapi"),
-                       tint: .purple, isHideable: true),
-        SidebarNavItem(section: .apiProviders, titleEn: "API Providers", titleZh: "API 提供商",
-                       localizationKey: "nav.api_providers", icon: .system("shippingbox.fill"),
-                       tint: .teal, isHideable: true)
+                       tint: .purple, isHideable: true)
     ]
 
     /// 可折叠的「本地」分组：管理本机安装的 Codex / Antigravity 客户端账号切换、重启与环境规则。
@@ -125,6 +122,7 @@ enum SidebarNavigation {
     }
 
     static func isVisible(_ section: AppSection, hidden: Set<String>) -> Bool {
+        if section == .apiProviders { return false }
         guard let item = all.first(where: { $0.section == section }) else { return true }
         return !item.isHideable || !hidden.contains(section.rawValue)
     }

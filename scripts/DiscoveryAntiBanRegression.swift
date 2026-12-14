@@ -15,6 +15,7 @@ struct ProviderAuthCandidate {
     var identityScope = IdentityScope.sharedSource
     var workspaceId: String? = nil
     var capturesWorkspaceIdentity: Bool = false
+    var requiresLiveSessionVerification: Bool = false
 }
 
 enum ProviderRegistry {

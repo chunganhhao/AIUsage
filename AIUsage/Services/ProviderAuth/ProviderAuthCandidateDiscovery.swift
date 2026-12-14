@@ -67,7 +67,8 @@ extension ProviderAuthManager {
 
     static func normalizedAntigravityWorkspaceId(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
+              !trimmed.isEmpty,
+              !trimmed.contains("@") else {
             return nil
         }
         let lower = trimmed.lowercased()
@@ -111,30 +112,164 @@ extension ProviderAuthManager {
                 shouldCopyFile: true,
                 identityScope: .sharedSource,
                 workspaceId: workspaceId,
-                capturesWorkspaceIdentity: true
+                capturesWorkspaceIdentity: true,
+                storageUserScope: payload.userScope
             )
         ]
     }
 
+    internal static func discoverAntigravityCandidatesAsync(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        probeLiveSession: (() async -> AntigravityProvider.LocalActiveSessionInfo?)? = nil
+    ) async -> [ProviderAuthCandidate] {
+        let session: AntigravityProvider.LocalActiveSessionInfo?
+        if let probeLiveSession {
+            session = await probeLiveSession()
+        } else {
+            switch await AntigravityProvider(homeDirectory: homeDirectory)
+                .probeLocalActiveSessionResult(allowCached: false, resolveSummaryProject: true) {
+            case .session(let info):
+                session = info
+            case .conflict:
+                return []
+            case .unavailable:
+                session = nil
+            }
+        }
+
+        if let session {
+            guard session.isWorkspaceVerified,
+                  let email = session.email.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank,
+                  email.contains("@") else {
+                return []
+            }
+            let normalizedEmail = normalizedHandle(email) ?? email.lowercased()
+            let sourceId = "antigravity-ide:\(normalizedEmail)"
+            let rawProject = session.projectId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+            let workspaceId = normalizedAntigravityWorkspaceId(rawProject)
+            let displayProject = workspaceId != nil ? rawProject : nil
+            let candidateId = workspaceId.map { "antigravity:\(sourceId)#\($0)" } ?? "antigravity:\(sourceId)"
+            return [
+                ProviderAuthCandidate(
+                    id: candidateId,
+                    providerId: "antigravity",
+                    sourceIdentifier: sourceId,
+                    sessionFingerprint: normalizedEmail,
+                    title: email,
+                    subtitle: L("Active Antigravity IDE session", "当前登录的 Antigravity IDE 会话", "Phiên Antigravity IDE đang dùng"),
+                    detail: compactDetail(parts: ["Antigravity IDE (Loopback RPC)", displayProject].compactMap { $0 }),
+                    modifiedAt: Date(),
+                    authMethod: .authFile,
+                    credentialValue: "",
+                    sourcePath: nil,
+                    shouldCopyFile: true,
+                    identityScope: .sharedSource,
+                    workspaceId: workspaceId,
+                    capturesWorkspaceIdentity: true,
+                    requiresLiveSessionVerification: true
+                )
+            ]
+        }
+
+        return antigravityCandidates(homeDirectory: homeDirectory)
+    }
+
     static func stageAntigravityIDECandidate(
         expectedSourceIdentifier: String,
+        liveSessionOverride: AntigravityProvider.LocalActiveSessionInfo? = nil,
+        requiresLiveSessionVerification: Bool = false,
+        expectedStorageUserScope: String? = nil,
         expectedWorkspaceId: String? = nil,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         stagingRootOverride: URL? = nil,
         permissionSetter: ((String, Int) throws -> Void)? = nil
     ) throws -> (directoryURL: URL, fileURL: URL) {
-        guard let payload = AntigravityAccountSwitcher.discoverIDECandidatePayload(homeDirectory: homeDirectory) else {
-            throw ProviderError("local_only_unavailable", "Antigravity IDE session is not signed in.")
+        let resolvedEmail: String?
+        let resolvedProjectId: String?
+
+        let expectedWorkspace = normalizedAntigravityWorkspaceId(expectedWorkspaceId)
+
+        if requiresLiveSessionVerification {
+            guard let liveSessionOverride,
+                  liveSessionOverride.isWorkspaceVerified,
+                  let liveEmail = normalizedHandle(liveSessionOverride.email),
+                  liveEmail.contains("@") else {
+                throw ProviderError(
+                    "candidate_changed",
+                    "The active Antigravity IDE session changed or could not be verified before import. Refresh and select the session again."
+                )
+            }
+            resolvedEmail = liveSessionOverride.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            resolvedProjectId = liveSessionOverride.projectId
+        } else {
+            let expectedScope = expectedStorageUserScope?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfBlank?
+                .lowercased()
+            let storagePayload = AntigravityAccountSwitcher.discoverIDECandidatePayload(homeDirectory: homeDirectory)
+            let actualScope = (storagePayload?.userScope ?? AntigravityAccountSwitcher.readCredentialUserScope(homeDirectory: homeDirectory))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfBlank?
+                .lowercased()
+            guard actualScope == expectedScope else {
+                throw ProviderError(
+                    "candidate_changed",
+                    "The active Antigravity IDE user scope changed before import. Refresh and select the session again."
+                )
+            }
+            if let liveSessionOverride,
+               let liveEmail = normalizedHandle(liveSessionOverride.email),
+               liveEmail.contains("@"),
+               "antigravity-ide:\(liveEmail)" != expectedSourceIdentifier {
+                throw ProviderError(
+                    "candidate_changed",
+                    "The active Antigravity IDE session changed before import. Refresh and select the session again."
+                )
+            }
+            if let liveSessionOverride,
+               let expectedWorkspace,
+               let liveWorkspace = normalizedAntigravityWorkspaceId(liveSessionOverride.projectId),
+               liveWorkspace != expectedWorkspace {
+                throw ProviderError(
+                    "candidate_changed",
+                    "The active Antigravity workspace changed or could not be verified before import. Refresh and select the workspace again.",
+                    metadata: ["reason": "live_workspace_mismatch"]
+                )
+            }
+            if let storagePayload,
+               let storageEmail = normalizedHandle(storagePayload.email),
+               "antigravity-ide:\(storageEmail)" == expectedSourceIdentifier {
+                resolvedEmail = storagePayload.email
+                if let storageProject = normalizedAntigravityWorkspaceId(storagePayload.projectId) {
+                    resolvedProjectId = storageProject
+                } else if expectedWorkspace != nil,
+                          let liveSessionOverride,
+                          normalizedHandle(liveSessionOverride.email) == storageEmail {
+                    resolvedProjectId = liveSessionOverride.projectId
+                } else {
+                    resolvedProjectId = storagePayload.projectId
+                }
+            } else if let liveSessionOverride,
+                      let liveEmail = normalizedHandle(liveSessionOverride.email),
+                      liveEmail.contains("@") {
+                resolvedEmail = liveSessionOverride.email.trimmingCharacters(in: .whitespacesAndNewlines)
+                resolvedProjectId = liveSessionOverride.projectId
+            } else if let storagePayload {
+                resolvedEmail = storagePayload.email
+                resolvedProjectId = storagePayload.projectId
+            } else {
+                throw ProviderError("local_only_unavailable", "Antigravity IDE session is not signed in.")
+            }
         }
-        guard let activeEmail = normalizedHandle(payload.email) else {
+
+        guard let activeEmail = normalizedHandle(resolvedEmail) else {
             throw ProviderError("candidate_changed", "The active Antigravity IDE session could not verify account identity. Refresh and select the session again.")
         }
         let activeSourceId = "antigravity-ide:\(activeEmail)"
         guard activeSourceId == expectedSourceIdentifier else {
             throw ProviderError("candidate_changed", "The active Antigravity IDE session changed before import.")
         }
-        let expectedWorkspace = normalizedAntigravityWorkspaceId(expectedWorkspaceId)
-        let activeWorkspace = normalizedAntigravityWorkspaceId(payload.projectId)
+        let activeWorkspace = normalizedAntigravityWorkspaceId(resolvedProjectId)
         guard activeWorkspace == expectedWorkspace else {
             throw ProviderError(
                 "candidate_changed",
@@ -183,8 +318,8 @@ extension ProviderAuthManager {
                 "auth_mode": "local_loopback_only",
                 "local_only": true
             ]
-            if let email = payload.email { authJSON["email"] = email }
-            if let projectId = payload.projectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let email = resolvedEmail { authJSON["email"] = email }
+            if let projectId = resolvedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
                normalizedAntigravityWorkspaceId(projectId) != nil {
                 authJSON["project_id"] = projectId
             }

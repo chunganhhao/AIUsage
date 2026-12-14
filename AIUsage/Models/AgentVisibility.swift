@@ -86,6 +86,10 @@ enum AgentVisibility {
     }
 
     static func isProviderHidden(_ providerId: String, hidden: Set<String>) -> Bool {
+        if isLocalCostCatalogId(providerId),
+           hidden.contains(AppSection.costTracking.rawValue) {
+            return true
+        }
         guard let agent = agent(forProviderId: providerId) else { return false }
         return isHidden(agent, hidden: hidden)
     }

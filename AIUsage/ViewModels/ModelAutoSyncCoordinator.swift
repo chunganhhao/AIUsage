@@ -91,13 +91,34 @@ final class ModelAutoSyncCoordinator: ObservableObject {
 
     // MARK: - Scheduling
 
+    static func hasVisibleProxySections(
+        hidden: Set<String> = AppSettings.shared.hiddenSidebarSections
+    ) -> Bool {
+        SidebarNavigation.proxies.contains { SidebarNavigation.isVisible($0.section, hidden: hidden) }
+    }
+
+    func reconcileAutoSyncVisibility(hidden: Set<String> = AppSettings.shared.hiddenSidebarSections) {
+        if Self.hasVisibleProxySections(hidden: hidden) {
+            start()
+        } else {
+            stop()
+        }
+    }
+
+    func stop() {
+        loopTask?.cancel()
+        loopTask = nil
+    }
+
     func start() {
         guard loopTask == nil else { return }
         loopTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.launchDelay)
             while !Task.isCancelled {
                 guard let self else { return }
-                if AppSettings.shared.modelAutoSyncEnabled, self.isDue {
+                if AppSettings.shared.modelAutoSyncEnabled,
+                   Self.hasVisibleProxySections(),
+                   self.isDue {
                     await self.syncAll(interactive: false)
                 }
                 try? await Task.sleep(nanoseconds: Self.tick)

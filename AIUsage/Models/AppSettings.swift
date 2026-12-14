@@ -54,6 +54,11 @@ enum MenuBarDisplayMode: String, CaseIterable {
     case metricOnly
 }
 
+enum MenuBarQuotaFormat: String, CaseIterable, Sendable {
+    case windowSplit
+    case lowestPercent
+}
+
 enum MenuBarMetricType: String, CaseIterable {
     case quota
     case cost
@@ -129,7 +134,9 @@ enum DefaultsKey {
     static let launchHidden = "launchHidden"
     static let lowQuotaThreshold = "lowQuotaThreshold"
     static let menuBarDisplayMode = "menuBarDisplayMode"
+    static let menuBarQuotaFormat = "menuBarQuotaFormat"
     static let menuBarMetricType = "menuBarMetricType"
+    static let menuBarAutoFollowActiveProviders = "menuBarAutoFollowActiveProviders"
     static let menuBarPinnedQuotaAccountIds = "menuBarPinnedQuotaAccountIds"
     static let menuBarPinnedCostSourceIds = "menuBarPinnedCostSourceIds"
     static let menuBarCostSourceConfigs = "menuBarCostSourceConfigs"
@@ -245,8 +252,24 @@ final class AppSettings: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: DefaultsKey.claudeCodeLastNotifiedDate) }
     }
 
+    private static let menuBarAutoFollowMigrationKey = "menuBarAutoFollowMigration.v1"
+
     @Published var menuBarDisplayMode: MenuBarDisplayMode = MenuBarDisplayMode(rawValue: UserDefaults.standard.string(forKey: DefaultsKey.menuBarDisplayMode) ?? "") ?? .iconAndMetric
+    @Published var menuBarQuotaFormat: MenuBarQuotaFormat = MenuBarQuotaFormat(rawValue: UserDefaults.standard.string(forKey: DefaultsKey.menuBarQuotaFormat) ?? "") ?? .windowSplit
     @Published var menuBarMetricType: MenuBarMetricType = MenuBarMetricType(rawValue: UserDefaults.standard.string(forKey: DefaultsKey.menuBarMetricType) ?? "") ?? .quota
+    @Published var menuBarAutoFollowActiveProviders: Set<String> = {
+        let defaults = UserDefaults.standard
+        if let stored = defaults.stringArray(forKey: DefaultsKey.menuBarAutoFollowActiveProviders) {
+            return Set(stored)
+        }
+        if !defaults.bool(forKey: AppSettings.menuBarAutoFollowMigrationKey) {
+            let initial: Set<String> = ["antigravity"]
+            defaults.set(Array(initial), forKey: DefaultsKey.menuBarAutoFollowActiveProviders)
+            defaults.set(true, forKey: AppSettings.menuBarAutoFollowMigrationKey)
+            return initial
+        }
+        return []
+    }()
     @Published var menuBarPinnedQuotaAccountIds: Set<String> = {
         let stored = UserDefaults.standard.stringArray(forKey: DefaultsKey.menuBarPinnedQuotaAccountIds) ?? []
         return Set(stored)
@@ -388,6 +411,19 @@ final class AppSettings: ObservableObject {
     ]
     private static let personalLeanSidebarMigrationKey = "hiddenSidebarSectionsMigration.personalLean.v1"
 
+    static let personalLeanV2DefaultHiddenSections: Set<String> = [
+        AppSection.sessions.rawValue,
+        AppSection.subscriptionGateway.rawValue,
+        AppSection.apiProviders.rawValue,
+        AppSection.callAnalytics.rawValue,
+        AppSection.proxyManagement.rawValue,
+        AppSection.codexProxyManagement.rawValue,
+        AppSection.opencodeManagement.rawValue,
+        AppSection.costTracking.rawValue,
+        AppSection.inbox.rawValue,
+    ]
+    private static let personalLeanV2SidebarMigrationKey = "hiddenSidebarSectionsMigration.personalLean.v2"
+
     /// 侧边栏中被用户隐藏的导航分区（存 `AppSection.rawValue`）。常驻分区即使被写入也不会真正隐藏。
     @Published var hiddenSidebarSections: Set<String> = {
         let defaults = UserDefaults.standard
@@ -400,10 +436,16 @@ final class AppSettings: ObservableObject {
             stored.insert(AppSection.apiProviders.rawValue)
             changed = true
         }
-        // One-shot migration for personal lean mode: hide Sessions, Call Analytics, Claude, and OpenCode once.
+        // One-shot migration for personal lean mode v1: hide Sessions, Call Analytics, Claude, and OpenCode once.
         if !defaults.bool(forKey: AppSettings.personalLeanSidebarMigrationKey) {
             stored.formUnion(AppSettings.personalLeanDefaultHiddenSections)
             defaults.set(true, forKey: AppSettings.personalLeanSidebarMigrationKey)
+            changed = true
+        }
+        // One-shot migration for personal lean mode v2: keep Dashboard, Subscriptions, Local Codex/Antigravity, Settings.
+        if !defaults.bool(forKey: AppSettings.personalLeanV2SidebarMigrationKey) {
+            stored.formUnion(AppSettings.personalLeanV2DefaultHiddenSections)
+            defaults.set(true, forKey: AppSettings.personalLeanV2SidebarMigrationKey)
             changed = true
         }
         if changed {
@@ -501,7 +543,9 @@ final class AppSettings: ObservableObject {
         $claudeDailyThreshold.dropFirst().sink { defaults.set($0, forKey: DefaultsKey.claudeCodeDailyThreshold) }.store(in: &cancellables)
         $cnyExchangeRate.dropFirst().sink { defaults.set($0, forKey: DefaultsKey.cnyExchangeRate) }.store(in: &cancellables)
         $menuBarDisplayMode.dropFirst().sink { defaults.set($0.rawValue, forKey: DefaultsKey.menuBarDisplayMode) }.store(in: &cancellables)
+        $menuBarQuotaFormat.dropFirst().sink { defaults.set($0.rawValue, forKey: DefaultsKey.menuBarQuotaFormat) }.store(in: &cancellables)
         $menuBarMetricType.dropFirst().sink { defaults.set($0.rawValue, forKey: DefaultsKey.menuBarMetricType) }.store(in: &cancellables)
+        $menuBarAutoFollowActiveProviders.dropFirst().sink { defaults.set(Array($0), forKey: DefaultsKey.menuBarAutoFollowActiveProviders) }.store(in: &cancellables)
         $menuBarPinnedQuotaAccountIds.dropFirst().sink { defaults.set(Array($0), forKey: DefaultsKey.menuBarPinnedQuotaAccountIds) }.store(in: &cancellables)
         $menuBarPinnedCostSourceIds.dropFirst().sink { defaults.set(Array($0), forKey: DefaultsKey.menuBarPinnedCostSourceIds) }.store(in: &cancellables)
         $menuBarCostSourceConfigs.dropFirst().sink { configs in

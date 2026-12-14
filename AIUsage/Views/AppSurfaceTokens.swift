@@ -228,6 +228,44 @@ enum AppAccent {
     }
 }
 
+enum AppStatusColor {
+    static func healthy(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.22, green: 0.83, blue: 0.49)
+            : Color(red: 0.08, green: 0.56, blue: 0.30)
+    }
+
+    static func watch(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.98, green: 0.69, blue: 0.24)
+            : Color(red: 0.78, green: 0.45, blue: 0.02)
+    }
+
+    static func critical(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.96, green: 0.36, blue: 0.38)
+            : Color(red: 0.78, green: 0.16, blue: 0.20)
+    }
+
+    static func active(_ scheme: ColorScheme) -> Color {
+        healthy(scheme)
+    }
+
+    static func quota(percent: Double, colorScheme: ColorScheme) -> Color {
+        if percent >= 70 { return healthy(colorScheme) }
+        if percent >= 35 { return watch(colorScheme) }
+        return critical(colorScheme)
+    }
+}
+
+enum AppRadius {
+    static let card: CGFloat = 12
+}
+
+enum AppSpacing {
+    static let cardPadding: CGFloat = 14
+}
+
 enum AppShadow {
     static func card(_ scheme: ColorScheme) -> Color {
         scheme == .dark

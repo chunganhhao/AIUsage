@@ -21,6 +21,7 @@ extension ProxyViewModel {
     // MARK: - Aggregation for ProxyStatsView
 
     func allLogs(nodeFilter: String?, modelFilter: String?, family: ProxyNodeFamily? = nil) -> [ProxyRequestLog] {
+        ensureLogsLoadedIfNeeded(notify: false)
         let key = LogCacheKey(nodeFilter: nodeFilter, modelFilter: modelFilter, family: family)
         if let cached = _logCache[key] { return cached }
 
@@ -202,6 +203,7 @@ extension ProxyViewModel {
     }
 
     func allUpstreamModels(nodeFilter: String?, family: ProxyNodeFamily? = nil) -> [String] {
+        ensureLogsLoadedIfNeeded(notify: false)
         let cacheKey = UpstreamModelsKey(nodeFilter: nodeFilter, family: family)
         if let cached = _upstreamModelsCache[cacheKey] {
             return cached

@@ -2461,3 +2461,14 @@
 "min left" = "phút nữa hết";
 "past projected limit" = "đã qua mốc dự báo";
 "Window-average quota burn estimate assuming unchanged demand, not a guarantee. Stale, dormant, unknown, or expired windows are not predicted." = "Ước tính tốc độ tiêu thụ quota trung bình theo cửa sổ hiện tại (giả sử mức sử dụng không đổi, không đảm bảo và không phải trạng thái tài khoản đang bật). Các ảnh chụp cũ, ngủ đông, không rõ hoặc đã qua đặt lại sẽ không hiển thị.";
+"Batch" = "Hàng loạt";
+"Sources" = "Nguồn";
+"Hidden" = "Đã ẩn";
+"Past" = "Đã qua";
+"Auto-follow active account" = "Tự động ghim tài khoản đang dùng";
+"Menu bar quota style" = "Kiểu hiển thị thanh menu";
+"5h · Weekly" = "5h · Tuần";
+"Lowest %" = "Thấp nhất %";
+"Active Sessions" = "Phiên đang dùng";
+"Online" = "Trực tuyến";
+"Select extra quota accounts to pin in the menu bar. Leaving this empty keeps auto-followed active accounts visible (or shows icon only when auto-follow is off). Right-click accounts in the popover to pin." = "Chọn thêm tài khoản hạn mức để ghim trên thanh menu. Để trống vẫn hiển thị tài khoản đang tự động ghim (chỉ hiện biểu tượng khi tắt tự động ghim). Cũng có thể chuột phải trong popover để ghim.";

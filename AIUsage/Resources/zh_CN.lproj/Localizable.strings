@@ -1438,3 +1438,13 @@
 "sessions.unavailable.title" = "无法预览这个会话";
 "sessions.updated_prefix" = "更新于 ";
 "sessions.you" = "你";
+"Batch" = "批量";
+"Sources" = "来源";
+"Hidden" = "已隐藏";
+"Past" = "已过";
+"Auto-follow active account" = "自动跟随当前使用账号";
+"Menu bar quota style" = "菜单栏额度格式";
+"5h · Weekly" = "5小时 · 周限";
+"Lowest %" = "最低 %";
+"Active Sessions" = "当前活跃账号";
+"Select extra quota accounts to pin in the menu bar. Leaving this empty keeps auto-followed active accounts visible (or shows icon only when auto-follow is off). Right-click accounts in the popover to pin." = "选择额外固定在菜单栏的配额账号。留空时仍会显示已启用的自动跟随账号（仅当自动跟随也关闭时才只显示图标）。也可在弹窗中右键账号固定。";

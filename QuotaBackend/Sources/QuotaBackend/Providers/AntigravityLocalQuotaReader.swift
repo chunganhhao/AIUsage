@@ -63,28 +63,34 @@ struct AntigravityLocalQuotaReader: Sendable {
         }
     }
 
+    enum SessionProbeResult: Equatable, Sendable {
+        case session(ActiveSession)
+        case unavailable
+        case conflict(ActiveSession)
+    }
+
     private final class SessionProbeCache: @unchecked Sendable {
         private let lock = NSLock()
         private let ttl: TimeInterval
-        private var entry: (timestamp: Date, session: ActiveSession?)?
+        private var entry: (timestamp: Date, result: SessionProbeResult)?
 
         init(ttl: TimeInterval) {
             self.ttl = ttl
         }
 
-        func get(now: Date) -> ActiveSession?? {
+        func get(now: Date) -> SessionProbeResult? {
             lock.lock()
             defer { lock.unlock() }
             guard let entry, now.timeIntervalSince(entry.timestamp) < ttl else {
                 return nil
             }
-            return .some(entry.session)
+            return entry.result
         }
 
-        func set(_ session: ActiveSession?, now: Date) {
+        func set(_ result: SessionProbeResult, now: Date) {
             lock.lock()
             defer { lock.unlock() }
-            entry = (now, session)
+            entry = (now, result)
         }
     }
 
@@ -119,33 +125,45 @@ struct AntigravityLocalQuotaReader: Sendable {
     }
 
     func probeActiveSession(allowCached: Bool = true) async -> ActiveSession? {
-        if allowCached, let cached = sessionCache?.get(now: Date()) {
-            return cached
+        guard case .session(let session) = await probeActiveSessionResult(allowCached: allowCached) else {
+            return nil
         }
-        var session = await probeServers(listProcesses())
-        if session == nil, let fallbackListProcesses {
-            session = await probeServers(fallbackListProcesses())
-        }
-        sessionCache?.set(session, now: Date())
         return session
     }
 
-    private func probeServers(_ servers: [ServerProcess]) async -> ActiveSession? {
+    func probeActiveSessionResult(allowCached: Bool = true) async -> SessionProbeResult {
+        if allowCached, let cached = sessionCache?.get(now: Date()) {
+            return cached
+        }
+        var result = await probeServersResult(listProcesses())
+        if case .unavailable = result, let fallbackListProcesses {
+            result = await probeServersResult(fallbackListProcesses())
+        }
+        sessionCache?.set(result, now: Date())
+        return result
+    }
+
+    private func probeServersResult(_ servers: [ServerProcess]) async -> SessionProbeResult {
         for server in servers {
             let ports = server.preferredPorts.isEmpty ? listPorts(server.pid) : server.preferredPorts
             for port in ports {
                 for scheme in ["http", "https"] {
                     guard let baseURL = URL(string: "\(scheme)://127.0.0.1:\(port)") else { continue }
-                    if let session = await probeSessionStatus(baseURL: baseURL, csrfToken: server.csrfToken) {
-                        return session
+                    switch await probeSessionStatusResult(baseURL: baseURL, csrfToken: server.csrfToken) {
+                    case .session(let session):
+                        return .session(session)
+                    case .conflict(let conflicted):
+                        return .conflict(conflicted)
+                    case .unavailable:
+                        continue
                     }
                 }
             }
         }
-        return nil
+        return .unavailable
     }
 
-    private func probeSessionStatus(baseURL: URL, csrfToken: String) async -> ActiveSession? {
+    private func probeSessionStatusResult(baseURL: URL, csrfToken: String) async -> SessionProbeResult {
         guard let status = await callRPC(
             baseURL,
             "exa.language_server_pb.LanguageServerService/GetUserStatus",
@@ -154,29 +172,44 @@ struct AntigravityLocalQuotaReader: Sendable {
         ),
         let userStatus = status["userStatus"] as? [String: Any],
         let rawEmail = userStatus["email"] as? String else {
-            return nil
+            return .unavailable
         }
         let email = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !email.isEmpty else { return nil }
+        guard !email.isEmpty else { return .unavailable }
         let userTier = userStatus["userTier"] as? [String: Any]
-        let statusProjects = Self.embeddedProjectIds(in: [status, userStatus])
-        if Set(statusProjects.map { $0.lowercased() }).count > 1 { return nil }
         let tierId = (userTier?["id"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let tierName = (userTier?["name"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return ActiveSession(
+        let statusProjects = Self.embeddedProjectIds(in: [status, userStatus])
+        if Set(statusProjects.map { $0.lowercased() }).count > 1 {
+            return .conflict(ActiveSession(
+                baseURL: baseURL,
+                csrfToken: csrfToken,
+                email: email,
+                tierId: tierId?.isEmpty == false ? tierId : nil,
+                tierName: tierName?.isEmpty == false ? tierName : nil,
+                projectId: nil
+            ))
+        }
+        return .session(ActiveSession(
             baseURL: baseURL,
             csrfToken: csrfToken,
             email: email,
             tierId: tierId?.isEmpty == false ? tierId : nil,
             tierName: tierName?.isEmpty == false ? tierName : nil,
             projectId: statusProjects.first
-        )
+        ))
     }
 
     func probeActiveEmail() async -> String? {
         await probeActiveSession(allowCached: true)?.email
+    }
+
+    enum FetchResult: Sendable {
+        case matched(LocalQuotaResult)
+        case unavailable
+        case identityConflict
     }
 
     func fetchMatchingQuota(
@@ -184,24 +217,49 @@ struct AntigravityLocalQuotaReader: Sendable {
         expectedProjectId: String? = nil,
         requireProjectMatch: Bool = false
     ) async -> LocalQuotaResult? {
-        guard let lhs = expectedEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !lhs.isEmpty,
-              let preSession = await probeActiveSession(allowCached: false),
-              lhs == preSession.email.lowercased() else {
+        guard case .matched(let result) = await fetchMatchingQuotaResult(
+            expectedEmail: expectedEmail,
+            expectedProjectId: expectedProjectId,
+            requireProjectMatch: requireProjectMatch
+        ) else {
             return nil
+        }
+        return result
+    }
+
+    func fetchMatchingQuotaResult(
+        expectedEmail: String?,
+        expectedProjectId: String? = nil,
+        requireProjectMatch: Bool = false
+    ) async -> FetchResult {
+        guard let lhs = expectedEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lhs.isEmpty else {
+            return .unavailable
+        }
+        let preSession: ActiveSession
+        switch await probeActiveSessionResult(allowCached: false) {
+        case .session(let session):
+            preSession = session
+        case .conflict:
+            return .identityConflict
+        case .unavailable:
+            return .unavailable
+        }
+        guard lhs == preSession.email.lowercased() else {
+            return .identityConflict
         }
         let normalizedExpectedProject = Self.normalizedProjectId(expectedProjectId)?.lowercased()
         if let expectedProj = normalizedExpectedProject,
            let preProj = preSession.projectId?.lowercased(),
            preProj != expectedProj {
-            return nil
+            return .identityConflict
         }
         guard let summary = await callRPC(
             preSession.baseURL,
             "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
             preSession.csrfToken,
             ["request": [String: Any](), "forceRefresh": false]
-        ) else { return nil }
+        ) else { return .unavailable }
 
         let payload = (summary["response"] as? [String: Any]) ?? summary
         let embeddedEmails: [String?] = [
@@ -215,7 +273,7 @@ struct AntigravityLocalQuotaReader: Sendable {
             if let embedded = rawEmbedded?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !embedded.isEmpty {
                 if embedded != lhs {
-                    return nil
+                    return .identityConflict
                 }
                 normalizedResponseEmails.append(embedded)
             }
@@ -228,7 +286,15 @@ struct AntigravityLocalQuotaReader: Sendable {
             payload["userStatus"] as? [String: Any]
         ])
         if Set(responseEmbeddedProjects.map { $0.lowercased() }).count > 1 {
-            return nil
+            return .identityConflict
+        }
+        if let responseProject = responseEmbeddedProjects.first?.lowercased() {
+            if let normalizedExpectedProject, responseProject != normalizedExpectedProject {
+                return .identityConflict
+            }
+            if let preProj = preSession.projectId?.lowercased(), responseProject != preProj {
+                return .identityConflict
+            }
         }
         let needsProjectProof = (normalizedExpectedProject != nil || requireProjectMatch || preSession.projectId != nil)
             && responseEmbeddedProjects.isEmpty
@@ -236,16 +302,21 @@ struct AntigravityLocalQuotaReader: Sendable {
         let verifiedSession: ActiveSession
         if !responseHasMatchingEmail || needsProjectProof {
             // Revalidate the live IDE session after acquiring an identity-less summary so an A->B switch cannot slip through.
-            guard let postSession = await probeSessionStatus(baseURL: preSession.baseURL, csrfToken: preSession.csrfToken) else {
-                sessionCache?.set(nil, now: Date())
-                return nil
+            switch await probeSessionStatusResult(baseURL: preSession.baseURL, csrfToken: preSession.csrfToken) {
+            case .session(let postSession):
+                sessionCache?.set(.session(postSession), now: Date())
+                guard postSession.email.lowercased() == lhs,
+                      postSession.projectId?.lowercased() == preSession.projectId?.lowercased() else {
+                    return .identityConflict
+                }
+                verifiedSession = postSession
+            case .conflict(let conflicted):
+                sessionCache?.set(.conflict(conflicted), now: Date())
+                return .identityConflict
+            case .unavailable:
+                sessionCache?.set(.unavailable, now: Date())
+                return .unavailable
             }
-            sessionCache?.set(postSession, now: Date())
-            guard postSession.email.lowercased() == lhs,
-                  postSession.projectId?.lowercased() == preSession.projectId?.lowercased() else {
-                return nil
-            }
-            verifiedSession = postSession
         } else {
             verifiedSession = preSession
         }
@@ -258,30 +329,31 @@ struct AntigravityLocalQuotaReader: Sendable {
             payload["userStatus"] as? [String: Any]
         ])
         if Set(embeddedProjects.map { $0.lowercased() }).count > 1 {
-            return nil
+            return .identityConflict
         }
         let observedProjectId = embeddedProjects.first
-        if let normalizedExpectedProject {
-            if let observedLower = observedProjectId?.lowercased(),
-               observedLower != normalizedExpectedProject {
-                return nil
-            }
-            if requireProjectMatch && observedProjectId == nil {
-                return nil
-            }
-        } else if requireProjectMatch {
-            return nil
+        if let normalizedExpectedProject,
+           let observedLower = observedProjectId?.lowercased(),
+           observedLower != normalizedExpectedProject {
+            return .identityConflict
         }
         guard let models = AntigravityProvider.parseQuotaSummaryPayload(payload), !models.isEmpty else {
-            return nil
+            return .unavailable
         }
-        return LocalQuotaResult(
+        if let normalizedExpectedProject {
+            if requireProjectMatch && observedProjectId == nil {
+                return .identityConflict
+            }
+        } else if requireProjectMatch {
+            return .unavailable
+        }
+        return .matched(LocalQuotaResult(
             email: verifiedSession.email,
             tierId: verifiedSession.tierId,
             tierName: verifiedSession.tierName,
             projectId: observedProjectId,
             models: models
-        )
+        ))
     }
 
     static func normalizedProjectId(_ raw: String?) -> String? {

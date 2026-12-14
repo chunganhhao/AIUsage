@@ -249,8 +249,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var eventMonitor: Any?
     private var statusBarHostingView: NSHostingView<StatusBarItemView>?
     private var settingsCancellable: AnyCancellable?
+    private var modelAutoSyncVisibilityCancellable: AnyCancellable?
+
+    private var windowCloseObserver: Any?
+
+    private static func hasPersistedCLIProxyAutoStartEnabled() -> Bool {
+        guard let paths = try? CLIProxyPaths(),
+              FileManager.default.fileExists(atPath: paths.stateURL.path) else {
+            return false
+        }
+        return CLIProxyConfigStore(paths: paths).loadSettings().autoStart
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        URLCache.shared = URLCache(memoryCapacity: 2 * 1024 * 1024, diskCapacity: 0, diskPath: nil)
+
         do {
             let report = try CodexConfigManager.shared.migrateLegacySessionsIfNeeded()
             if report.migratedFiles > 0 || report.migratedDatabaseRows > 0 {
@@ -272,10 +285,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             _ = OpenCodeNodeStore.shared
         }
 
-        // CPA 是独立 sidecar：仅在用户开启自动启动且已安装时恢复。运行时会记录受管 PID，
-        // 下次启动只清理路径与参数都严格匹配的孤儿，不会终止未知进程。
-        Task { @MainActor in
-            await CLIProxyGatewayManager.shared.runtime.startIfConfigured()
+        let hiddenSections = AppSettings.shared.hiddenSidebarSections
+        if SidebarNavigation.isVisible(.subscriptionGateway, hidden: hiddenSections)
+            || Self.hasPersistedCLIProxyAutoStartEnabled() {
+            Task { @MainActor in
+                await CLIProxyGatewayManager.shared.runtime.startIfConfigured()
+            }
+        }
+
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            MainActor.assumeIsolated {
+                guard let window = notification.object as? NSWindow,
+                      !(window is NSPanel),
+                      window.canBecomeMain else {
+                    return
+                }
+                AppState.shared.clearTransientCachesOnBackground()
+            }
         }
 
         if UserDefaults.standard.bool(forKey: DefaultsKey.hideDockIcon) {
@@ -289,8 +319,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             hideMainWindowForSilentLaunch()
         }
 
-        // 后台自动同步各节点的上游模型与 models.dev 公开价格（到期才跑，默认每 6 小时）。
-        ModelAutoSyncCoordinator.shared.start()
+        // 后台自动同步各节点的上游模型与 models.dev 公开价格（仅在代理分区可见时启动，并随侧边栏设置实时启停）。
+        ModelAutoSyncCoordinator.shared.reconcileAutoSyncVisibility(hidden: hiddenSections)
+        modelAutoSyncVisibilityCancellable = AppSettings.shared.$hiddenSidebarSections
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { hidden in
+                ModelAutoSyncCoordinator.shared.reconcileAutoSyncVisibility(hidden: hidden)
+            }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             if AppSettings.shared.autoRefreshInterval != 0 {
@@ -370,6 +407,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let hostingView = NSHostingView(
                 rootView: StatusBarItemView(
                     appState: AppState.shared,
+                    activationManager: ProviderActivationManager.shared,
                     refreshCoordinator: ProviderRefreshCoordinator.shared,
                     settings: AppSettings.shared
                 )
@@ -388,11 +426,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
             updateStatusBarSize()
-            settingsCancellable = AppSettings.shared.objectWillChange
-                .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
-                .sink { [weak self] _ in
-                    self?.updateStatusBarSize()
-                }
+            settingsCancellable = Publishers.MergeMany(
+                AppSettings.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+                ProviderActivationManager.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+                ProviderRefreshCoordinator.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+                AppState.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()
+            )
+            .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.updateStatusBarSize()
+            }
         }
 
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -401,9 +444,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateStatusBarSize() {
-        guard let hostingView = statusBarHostingView else { return }
-        let fittingSize = hostingView.fittingSize
-        statusItem?.length = max(fittingSize.width + 8, 28)
+        guard let hostingView = statusBarHostingView, let statusItem else { return }
+        let target = max(hostingView.fittingSize.width + 8, 28)
+        if abs(statusItem.length - target) >= 1 {
+            statusItem.length = target
+        }
     }
 
     @objc func togglePopover(_ sender: NSStatusBarButton) {
@@ -451,17 +496,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         ProviderRefreshCoordinator.shared.setPopoverVisible(false)
         MenuBarActivationFeedback.unbindAll()
+        popover?.contentViewController = nil
+        popover = nil
     }
 
     private func showContextMenu(from sender: NSStatusBarButton) {
+        let costTrackingVisible = SidebarNavigation.isVisible(.costTracking, hidden: AppSettings.shared.hiddenSidebarSections)
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: L("Show Main Window", "显示主窗口"), action: #selector(showMainWindow), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: L("Open Dashboard", "打开仪表盘"), action: #selector(openDashboard), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: L("Open Cost Tracking", "打开费用追踪"), action: #selector(openCostTracking), keyEquivalent: ""))
+        if costTrackingVisible {
+            menu.addItem(NSMenuItem(title: L("Open Cost Tracking", "打开费用追踪"), action: #selector(openCostTracking), keyEquivalent: ""))
+        }
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: L("Refresh All", "全部刷新"), action: #selector(refreshAll), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: L("Refresh Token Stats", "刷新 Token 统计"), action: #selector(refreshClaudeCode), keyEquivalent: ""))
+        if costTrackingVisible {
+            menu.addItem(NSMenuItem(title: L("Refresh Token Stats", "刷新 Token 统计"), action: #selector(refreshClaudeCode), keyEquivalent: ""))
+        }
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: L("Settings...", "设置..."), action: #selector(openSettings), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
@@ -483,6 +535,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc func openCostTracking() {
+        guard SidebarNavigation.isVisible(.costTracking, hidden: AppSettings.shared.hiddenSidebarSections) else {
+            return
+        }
         revealMainWindow(section: .costTracking)
     }
 

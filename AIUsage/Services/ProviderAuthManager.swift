@@ -229,6 +229,7 @@ enum ProviderAuthManager {
     ) async -> Bool {
         let resolvedWorkspaceId: String?
         if candidate.providerId == "antigravity",
+           !candidate.requiresLiveSessionVerification,
            normalizedAntigravityWorkspaceId(candidate.workspaceId) == nil {
             resolvedWorkspaceId = await resolvedAntigravityWorkspaceId(for: candidate)
         } else {
@@ -259,11 +260,23 @@ enum ProviderAuthManager {
                 let effectiveSourcePath: String
                 if let explicitSourcePath = candidate.sourcePath?.nilIfBlank {
                     effectiveSourcePath = explicitSourcePath
-                } else if let staged = try stageDeferredAuthFileIfNeeded(for: candidate) {
-                    temporaryStageDir = staged.directoryURL
-                    effectiveSourcePath = staged.fileURL.path
                 } else {
-                    effectiveSourcePath = candidate.credentialValue
+                    let staged: (directoryURL: URL, fileURL: URL)?
+                    do {
+                        staged = try await stageDeferredAuthFileIfNeeded(for: candidate)
+                    } catch let error as ProviderError
+                        where !allowLocalMetadataFallback
+                        && !candidate.requiresLiveSessionVerification
+                        && error.code == "candidate_changed"
+                        && error.metadata["reason"] == "live_workspace_mismatch" {
+                        throw ProviderError("local_only_unavailable", error.message, metadata: error.metadata)
+                    }
+                    if let staged {
+                        temporaryStageDir = staged.directoryURL
+                        effectiveSourcePath = staged.fileURL.path
+                    } else {
+                        effectiveSourcePath = candidate.credentialValue
+                    }
                 }
                 copiedPath = try copyImportedAuthFile(
                     providerId: candidate.providerId,
@@ -302,11 +315,32 @@ enum ProviderAuthManager {
                 metadata: metadata
             )
 
-            let usage = try await validate(
-                credential: credential,
-                localOnly: localOnly,
-                allowLocalMetadataFallback: allowLocalMetadataFallback
-            )
+            let usage: ProviderUsage
+            if candidate.providerId == "antigravity", candidate.requiresLiveSessionVerification {
+                do {
+                    usage = try await validate(
+                        credential: credential,
+                        localOnly: localOnly,
+                        allowLocalMetadataFallback: false
+                    )
+                } catch let error as ProviderError where error.code == "local_only_unavailable" {
+                    throw ProviderError(
+                        "candidate_changed",
+                        "The active Antigravity IDE session changed or could not be verified during import. Refresh and select the session again."
+                    )
+                }
+            } else {
+                var validationCredential = credential
+                if candidate.sourcePath?.nilIfBlank != nil,
+                   (validationCredential.metadata["sourceIdentifier"] ?? "").hasPrefix("antigravity-ide:") {
+                    validationCredential.metadata["sourceIdentifier"] = "file:\(candidate.sourcePath ?? "")"
+                }
+                usage = try await validate(
+                    credential: validationCredential,
+                    localOnly: localOnly,
+                    allowLocalMetadataFallback: allowLocalMetadataFallback
+                )
+            }
             if candidate.providerId == "antigravity", candidate.capturesWorkspaceIdentity {
                 let expectedWorkspace = normalizedAntigravityWorkspaceId(candidate.workspaceId)
                 let usageWorkspace = normalizedAntigravityWorkspaceId(usage.extra["projectId"]?.value as? String)
@@ -319,7 +353,7 @@ enum ProviderAuthManager {
                     }
                 } else if let usageWorkspace {
                     let isLocalMetadataFallback = (usage.extra["snapshotState"]?.value as? String) == "pending"
-                    guard !isLocalMetadataFallback else {
+                    guard !candidate.requiresLiveSessionVerification, !isLocalMetadataFallback else {
                         throw ProviderError(
                             "candidate_changed",
                             "The active Antigravity workspace changed or could not be verified during import. Refresh and select the workspace again."
@@ -422,6 +456,14 @@ enum ProviderAuthManager {
                     requireProjectMatch: requiresConcreteProject
                 )
             } catch let error as ProviderError where allowLocalMetadataFallback && error.code == "local_only_unavailable" {
+                let isIDESessionCredential = (credential.metadata["sourceIdentifier"] ?? "")
+                    .hasPrefix("antigravity-ide:")
+                if isIDESessionCredential, error.metadata["reason"] == "identity_conflict" {
+                    throw ProviderError(
+                        "candidate_changed",
+                        "The active Antigravity IDE session or workspace changed before import. Refresh and select the session again."
+                    )
+                }
                 return try validateLocalAuthFileMetadata(credential: credential)
             }
         }
@@ -564,7 +606,7 @@ enum ProviderAuthManager {
 
     private static func stageDeferredAuthFileIfNeeded(
         for candidate: ProviderAuthCandidate
-    ) throws -> (directoryURL: URL, fileURL: URL)? {
+    ) async throws -> (directoryURL: URL, fileURL: URL)? {
         guard candidate.providerId == "antigravity",
               candidate.sourceIdentifier.hasPrefix("antigravity-ide:"),
               candidate.sourcePath?.nilIfBlank == nil else {
@@ -577,8 +619,30 @@ enum ProviderAuthManager {
             )
         }
         let expectedWorkspace = normalizedAntigravityWorkspaceId(candidate.workspaceId)
+        let liveSession: AntigravityProvider.LocalActiveSessionInfo?
+        if let antigravity = ProviderRegistry.provider(for: "antigravity") as? AntigravityProvider {
+            switch await antigravity.probeLocalActiveSessionResult(
+                allowCached: false,
+                resolveSummaryProject: candidate.requiresLiveSessionVerification
+            ) {
+            case .session(let session):
+                liveSession = session
+            case .conflict:
+                throw ProviderError(
+                    "candidate_changed",
+                    "The active Antigravity IDE session or workspace changed before import. Refresh and select the session again."
+                )
+            case .unavailable:
+                liveSession = nil
+            }
+        } else {
+            liveSession = nil
+        }
         return try stageAntigravityIDECandidate(
             expectedSourceIdentifier: candidate.sourceIdentifier,
+            liveSessionOverride: liveSession,
+            requiresLiveSessionVerification: candidate.requiresLiveSessionVerification,
+            expectedStorageUserScope: candidate.storageUserScope,
             expectedWorkspaceId: expectedWorkspace
         )
     }

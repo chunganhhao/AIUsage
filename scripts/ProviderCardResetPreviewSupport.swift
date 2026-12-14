@@ -23,6 +23,7 @@ final class AppSettings: ObservableObject {
         get { [] }
         set {}
     }
+    var hiddenSidebarSections: Set<String> = []
     var quotaIndicatorStyle: IndicatorStyle { .bar }
     var quotaIndicatorMetric: IndicatorMetric { .remaining }
     static let cnyPerUSD = 7.0

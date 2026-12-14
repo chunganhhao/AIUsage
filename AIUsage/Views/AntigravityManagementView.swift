@@ -127,7 +127,11 @@ struct AntigravityManagementView: View {
             await MainActor.run {
                 guard !Task.isCancelled else { return }
                 envSummary = summary
-                activation.applyDetectedAntigravityEmail(summary.activeAccountEmail)
+                activation.applyDetectedAntigravityEmail(
+                    summary.activeAccountEmail,
+                    projectId: summary.activeProjectId,
+                    workspaceVerified: summary.activeWorkspaceVerified
+                )
             }
         }
     }
@@ -414,7 +418,7 @@ struct AntigravityManagementView: View {
     }
 
     private var activeMinQuotaLabel: String {
-        let target = activeEntry ?? antigravityEntries.first
+        let target = activeEntry
         guard let windows = target?.liveProvider?.windows, !windows.isEmpty else {
             if let pct = target?.liveProvider?.remainingPercent {
                 return "\(Int(pct.rounded()))%"

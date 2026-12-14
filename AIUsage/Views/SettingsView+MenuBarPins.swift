@@ -22,10 +22,75 @@ extension SettingsView {
         settings.pruneMenuBarPinnedIds(validQuotaIds: quotaIds, validCostIds: costIds)
     }
 
+    var menuBarAutoFollowPicker: some View {
+        settingsBlock(
+            title: L("Auto-follow active account", "自动跟随当前使用账号", "Tự động ghim tài khoản đang dùng"),
+            subtitle: L(
+                "Automatically pin whichever account is currently active in the app so the menu bar stays in sync.",
+                "自动固定应用内当前正在使用的账号，切换账号后菜单栏同步更新。",
+                "Tự động ghim tài khoản đang hoạt động trong ứng dụng lên thanh menu."
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach([
+                    (id: "antigravity", title: "Antigravity", detail: L("Tracks active Antigravity IDE session", "跟随当前 Antigravity IDE 登录账号", "Theo dõi phiên Antigravity IDE đang dùng")),
+                    (id: "codex", title: "Codex", detail: L("Tracks active Codex CLI / Desktop session", "跟随当前 Codex CLI / 桌面端账号", "Theo dõi tài khoản Codex đang dùng"))
+                ], id: \.id) { provider in
+                    let isOn = settings.menuBarAutoFollowActiveProviders.contains(provider.id)
+                    Button {
+                        var next = settings.menuBarAutoFollowActiveProviders
+                        if isOn { next.remove(provider.id) } else { next.insert(provider.id) }
+                        settings.menuBarAutoFollowActiveProviders = next
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(isOn ? AppStatusColor.active(colorScheme) : Color.secondary)
+                                .font(.system(size: 14))
+                            ProviderIconView(provider.id, size: 14)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(provider.title)
+                                    .font(.caption.weight(.medium))
+                                Text(provider.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    var menuBarQuotaFormatPicker: some View {
+        settingsBlock(
+            title: L("Menu bar quota style", "菜单栏额度格式", "Kiểu hiển thị thanh menu"),
+            subtitle: L(
+                "Show both 5h and Weekly windows side by side (e.g. G 46%·32% / C 100%·59%) or only the lowest remaining %.",
+                "同时显示 5 小时与每周额度（如 G 46%·32% / C 100%·59%），或仅显示最低剩余百分比。",
+                "Hiển thị cả 5h & Tuần (vd G 46%·32% / C 100%·59%) hoặc chỉ phần trăm thấp nhất."
+            )
+        ) {
+            CapsuleSegmentedPicker(
+                options: [
+                    CapsuleSegmentOption(MenuBarQuotaFormat.windowSplit, title: L("5h · Weekly", "5小时 · 周限", "5h · Tuần")),
+                    CapsuleSegmentOption(MenuBarQuotaFormat.lowestPercent, title: L("Lowest %", "最低 %", "Thấp nhất %"))
+                ],
+                selection: $settings.menuBarQuotaFormat
+            )
+        }
+    }
+
     var menuBarQuotaAccountsPicker: some View {
         settingsBlock(
             title: L("Quota accounts", "配额账号"),
-            subtitle: L("Select quota-based accounts to show in the menu bar. Empty = icon only. You can also right-click accounts in the popover to pin.", "选择显示在菜单栏的配额账号。不选则仅显示图标。也可在弹窗中右键账号进行固定。")
+            subtitle: L(
+                "Select extra quota accounts to pin in the menu bar. Leaving this empty keeps auto-followed active accounts visible (or shows icon only when auto-follow is off). Right-click accounts in the popover to pin.",
+                "选择额外固定在菜单栏的配额账号。留空时仍会显示已启用的自动跟随账号（仅当自动跟随也关闭时才只显示图标）。也可在弹窗中右键账号固定。",
+                "Chọn thêm tài khoản hạn mức để ghim trên thanh menu. Để trống vẫn hiển thị tài khoản đang tự động ghim (chỉ hiện biểu tượng khi tắt tự động ghim). Cũng có thể chuột phải trong popover để ghim."
+            )
         ) {
             let hidden = settings.hiddenSidebarSections
             let groups = appState.providerAccountGroups.filter {
@@ -207,39 +272,19 @@ extension SettingsView {
     }
 
     var totalPinnedCount: Int {
-        validPinnedQuotaIds.count + validPinnedCostIds.count
-    }
-
-    private var validPinnedQuotaIds: Set<String> {
-        let hidden = settings.hiddenSidebarSections
-        let allEntryIds = Set(
-            appState.providerAccountGroups.flatMap { group -> [String] in
-                guard !AgentVisibility.isProviderHidden(group.providerId, hidden: hidden) else { return [] }
-                return group.accounts.compactMap { entry in
-                    AgentVisibility.isQuotaAccount(
-                        providerId: group.providerId,
-                        category: entry.liveProvider?.category
-                    ) ? entry.id : nil
-                }
-            }
-        )
-        return settings.menuBarPinnedQuotaAccountIds.intersection(allEntryIds)
-    }
-
-    private var validPinnedCostIds: Set<String> {
-        let hidden = settings.hiddenSidebarSections
-        let allEntryIds = Set(
-            appState.providerAccountGroups.flatMap { group -> [String] in
-                guard !AgentVisibility.isProviderHidden(group.providerId, hidden: hidden) else { return [] }
-                return group.accounts.compactMap { entry in
-                    AgentVisibility.isCostAccount(
-                        providerId: group.providerId,
-                        category: entry.liveProvider?.category
-                    ) ? entry.id : nil
-                }
-            }
-        )
-        return settings.menuBarPinnedCostSourceIds.intersection(allEntryIds)
+        Set(
+            StatusBarItemView.displayedItemIDs(
+                groups: appState.providerAccountGroups,
+                hiddenSections: settings.hiddenSidebarSections,
+                metricType: settings.menuBarMetricType,
+                quotaFormat: settings.menuBarQuotaFormat,
+                autoFollowProviders: settings.menuBarAutoFollowActiveProviders,
+                pinnedQuotaIds: settings.menuBarPinnedQuotaAccountIds,
+                pinnedCostIds: settings.menuBarPinnedCostSourceIds,
+                costSourceConfig: { settings.costSourceConfig(for: $0) },
+                isActive: { appState.isActiveAccount($0) }
+            )
+        ).count
     }
 
     private func pinnedAccountList(

@@ -14,7 +14,9 @@ extension MenuBarView {
 
     @ViewBuilder
     var costTrackingSection: some View {
-        let rows = costSourceRows
+        let rows = AppSettings.shared.hiddenSidebarSections.contains(AppSection.costTracking.rawValue)
+            ? []
+            : costSourceRows
         if !rows.isEmpty {
             let expanded = AppSettings.shared.menuBarCostExpanded
             Divider()

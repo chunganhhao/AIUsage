@@ -62,6 +62,8 @@ struct ProviderAuthCandidate: Identifiable, Hashable {
     var plan: String? = nil
     var workspaceId: String? = nil
     var capturesWorkspaceIdentity: Bool = false
+    var requiresLiveSessionVerification: Bool = false
+    var storageUserScope: String? = nil
 }
 
 struct ProviderMonitoredSessionIndex {

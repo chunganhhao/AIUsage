@@ -198,6 +198,7 @@ class ProxyViewModel: ObservableObject {
     /// Prevents a stale throttle event from triggering a redundant `objectWillChange` after
     /// a synchronous flush already refreshed the UI.
     private var logsDirty = false
+    private(set) var hasLoadedStatisticsAndLogs = false
     var isRestoringCodexProxyRoute = false
     /// Throttle window for coalescing log-driven UI refreshes. Individual log writes still hit
     /// storage immediately; only the SwiftUI invalidation is batched.
@@ -243,10 +244,16 @@ class ProxyViewModel: ObservableObject {
             }
         loadConfigurations()
         restoreConnectivityResults()
-        loadStatistics()
-        loadLogs()
         restoreActivatedNode()
         observeCodexAccountActivation()
+    }
+
+    /// Defers loading 30-day proxy log shards and statistics until a proxy view or stats query needs them.
+    func ensureLogsLoadedIfNeeded(notify: Bool = true) {
+        guard !hasLoadedStatisticsAndLogs else { return }
+        hasLoadedStatisticsAndLogs = true
+        loadStatistics(notify: notify)
+        loadLogs(notify: notify)
     }
 
     /// 互斥：监听 Codex 订阅账号激活通知。账号写 ~/.codex/auth.json 前，先停用正在运行的
@@ -521,6 +528,7 @@ class ProxyViewModel: ObservableObject {
     }
 
     func addConfiguration(_ config: ProxyConfiguration) {
+        ensureLogsLoadedIfNeeded(notify: false)
         let profile = NodeProfile.fromLegacyConfiguration(config)
         profileStore.save(profile)
         configurations.insert(config, at: 0)
@@ -534,6 +542,7 @@ class ProxyViewModel: ObservableObject {
     }
 
     func addProfile(_ profile: NodeProfile) {
+        ensureLogsLoadedIfNeeded(notify: false)
         profileStore.save(profile)
         let config = profile.metadata.proxy.toProxyConfiguration(metadata: profile.metadata)
         configurations.insert(config, at: 0)
@@ -678,6 +687,7 @@ class ProxyViewModel: ObservableObject {
             return
         }
 
+        ensureLogsLoadedIfNeeded(notify: false)
         if let logs = recentLogs[id], !logs.isEmpty {
             let dayKeys = Set(logs.map { shardDayKey($0.timestamp) })
             retainUsageBeforeRemovingLogs([id: logs])

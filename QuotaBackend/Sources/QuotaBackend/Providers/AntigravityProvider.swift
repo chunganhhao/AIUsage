@@ -42,8 +42,130 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
         return normalizedHome == normalizedReal ? .live : nil
     }
 
+    public struct LocalActiveSessionInfo: Equatable, Sendable {
+        public let email: String
+        public let tierId: String?
+        public let tierName: String?
+        public let projectId: String?
+        public let isWorkspaceVerified: Bool
+
+        public init(
+            email: String,
+            tierId: String? = nil,
+            tierName: String? = nil,
+            projectId: String? = nil,
+            isWorkspaceVerified: Bool = true
+        ) {
+            self.email = email
+            self.tierId = tierId
+            self.tierName = tierName
+            self.projectId = projectId
+            self.isWorkspaceVerified = isWorkspaceVerified
+        }
+    }
+
+    public enum LocalActiveSessionProbeResult: Equatable, Sendable {
+        case session(LocalActiveSessionInfo)
+        case unavailable
+        case conflict(LocalActiveSessionInfo?)
+    }
+
     public static func normalizedProjectId(_ raw: String?) -> String? {
         AntigravityLocalQuotaReader.normalizedProjectId(raw)
+    }
+
+    /// Probes the running local Antigravity IDE language_server over loopback RPC.
+    /// Respects test isolation (`effectiveLocalQuotaReader` returns `nil` outside real home unless injected).
+    /// When `resolveSummaryProject` is `true` and status omits a project, queries `RetrieveUserQuotaSummary`
+    /// once so summary-only workspaces are verified and genuine nil-project consumers remain distinct
+    /// from unavailable proofs (`isWorkspaceVerified == false`).
+    public func probeLocalActiveSession(
+        allowCached: Bool = true,
+        resolveSummaryProject: Bool = false
+    ) async -> LocalActiveSessionInfo? {
+        switch await probeLocalActiveSessionResult(
+            allowCached: allowCached,
+            resolveSummaryProject: resolveSummaryProject
+        ) {
+        case .session(let info):
+            return info
+        case .conflict(let unverifiedInfo):
+            return unverifiedInfo
+        case .unavailable:
+            return nil
+        }
+    }
+
+    public func probeLocalActiveSessionResult(
+        allowCached: Bool = true,
+        resolveSummaryProject: Bool = false
+    ) async -> LocalActiveSessionProbeResult {
+        guard let localReader = effectiveLocalQuotaReader else {
+            return .unavailable
+        }
+        let session: AntigravityLocalQuotaReader.ActiveSession
+        switch await localReader.probeActiveSessionResult(allowCached: allowCached) {
+        case .session(let active):
+            session = active
+        case .conflict(let conflicted):
+            return .conflict(LocalActiveSessionInfo(
+                email: conflicted.email,
+                tierId: conflicted.tierId,
+                tierName: conflicted.tierName,
+                projectId: nil,
+                isWorkspaceVerified: false
+            ))
+        case .unavailable:
+            return .unavailable
+        }
+        if let statusProject = AntigravityLocalQuotaReader.normalizedProjectId(session.projectId) {
+            return .session(LocalActiveSessionInfo(
+                email: session.email,
+                tierId: session.tierId,
+                tierName: session.tierName,
+                projectId: statusProject,
+                isWorkspaceVerified: true
+            ))
+        }
+        guard resolveSummaryProject else {
+            return .session(LocalActiveSessionInfo(
+                email: session.email,
+                tierId: session.tierId,
+                tierName: session.tierName,
+                projectId: nil,
+                isWorkspaceVerified: false
+            ))
+        }
+        switch await localReader.fetchMatchingQuotaResult(
+            expectedEmail: session.email,
+            expectedProjectId: nil,
+            requireProjectMatch: false
+        ) {
+        case .matched(let quota):
+            return .session(LocalActiveSessionInfo(
+                email: quota.email,
+                tierId: quota.tierId ?? session.tierId,
+                tierName: quota.tierName ?? session.tierName,
+                projectId: AntigravityLocalQuotaReader.normalizedProjectId(quota.projectId),
+                isWorkspaceVerified: true
+            ))
+        case .identityConflict:
+            return .conflict(LocalActiveSessionInfo(
+                email: session.email,
+                tierId: session.tierId,
+                tierName: session.tierName,
+                projectId: nil,
+                isWorkspaceVerified: false
+            ))
+        case .unavailable:
+            return .session(LocalActiveSessionInfo(
+                email: session.email,
+                tierId: session.tierId,
+                tierName: session.tierName,
+                projectId: nil,
+                isWorkspaceVerified: false
+            ))
+        }
     }
 
     /// Session-bound read-only loopback probe that resolves the active IDE's concrete project ID
@@ -52,22 +174,12 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
     public func resolveLocalActiveProjectId(forEmail expectedEmail: String?) async -> String? {
         guard let normalizedEmail = expectedEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !normalizedEmail.isEmpty,
-              let localReader = effectiveLocalQuotaReader,
-              let session = await localReader.probeActiveSession(allowCached: false),
+              let session = await probeLocalActiveSession(allowCached: false, resolveSummaryProject: true),
+              session.isWorkspaceVerified,
               session.email.lowercased() == normalizedEmail else {
             return nil
         }
-        if let statusProject = AntigravityLocalQuotaReader.normalizedProjectId(session.projectId) {
-            return statusProject
-        }
-        guard let quota = await localReader.fetchMatchingQuota(
-            expectedEmail: normalizedEmail,
-            expectedProjectId: nil,
-            requireProjectMatch: false
-        ) else {
-            return nil
-        }
-        return AntigravityLocalQuotaReader.normalizedProjectId(quota.projectId)
+        return AntigravityLocalQuotaReader.normalizedProjectId(session.projectId)
     }
 
     public func fetchUsage() async throws -> ProviderUsage {
@@ -151,12 +263,27 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
         _ = session
         _ = localOnly
 
-        guard let localReader = effectiveLocalQuotaReader,
-              let local = await localReader.fetchMatchingQuota(
-                expectedEmail: authFile.email,
-                expectedProjectId: expectedProjectId,
-                requireProjectMatch: requireProjectMatch
-              ) else {
+        guard let localReader = effectiveLocalQuotaReader else {
+            throw ProviderError(
+                "local_only_unavailable",
+                "Direct third-party Antigravity consumer API checks are disabled for policy compliance; showing local IDE session or last-known cached snapshot only."
+            )
+        }
+        let local: AntigravityLocalQuotaReader.LocalQuotaResult
+        switch await localReader.fetchMatchingQuotaResult(
+            expectedEmail: authFile.email,
+            expectedProjectId: expectedProjectId,
+            requireProjectMatch: requireProjectMatch
+        ) {
+        case .matched(let matched):
+            local = matched
+        case .identityConflict:
+            throw ProviderError(
+                "local_only_unavailable",
+                "Direct third-party Antigravity consumer API checks are disabled for policy compliance; showing local IDE session or last-known cached snapshot only.",
+                metadata: ["reason": "identity_conflict"]
+            )
+        case .unavailable:
             throw ProviderError(
                 "local_only_unavailable",
                 "Direct third-party Antigravity consumer API checks are disabled for policy compliance; showing local IDE session or last-known cached snapshot only."

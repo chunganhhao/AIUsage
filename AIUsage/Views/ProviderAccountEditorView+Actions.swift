@@ -26,9 +26,14 @@ extension ProviderAccountEditorView {
     /// 本机已有的登录，未连接的排在前面；已在同步的也列出来，而不是悄悄隐藏。
     func discoverSessions() async -> [DetectedSession] {
         let monitored = ProviderAuthManager.monitoredSessions(for: providerId, includeHidden: false)
+        let discovered: [ProviderAuthCandidate]
+        if providerId == "antigravity" {
+            discovered = await ProviderAuthManager.discoverAntigravityCandidatesAsync()
+        } else {
+            discovered = ProviderAuthManager.discoverCandidates(for: providerId)
+        }
         let candidates = ProviderAuthManager.deduplicated(
-            ProviderAuthManager.discoverCandidates(for: providerId)
-                + ProviderAuthManager.savedAPIKeyCandidates(for: providerId)
+            discovered + ProviderAuthManager.savedAPIKeyCandidates(for: providerId)
         )
         var sessions: [DetectedSession] = []
         sessions.reserveCapacity(candidates.count)

@@ -16,12 +16,16 @@ struct DashboardView: View {
                             inlineErrorBanner(error)
                         }
 
-                        overviewSection
+                        if isCostTrackingHidden && !isAccountsModuleHidden {
+                            activeSessionsOverviewSection
+                        } else if !isCostTrackingHidden {
+                            overviewSection
 
-                        if !costTrackingProviders.isEmpty {
-                            heatmapSection
-                        } else if isAwaitingLocalStats {
-                            skeletonHeatmap
+                            if !costTrackingProviders.isEmpty {
+                                heatmapSection
+                            } else if isAwaitingLocalStats {
+                                skeletonHeatmap
+                            }
                         }
 
                         if !isAccountsModuleHidden {
@@ -41,9 +45,146 @@ struct DashboardView: View {
         }
     }
 
+    private var isCostTrackingHidden: Bool {
+        appState.settings.hiddenSidebarSections.contains(AppSection.costTracking.rawValue)
+    }
+
     /// 订阅账号模块被隐藏（设置 → 侧边栏可见性）时，仪表盘的额度告警区随之消失。
     private var isAccountsModuleHidden: Bool {
         appState.settings.hiddenSidebarSections.contains(AppSection.providerAccounts.rawValue)
+    }
+
+    private var activeSessionEntries: [ProviderAccountEntry] {
+        officialAccountEntries.filter { entry in
+            (entry.providerId == "antigravity" || entry.providerId == "codex")
+                && entry.isConnected
+                && appState.isActiveAccount(entry)
+        }
+    }
+
+    @ViewBuilder
+    private var activeSessionsOverviewSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(L("Active Sessions", "当前活跃账号", "Phiên đang dùng"))
+                    .font(.headline)
+                Spacer(minLength: 0)
+                Button {
+                    refreshCoordinator.refreshAllProviders()
+                } label: {
+                    Label(
+                        L("Refresh", "刷新", "Làm mới"),
+                        systemImage: "arrow.clockwise"
+                    )
+                    .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(refreshCoordinator.isAnyRefreshInProgress)
+            }
+
+            if activeSessionEntries.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.crop.circle.badge.questionmark")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("No active IDE / CLI session detected", "未检测到当前使用中的 IDE / CLI 账号", "Chưa phát hiện tài khoản IDE / CLI đang dùng"))
+                            .font(.subheadline.weight(.semibold))
+                        Text(L("Open Antigravity or Codex and refresh to pin the active account automatically.", "打开 Antigravity 或 Codex 并刷新后将自动追踪当前账号。", "Mở Antigravity hoặc Codex rồi làm mới để tự động theo dõi tài khoản đang dùng."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(AppSpacing.cardPadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous).fill(AppSurface.card(colorScheme)))
+                .overlay(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous).stroke(AppStroke.card(colorScheme), lineWidth: 1))
+            } else {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 260, maximum: 520), spacing: 12)],
+                    alignment: .leading,
+                    spacing: 12
+                ) {
+                    ForEach(activeSessionEntries) { entry in
+                        activeSessionCard(entry)
+                    }
+                }
+            }
+        }
+    }
+
+    private func activeSessionCard(_ entry: ProviderAccountEntry) -> some View {
+        let windows = entry.liveProvider?.windows ?? []
+        let segments = MenuBarQuotaFormatter.segments(
+            providerId: entry.providerId,
+            windows: windows,
+            fallbackRemainingPercent: entry.liveProvider?.remainingPercent,
+            format: .windowSplit
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProviderIconView(entry.providerId, size: 22)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.providerTitle)
+                        .font(.subheadline.weight(.semibold))
+                    Text(entry.accountPrimaryLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Text(L("Active", "当前", "Đang dùng"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AppStatusColor.active(colorScheme))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(AppStatusColor.active(colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+            }
+
+            if !segments.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
+                        if idx > 0 {
+                            Divider().frame(height: 12)
+                        }
+                        HStack(spacing: 4) {
+                            if let prefix = segment.prefix {
+                                Text(prefix)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            ForEach(Array(segment.values.enumerated()), id: \.offset) { vIdx, val in
+                                if vIdx > 0 {
+                                    Text("·")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Text("\(val)%")
+                                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(AppStatusColor.quota(percent: Double(val), colorScheme: colorScheme))
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(AppSpacing.cardPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous).fill(AppSurface.card(colorScheme)))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
+                .stroke(AppStatusColor.active(colorScheme).opacity(colorScheme == .dark ? 0.38 : 0.28), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !isAccountsModuleHidden else { return }
+            appState.selectedSection = .providerAccounts
+        }
     }
 
     /// 首次加载中、本地 Token 统计还没扫到时，仅对热力图区域显示骨架（而非整页）。

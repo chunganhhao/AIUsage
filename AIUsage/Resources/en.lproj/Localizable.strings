@@ -1438,3 +1438,13 @@
 "sessions.unavailable.title" = "Preview not available";
 "sessions.updated_prefix" = "Updated ";
 "sessions.you" = "You";
+"Batch" = "Batch";
+"Sources" = "Sources";
+"Hidden" = "Hidden";
+"Past" = "Past";
+"Auto-follow active account" = "Auto-follow active account";
+"Menu bar quota style" = "Menu bar quota style";
+"5h · Weekly" = "5h · Weekly";
+"Lowest %" = "Lowest %";
+"Active Sessions" = "Active Sessions";
+"Select extra quota accounts to pin in the menu bar. Leaving this empty keeps auto-followed active accounts visible (or shows icon only when auto-follow is off). Right-click accounts in the popover to pin." = "Select extra quota accounts to pin in the menu bar. Leaving this empty keeps auto-followed active accounts visible (or shows icon only when auto-follow is off). Right-click accounts in the popover to pin.";

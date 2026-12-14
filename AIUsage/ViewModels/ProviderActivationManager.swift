@@ -73,6 +73,7 @@ final class ProviderActivationManager: ObservableObject {
 
     private var confirmingSwitchProviderId: String?
     private var antigravityDetectionTask: Task<Void, Never>?
+    private var antigravityDetectionGeneration: UInt64 = 0
     private var lastActivatedAntigravityTarget: AntigravityAccountSwitcher.RestartTargetCandidate?
     private var antigravitySwitchGeneration: UInt64 = 0
     private var lastActivatedCodexTarget: CodexRestartTargetCandidate?
@@ -104,6 +105,24 @@ final class ProviderActivationManager: ObservableObject {
         if CLIProxyCapabilityMatrix.subscriptionsEnabledInThisBuild,
            let cliProxyPaths = try? CLIProxyPaths() {
             CodexLinkedCredentialCopies.registerDirectory(cliProxyPaths.authDirectory)
+        }
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name("com.aiusage.antigravityRefreshCompleted"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.detectActiveAntigravityAccount()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name("com.aiusage.codexRefreshCompleted"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.detectActiveCodexAccount()
+            }
         }
     }
 
@@ -1777,16 +1796,38 @@ final class ProviderActivationManager: ObservableObject {
         applyDetectedActiveId(active, for: "gemini", reason: "google_accounts.json has no active account")
     }
 
-    func applyDetectedAntigravityEmail(_ rawEmail: String?) {
-        guard let email = rawEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfBlank else {
+    private func antigravitySessionIdentity(for account: StoredProviderAccount) -> AccountIdentityPolicy.AntigravitySessionIdentity? {
+        if let credId = account.credentialId,
+           let credential = AccountCredentialStore.shared.loadCredential(providerId: "antigravity", credentialId: credId),
+           let credIdentity = AccountIdentityPolicy.antigravitySessionIdentity(for: credential) {
+            return credIdentity
+        }
+        return AccountIdentityPolicy.antigravitySessionIdentity(email: account.email, projectId: account.accountId)
+    }
+
+    func applyDetectedAntigravityEmail(
+        _ rawEmail: String?,
+        projectId rawProjectId: String? = nil,
+        workspaceVerified: Bool = true
+    ) {
+        guard let detectedIdentity = AccountIdentityPolicy.antigravitySessionIdentity(
+            email: rawEmail,
+            projectId: rawProjectId
+        ) else {
             lastActivatedAntigravityTarget = nil
             applyDetectedActiveId(nil, for: "antigravity", reason: "Antigravity credential store has no active account")
             return
         }
+        let email = detectedIdentity.email
 
         if let targetEmail = lastActivatedAntigravityTarget?.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            targetEmail != email {
             lastActivatedAntigravityTarget = nil
+        }
+
+        guard workspaceVerified || detectedIdentity.projectId != nil else {
+            applyDetectedActiveId(nil, for: "antigravity", reason: "Antigravity workspace could not be verified")
+            return
         }
 
         let matches = accountStore.accountRegistry.filter {
@@ -1796,20 +1837,24 @@ final class ProviderActivationManager: ObservableObject {
                 && $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == email
         }
 
-        if let currentActive = activeProviderAccountIds["antigravity"]?.lowercased(),
-           matches.contains(where: {
-               guard let path = $0.sourceFilePath else { return false }
-               return AccountCredentialStore.normalizedAuthFilePath(path) == currentActive
-           }) {
-            return
-        }
+        let exactMatches = matches.filter { antigravitySessionIdentity(for: $0) == detectedIdentity }
+        let currentActive = activeProviderAccountIds["antigravity"]?.lowercased()
 
-        if matches.count == 1, let matchedPath = matches.first?.sourceFilePath,
+        if exactMatches.count == 1,
+           let matchedPath = exactMatches.first?.sourceFilePath,
            let normalizedPath = AccountCredentialStore.normalizedAuthFilePath(matchedPath).nilIfBlank {
-            applyDetectedActiveId(normalizedPath, for: "antigravity", reason: "matched Antigravity credential store email to stored sourceFilePath")
-        } else if matches.count > 1 {
-            // Same-email imports do not identify which credential file is active.
-            applyDetectedActiveId(nil, for: "antigravity", reason: "Antigravity email has multiple stored credentials")
+            applyDetectedActiveId(normalizedPath, for: "antigravity", reason: "matched Antigravity email and workspace")
+        } else if exactMatches.count > 1 {
+            if let currentActive,
+               exactMatches.contains(where: {
+                   guard let path = $0.sourceFilePath else { return false }
+                   return AccountCredentialStore.normalizedAuthFilePath(path) == currentActive
+               }) {
+                return
+            }
+            applyDetectedActiveId(nil, for: "antigravity", reason: "Antigravity identity has multiple matching credentials")
+        } else if !matches.isEmpty || detectedIdentity.projectId != nil {
+            applyDetectedActiveId(nil, for: "antigravity", reason: "Antigravity workspace did not match any saved credential")
         } else {
             applyDetectedActiveId(email, for: "antigravity", reason: "matched Antigravity credential store email")
         }
@@ -1817,15 +1862,33 @@ final class ProviderActivationManager: ObservableObject {
 
     func detectActiveAntigravityAccount() {
         antigravityDetectionTask?.cancel()
+        antigravityDetectionGeneration &+= 1
+        let generation = antigravityDetectionGeneration
         antigravityDetectionTask = Task { [weak self] in
-            let detected = await Task.detached(priority: .utility) {
-                AntigravityAccountSwitcher.detectActiveAccount()
-            }.value
-            guard let self, !Task.isCancelled else { return }
-            let validEmail = (detected != nil && (detected?.hasAccessToken == true || detected?.hasRefreshToken == true))
-                ? detected?.email
-                : nil
-            self.applyDetectedAntigravityEmail(validEmail)
+            let detected = await AntigravityAccountSwitcher.detectActiveAccountLive()
+            guard let self,
+                  !Task.isCancelled,
+                  self.antigravityDetectionGeneration == generation else {
+                return
+            }
+            let validEmail: String?
+            let projectId: String?
+            let workspaceVerified: Bool
+            if let account = detected?.account,
+               account.hasAccessToken || account.hasRefreshToken {
+                validEmail = account.email
+                projectId = detected?.projectId
+                workspaceVerified = detected?.isWorkspaceVerified ?? false
+            } else {
+                validEmail = nil
+                projectId = nil
+                workspaceVerified = false
+            }
+            self.applyDetectedAntigravityEmail(
+                validEmail,
+                projectId: projectId,
+                workspaceVerified: workspaceVerified
+            )
         }
     }
 
