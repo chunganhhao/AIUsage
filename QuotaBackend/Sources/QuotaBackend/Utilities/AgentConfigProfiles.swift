@@ -28,13 +28,19 @@ public struct AgentConfigProfiles {
             guard FileManager.default.fileExists(atPath: root.path) else { continue }
             for item in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
                 let link = try item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
-                let broken = link && !FileManager.default.fileExists(atPath: item.path)
-                guard broken || FileManager.default.fileExists(atPath: item.appendingPathComponent("SKILL.md").path) else { continue }
+                let location = link && !enabled ? try activeSkillLocation(item) : item
+                let broken = link && !FileManager.default.fileExists(atPath: location.path)
+                guard broken || FileManager.default.fileExists(atPath: location.appendingPathComponent("SKILL.md").path) else { continue }
                 result.append(Skill(name: item.lastPathComponent, enabled: enabled, broken: broken))
             }
         }
         guard Set(result.map(\.name)).count == result.count else { throw AgentMCPStore.Failure.invalid("A skill exists both in the active and disabled folders. Rename or remove the duplicate before applying/saving a set.") }
         return result.sorted { $0.name < $1.name }
+    }
+    private func activeSkillLocation(_ link: URL) throws -> URL {
+        let destination = try FileManager.default.destinationOfSymbolicLink(atPath: link.path)
+        if destination.hasPrefix("/") { return URL(fileURLWithPath: destination) }
+        return mcp.skillsURL.appendingPathComponent(destination)
     }
     public func saveCurrent(name: String) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -67,7 +73,9 @@ public struct AgentConfigProfiles {
         let temporary = link.deletingLastPathComponent().appendingPathComponent(".repair-" + UUID().uuidString)
         try FileManager.default.createSymbolicLink(at: temporary, withDestinationURL: target.resolvingSymlinksInPath())
         defer { try? FileManager.default.removeItem(at: temporary) }
-        guard !FileManager.default.fileExists(atPath: link.path), try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == old,
+        let location = skill.enabled ? link : try activeSkillLocation(link)
+        guard try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == old,
+              !FileManager.default.fileExists(atPath: location.path),
               rename(temporary.path, link.path) == 0 else { throw AgentMCPStore.Failure.invalid("Skill changed during repair. Rescan.") }
     }
     public func apply(_ profile: Profile) throws {
