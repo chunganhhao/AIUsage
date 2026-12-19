@@ -23,6 +23,22 @@ final class HTTPServerTests: XCTestCase {
         )
     }
 
+    func testHTTPSRejectsInvalidPortsBeforeLoadingIdentity() async {
+        let server = QuotaHTTPServer(host: "127.0.0.1", port: 4318)
+        for port in [-1, 0, 65_536] {
+            let config = HTTPSConfig(port: port, identityPath: "")
+            do {
+                let listener = try await server.startHTTPSListener(config: config, host: "127.0.0.1")
+                listener.cancel()
+                XCTFail("Expected invalidPort for HTTPS port \(port)")
+            } catch QuotaHTTPServerError.invalidPort(let rejectedPort) {
+                XCTAssertEqual(rejectedPort, port)
+            } catch {
+                XCTFail("Expected invalidPort for HTTPS port \(port), got \(error)")
+            }
+        }
+    }
+
     // MARK: - Request Parsing Tests
 
     func testParseSimpleGETRequest() {
