@@ -679,7 +679,7 @@ final class CodexConfigManager {
         return (top, tables)
     }
 
-    private func tomlLogicalLines(_ content: String) -> [String] {
+    private func tomlLogicalLines(_ content: String, groupArrays: Bool = true) -> [String] {
         var lines: [String] = []
         var pending: [String] = []
         var multilineQuote: UInt8?
@@ -704,7 +704,7 @@ final class CodexConfigManager {
                             continue
                         }
                         inlineQuote = byte
-                    } else if byte == 0x5B {
+                    } else if byte == 0x5B, groupArrays {
                         bracketDepth += 1
                     } else if byte == 0x5D, bracketDepth > 0 {
                         bracketDepth -= 1
@@ -731,7 +731,14 @@ final class CodexConfigManager {
                 lines.append(line)
             }
         }
-        if !pending.isEmpty { lines.append(pending.joined(separator: "\n")) }
+        if !pending.isEmpty {
+            let remainder = pending.joined(separator: "\n")
+            if bracketDepth > 0 {
+                lines.append(contentsOf: tomlLogicalLines(remainder, groupArrays: false))
+            } else {
+                lines.append(remainder)
+            }
+        }
         return lines
     }
 
