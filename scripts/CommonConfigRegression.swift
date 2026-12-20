@@ -281,6 +281,37 @@ final class OpenCodeConfigManager {
             try expect(fragment.topLevel == [instructions], "Codex did not keep the complete multiline fragment value")
         }
 
+        let globalNotify = """
+        notify = [
+            "global-notify",
+        ]
+        """
+        let nodeNotify = """
+        notify = [
+            "node-notify", # ] is a comment
+            'event[',
+        ]
+        """
+        let notify = manager.mergeBaseFragments(global: globalNotify, node: nodeNotify)
+        let injectedNotify = manager.injectManagedConfig(
+            into: """
+            notify = [
+                "original-notify",
+            ]
+            [features]
+            example = true
+            """,
+            baseURL: "http://127.0.0.1:9876/v1",
+            bearerToken: "",
+            model: "proxy-model",
+            baseTopLevel: notify.topLevel,
+            baseTables: notify.tables
+        )
+        try expect(notify.topLevel == [nodeNotify], "Codex truncated the multiline notify array in the node fragment")
+        try expect(injectedNotify.contains(nodeNotify), "Codex did not inject the complete node notify array")
+        try expect(!injectedNotify.contains("original-notify"), "Codex left orphaned lines from the overridden notify array")
+        try expect(injectedNotify.contains("[features]\nexample = true"), "Codex did not preserve the table after the notify array")
+
         let damagedManagedConfig = #"""
         keep_before = true
         \#(CodexConfigManager.baseBegin)

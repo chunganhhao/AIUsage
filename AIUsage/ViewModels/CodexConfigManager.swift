@@ -683,6 +683,7 @@ final class CodexConfigManager {
         var lines: [String] = []
         var pending: [String] = []
         var multilineQuote: UInt8?
+        var bracketDepth = 0
         for line in content.components(separatedBy: "\n") {
             let bytes = Array(line.utf8)
             var inlineQuote: UInt8?
@@ -703,6 +704,10 @@ final class CodexConfigManager {
                             continue
                         }
                         inlineQuote = byte
+                    } else if byte == 0x5B {
+                        bracketDepth += 1
+                    } else if byte == 0x5D, bracketDepth > 0 {
+                        bracketDepth -= 1
                     }
                 } else if byte == quote {
                     if multilineQuote == nil {
@@ -715,9 +720,10 @@ final class CodexConfigManager {
                 }
                 index += 1
             }
-            if multilineQuote != nil || !pending.isEmpty {
+            let continues = multilineQuote != nil || bracketDepth > 0
+            if continues || !pending.isEmpty {
                 pending.append(line)
-                if multilineQuote == nil {
+                if !continues {
                     lines.append(pending.joined(separator: "\n"))
                     pending.removeAll()
                 }
