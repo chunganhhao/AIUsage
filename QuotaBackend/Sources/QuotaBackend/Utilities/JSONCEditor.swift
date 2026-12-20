@@ -91,10 +91,10 @@ public enum JSONCEditor {
         var i = from
         while i < to {
             let c = chars[i]
-            if c == " " || c == "\t" || c == "\r" || c == "\n" { i += 1; continue }
+            if isWhitespace(c) { i += 1; continue }
             if c == "/", i + 1 < to, chars[i + 1] == "/" {
                 let start = i
-                while i < to && chars[i] != "\n" { i += 1 }
+                while i < to && !isLineEnding(chars[i]) { i += 1 }
                 let comment = String(chars[start..<i]).trimmingCharacters(in: .whitespaces)
                 if !comment.isEmpty { out += indent + comment + "\n" }
                 continue
@@ -104,9 +104,9 @@ public enum JSONCEditor {
                 i += 2
                 while i + 1 < to && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
                 i = min(i + 2, to)
-                let lines = String(chars[start..<i]).components(separatedBy: "\n")
+                let lines = chars[start..<i].split(omittingEmptySubsequences: false, whereSeparator: isLineEnding)
                 for (li, line) in lines.enumerated() {
-                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    let trimmed = String(line).trimmingCharacters(in: .whitespaces)
                     if trimmed.isEmpty { continue }
                     out += indent + trimmed + (li < lines.count - 1 ? "\n" : "")
                 }
@@ -135,8 +135,11 @@ public enum JSONCEditor {
             lastEnd = max(lastEnd, edit.end)
         }
         var out = chars
+        let lineEnding = chars.first(where: isLineEnding) ?? "\n"
         for edit in sorted.reversed() {
-            out.replaceSubrange(edit.start..<edit.end, with: Array(edit.replacement))
+            let replacement = lineEnding == "\n" ? edit.replacement
+                : edit.replacement.replacingOccurrences(of: "\n", with: String(lineEnding))
+            out.replaceSubrange(edit.start..<edit.end, with: replacement)
         }
         return String(out)
     }
@@ -354,13 +357,13 @@ public enum JSONCEditor {
     private static func detectIndentUnit(_ chars: [Character]) -> String {
         var index = 0
         while index < chars.count {
-            if chars[index] == "\n" {
+            if isLineEnding(chars[index]) {
                 var cursor = index + 1
                 var whitespace = ""
                 while cursor < chars.count, chars[cursor] == " " || chars[cursor] == "\t" {
                     whitespace.append(chars[cursor]); cursor += 1
                 }
-                if !whitespace.isEmpty, cursor < chars.count, chars[cursor] != "\n", chars[cursor] != "\r" {
+                if !whitespace.isEmpty, cursor < chars.count, !isLineEnding(chars[cursor]) {
                     return whitespace
                 }
             }
@@ -370,7 +373,11 @@ public enum JSONCEditor {
     }
 
     private static func isWhitespace(_ c: Character) -> Bool {
-        c == " " || c == "\t" || c == "\n" || c == "\r"
+        c == " " || c == "\t" || isLineEnding(c)
+    }
+
+    private static func isLineEnding(_ c: Character) -> Bool {
+        c == "\n" || c == "\r\n" || c == "\r"
     }
 
     // MARK: - Parse Tree
@@ -425,11 +432,11 @@ public enum JSONCEditor {
         mutating func skipTrivia() {
             while i < chars.count {
                 let c = chars[i]
-                if c == " " || c == "\t" || c == "\n" || c == "\r" { i += 1; continue }
+                if isWhitespace(c) { i += 1; continue }
                 if c == "/", i + 1 < chars.count {
                     if chars[i + 1] == "/" {
                         i += 2
-                        while i < chars.count, chars[i] != "\n" { i += 1 }
+                        while i < chars.count, !isLineEnding(chars[i]) { i += 1 }
                         continue
                     }
                     if chars[i + 1] == "*" {
@@ -549,6 +556,7 @@ public enum JSONCEditor {
                     i += 1
                     return out
                 } else {
+                    guard !isLineEnding(c) else { throw ParseError() }
                     out.append(c)
                     i += 1
                 }
