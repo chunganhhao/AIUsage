@@ -75,9 +75,13 @@ public final class SessionSearchIndex: @unchecked Sendable {
         let pending = sessions.filter { $0.activity != .working && indexed[$0.id] != Self.version(of: $0) }
         for (offset, session) in pending.enumerated() {
             if isCancelled() { break }
-            let rows = session.hasTranscript
-                ? ((try? catalog.transcript(for: session, limit: .max, cached: false)).map(Self.rows) ?? [])
-                : []
+            let rows: [(position: Int, kind: SessionExcerpt.Kind, text: String)]
+            if session.hasTranscript {
+                guard let transcript = try? catalog.transcript(for: session, limit: .max, cached: false) else { continue }
+                rows = Self.rows(transcript)
+            } else {
+                rows = []
+            }
             guard locked({ replace(session, rows: rows) }) == true else { break }
             changed = true
             progress?(SessionIndexProgress(done: offset + 1, total: pending.count))
