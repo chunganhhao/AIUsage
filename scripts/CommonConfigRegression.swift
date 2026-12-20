@@ -281,6 +281,53 @@ final class OpenCodeConfigManager {
             try expect(fragment.topLevel == [instructions], "Codex did not keep the complete multiline fragment value")
         }
 
+        let globalNotify = """
+        notify = [
+            "global-notify",
+        ]
+        """
+        let nodeNotify = """
+        notify = [
+            "node-notify", # ] is a comment
+            'event[',
+        ]
+        """
+        let notify = manager.mergeBaseFragments(global: globalNotify, node: nodeNotify)
+        let injectedNotify = manager.injectManagedConfig(
+            into: """
+            notify = [
+                "original-notify",
+            ]
+            [features]
+            example = true
+            """,
+            baseURL: "http://127.0.0.1:9876/v1",
+            bearerToken: "",
+            model: "proxy-model",
+            baseTopLevel: notify.topLevel,
+            baseTables: notify.tables
+        )
+        try expect(notify.topLevel == [nodeNotify], "Codex truncated the multiline notify array in the node fragment")
+        try expect(injectedNotify.contains(nodeNotify), "Codex did not inject the complete node notify array")
+        try expect(!injectedNotify.contains("original-notify"), "Codex left orphaned lines from the overridden notify array")
+        try expect(injectedNotify.contains("[features]\nexample = true"), "Codex did not preserve the table after the notify array")
+
+        let incompleteNotify = manager.mergeBaseFragments(
+            global: "notify = [\nsandbox_mode = \"workspace-write\"\n[features]\nexample = true",
+            node: "notify = []"
+        )
+        try expect(incompleteNotify.topLevel == ["notify = []", "sandbox_mode = \"workspace-write\""],
+                   "Codex dropped settings after an unclosed notify array that the node overrides")
+        try expect(incompleteNotify.tables == ["[features]\nexample = true"], "Codex dropped a table after an unclosed notify array")
+
+        let unclosedString = #"""
+        developer_instructions = """
+        not_a_key = true
+        """#
+        let incompleteWithString = manager.mergeBaseFragments(global: "notify = [\n" + unclosedString, node: "notify = []")
+        try expect(incompleteWithString.topLevel == ["notify = []", unclosedString],
+                   "Codex did not preserve multiline string grouping when recovering from an unclosed array")
+
         let damagedManagedConfig = #"""
         keep_before = true
         \#(CodexConfigManager.baseBegin)
