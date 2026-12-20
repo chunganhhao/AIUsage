@@ -39,6 +39,25 @@ final class HTTPServerTests: XCTestCase {
         }
     }
 
+    func testInvalidHTTPPortReportsStartupFailureWithDefaultHTTPSPort() throws {
+        guard let helper = ProcessInfo.processInfo.environment["AIUSAGE_TEST_CLAUDE_HELPER"] else {
+            throw XCTSkip("Set AIUSAGE_TEST_CLAUDE_HELPER to test the executable.")
+        }
+        let process = Process()
+        let stderr = Pipe()
+        process.executableURL = URL(fileURLWithPath: helper)
+        process.arguments = ["--port", String(Int.max)]
+        process.environment = ["ENABLE_HTTPS": "1", "TLS_IDENTITY_PATH": "/nonexistent/identity.p12"]
+        process.standardError = stderr
+        try process.run()
+        let diagnostic = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+
+        XCTAssertEqual(process.terminationReason, .exit)
+        XCTAssertEqual(process.terminationStatus, 1)
+        XCTAssertEqual(diagnostic, "AIUSAGE_STARTUP_ERROR category=startup_failure message=Invalid server port \(Int.max). Use a value from 1 through 65535.\n")
+    }
+
     // MARK: - Request Parsing Tests
 
     func testParseSimpleGETRequest() {
