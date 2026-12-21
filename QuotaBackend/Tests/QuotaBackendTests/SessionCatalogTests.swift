@@ -464,6 +464,25 @@ final class SessionCatalogTests: XCTestCase {
         XCTAssertEqual(SessionMarkdownExporter.code("a`b"), "`` a`b ``")
     }
 
+    func testMarkdownExportPreservesConsecutiveBackticksInToolDetails() throws {
+        let detail = "README``draft```.md"
+        let toolStep = step("Read", detail, .read)
+        let transcript = SessionTranscript(
+            items: [TranscriptItem(id: 0, entry: .steps([toolStep]), date: nil)],
+            omittedCount: 0,
+            stats: TranscriptStats(prompts: 0, toolCalls: 1, failures: 0, filesChanged: 0)
+        )
+        let markdown = SessionMarkdownExporter.markdown(
+            summary: summary(.claude, id: "session", directory: nil), transcript: transcript
+        )
+        let rendered = try AttributedString(markdown: markdown)
+        let codeSpans = rendered.runs.compactMap { run in
+            run.inlinePresentationIntent?.contains(.code) == true ? String(rendered[run.range].characters) : nil
+        }
+
+        XCTAssertEqual(codeSpans, ["session", detail])
+    }
+
     // MARK: Helpers
 
     private func catalog() -> SessionCatalog {

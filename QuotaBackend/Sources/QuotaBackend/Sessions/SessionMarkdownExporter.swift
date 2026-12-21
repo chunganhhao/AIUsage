@@ -64,8 +64,15 @@ public enum SessionMarkdownExporter {
         return lines.joined(separator: "\n")
     }
 
-    /// 行内代码；内容本身含反引号时用双反引号包裹。
     static func code(_ text: String) -> String {
-        text.contains("`") ? "`` " + text + " ``" : "`" + text + "`"
+        var longestRun = 0
+        var run = 0
+        for character in text {
+            run = character == "`" ? run + 1 : 0
+            longestRun = max(longestRun, run)
+        }
+        let delimiter = String(repeating: "`", count: longestRun + 1)
+        let padding = longestRun > 0 ? " " : ""
+        return delimiter + padding + text + padding + delimiter
     }
 }
