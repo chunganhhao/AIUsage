@@ -794,4 +794,351 @@ final class AntigravityProviderTests: XCTestCase {
             metadata: projectId.map { ["projectId": $0] } ?? [:]
         )
     }
+
+    func testRetrieveUserQuotaSummaryParsesAntigravity243MetadataAndNormalizes() async throws {
+        let richSummary = """
+        {
+          "fromBusinessAiCode": true,
+          "overageInfo": {"enabled": true, "prepaidBalanceState": "AVAILABLE"},
+          "response": {
+            "groups": [
+              {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-5h", "refreshWindowLabel": "5h Rolling", "remainingFraction": 0.5, "resetTime": "2026-12-26T05:00:00Z"}
+              ]}
+            ],
+            "bankedResets": [
+              {"resetId": "reset-1", "displayLabel": "Bonus Reset", "expireTime": "2027-01-01T00:00:00Z", "claimable": true, "remainingCount": 2, "bucketIds": ["gemini-5h"]}
+            ],
+            "modelAvailabilities": {
+              "gemini-4": {"state": "MODEL_AVAILABILITY_STATE_OPERATIONAL"},
+              "claude-opus": {"state": "MODEL_AVAILABILITY_STATE_HIGH_LOAD", "explanation": "Elevated latency"}
+            }
+          }
+        }
+        """
+        let reader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 9, csrfToken: "csrf-243")] },
+            listPorts: { _ in [60433] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return Self.json(richSummary)
+                }
+                return nil
+            }
+        )
+        let localProvider = AntigravityProvider(homeDirectory: "/tmp/agy-243", localQuotaReader: reader)
+        let usage = try await localProvider.fetchUsage(with: makeCredential(withProjectStub: false))
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+        XCTAssertEqual(usage.extra["overageEnabled"]?.value as? Bool, true)
+        XCTAssertEqual(usage.extra["prepaidBalanceState"]?.value as? String, "AVAILABLE")
+        XCTAssertEqual(usage.extra["fromBusinessAiCode"]?.value as? Bool, true)
+        XCTAssertEqual(usage.extra["bankedResetsRemainingCount"]?.value as? Int, 2)
+        XCTAssertEqual(usage.extra["bankedResetsClaimableCount"]?.value as? Int, 2)
+
+        let summary = UsageNormalizer.normalize(provider: localProvider, usage: usage)
+        XCTAssertEqual(summary.metrics.first { $0.label == "Track" }?.value, "Business AI Code")
+        XCTAssertEqual(summary.metrics.first { $0.label == "AI Credit Overages" }?.value, "Enabled · Available")
+        XCTAssertEqual(summary.metrics.first { $0.label == "Banked Resets" }?.value, "2 claimable · 2 total")
+        XCTAssertEqual(summary.metrics.first { $0.label == "Model Status" }?.value, "claude-opus · high load")
+    }
+
+    func testFlatBucketsFallbackAndGetUserQuotaSummaryRPCFallback() async throws {
+        final class CallLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String] = []
+            func append(_ v: String) { lock.lock(); values.append(v); lock.unlock() }
+            var all: [String] { lock.lock(); defer { lock.unlock() }; return values }
+        }
+
+        // Flat buckets: auxiliary Argon stays auxiliary, malformed fraction/bool skipped (#9, #10)
+        let flat = try XCTUnwrap(provider.parseQuotaSummary(Self.json("""
+        {"buckets":[
+          {"bucketId":"gemini-custom","refreshWindowLabel":"Daily","remainingFraction":0.6,"resetTime":"2026-12-26T10:00:00Z"},
+          {"bucketId":"gemini-argon-wtu-weekly","refreshWindowLabel":"Weekly","remainingFraction":0.0,"resetTime":"2026-12-26T10:00:00Z"},
+          {"bucketId":"3p-disabled-int","remainingFraction":1,"disabled":1},
+          {"bucketId":"3p-bad-bool","remainingFraction":true,"resetTime":"2026-12-26T10:00:00Z"},
+          {"bucketId":"3p-bad-str","remainingFraction":"bad","resetTime":"2026-12-26T10:00:00Z"}
+        ]}
+        """)))
+        XCTAssertEqual(flat.map(\.label), ["Gemini · Daily", "Gemini · Weekly"])
+        XCTAssertEqual(flat.first?.remainingPercent ?? -1, 60, accuracy: 0.001)
+        XCTAssertEqual(flat.first?.isAuxiliary, false)
+        XCTAssertEqual(flat.last?.isAuxiliary, true)
+
+        // Exhausted flat Argon bucket must not lower headline/status, and bankedResets handles 0/Int.max safely (#9, #12)
+        let flatZeroReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 10, csrfToken: "csrf-zero")] },
+            listPorts: { _ in [60433] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return [
+                        "buckets": [
+                            ["bucketId": "gemini-custom", "refreshWindowLabel": "Daily", "remainingFraction": 0.6, "resetTime": "2026-12-26T10:00:00Z"],
+                            ["bucketId": "gemini-argon-wtu-weekly", "refreshWindowLabel": "Weekly", "remainingFraction": 0.0, "resetTime": "2026-12-26T10:00:00Z"]
+                        ],
+                        "bankedResets": [
+                            ["resetId": "r-zero", "displayLabel": "Claimable Zero", "claimable": true, "remainingCount": 0, "bucketIds": ["gemini-custom"]],
+                            ["resetId": "r-nonclaim", "displayLabel": "Locked", "claimable": false, "remainingCount": 2, "bucketIds": ["gemini-custom"]]
+                        ]
+                    ]
+                }
+                return nil
+            }
+        )
+        let flatZeroProvider = AntigravityProvider(homeDirectory: "/tmp/agy-flat-zero", localQuotaReader: flatZeroReader)
+        let flatSingleZero = try await flatZeroProvider.fetchUsage(with: makeCredential(withProjectStub: false))
+        let flatSingleZeroSummary = UsageNormalizer.normalize(provider: flatZeroProvider, usage: flatSingleZero)
+        XCTAssertEqual(flatSingleZeroSummary.status, "healthy")
+        XCTAssertEqual(flatSingleZeroSummary.remainingPercent ?? -1, 60, accuracy: 0.001)
+        XCTAssertEqual(flatSingleZeroSummary.metrics.first { $0.label == "Banked Resets" }?.value, "1 claimable · 3 total")
+
+        let nonClaimableReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 10, csrfToken: "csrf-nc")] },
+            listPorts: { _ in [60433] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return [
+                        "buckets": [["bucketId": "gemini-custom", "refreshWindowLabel": "Daily", "remainingFraction": 0.6, "resetTime": "2026-12-26T10:00:00Z"]],
+                        "bankedResets": [["resetId": "r-nc", "displayLabel": "Locked", "claimable": false, "remainingCount": 2, "bucketIds": ["gemini-custom"]]]
+                    ]
+                }
+                return nil
+            }
+        )
+        let nonClaimableProvider = AntigravityProvider(homeDirectory: "/tmp/agy-nc", localQuotaReader: nonClaimableReader)
+        let nonClaimableUsage = try await nonClaimableProvider.fetchUsage(with: makeCredential(withProjectStub: false))
+        let nonClaimableSummary = UsageNormalizer.normalize(provider: nonClaimableProvider, usage: nonClaimableUsage)
+        XCTAssertEqual(nonClaimableSummary.metrics.first { $0.label == "Banked Resets" }?.value, "0 claimable · 2 total")
+
+        let hugeReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 10, csrfToken: "csrf-huge")] },
+            listPorts: { _ in [60433] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return [
+                        "buckets": [
+                            ["bucketId": "gemini-custom", "refreshWindowLabel": "Daily", "remainingFraction": 0.6, "resetTime": "2026-12-26T10:00:00Z"]
+                        ],
+                        "bankedResets": [
+                            ["resetId": "r-huge-1", "displayLabel": "Huge 1", "claimable": true, "remainingCount": Int.max, "bucketIds": ["gemini-custom"]],
+                            ["resetId": "r-huge-2", "displayLabel": "Huge 2", "claimable": true, "remainingCount": Int.max, "bucketIds": ["gemini-custom"]]
+                        ]
+                    ]
+                }
+                return nil
+            }
+        )
+        let hugeProvider = AntigravityProvider(homeDirectory: "/tmp/agy-huge", localQuotaReader: hugeReader)
+        let flatUsage = try await hugeProvider.fetchUsage(with: makeCredential(withProjectStub: false))
+        XCTAssertEqual(flatUsage.extra["bankedResetsClaimableCount"]?.value as? Int, 1_000_000)
+        XCTAssertEqual(flatUsage.extra["bankedResetsRemainingCount"]?.value as? Int, 1_000_000)
+
+        // Empty {} primary payload triggers GetUserQuotaSummary fallback (#8, #13)
+        let fallbackCalls = CallLog()
+        let fallbackReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 11, csrfToken: "csrf-fb")] },
+            listPorts: { _ in [60434] },
+            callRPC: { _, method, _, _ in
+                fallbackCalls.append(method)
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return [:]
+                }
+                if method.hasSuffix("GetUserQuotaSummary") {
+                    return ["summary": Self.json(Self.fullSummary)]
+                }
+                return nil
+            }
+        )
+        let localProvider = AntigravityProvider(homeDirectory: "/tmp/agy-fb", localQuotaReader: fallbackReader)
+        let usage = try await localProvider.fetchUsage(with: makeCredential(withProjectStub: false))
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+        XCTAssertTrue(fallbackCalls.all.contains { $0.hasSuffix("RetrieveUserQuotaSummary") })
+        XCTAssertTrue(fallbackCalls.all.contains { $0.hasSuffix("GetUserQuotaSummary") })
+        XCTAssertEqual(usage.extra["modelCount"]?.value as? Int, 4)
+
+        // Primary identity conflict must NOT call GetUserQuotaSummary fallback (#15)
+        let conflictCalls = CallLog()
+        let primaryConflictReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 12, csrfToken: "csrf-conflict")] },
+            listPorts: { _ in [60435] },
+            callRPC: { _, method, _, _ in
+                conflictCalls.append(method)
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return ["email": "other@example.com"]
+                }
+                if method.hasSuffix("GetUserQuotaSummary") {
+                    return ["summary": Self.json(Self.fullSummary)]
+                }
+                return nil
+            }
+        )
+        let primaryConflictResult = await primaryConflictReader.fetchMatchingQuotaResult(expectedEmail: "user@example.com")
+        if case .identityConflict = primaryConflictResult {} else {
+            XCTFail("Expected .identityConflict on primary email mismatch, got \(primaryConflictResult)")
+        }
+        XCTAssertFalse(conflictCalls.all.contains { $0.hasSuffix("GetUserQuotaSummary") })
+
+        // Post-fetch A->B switch on identity-less GetUserQuotaSummary fallback must fail closed (#15)
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int { lock.lock(); defer { lock.unlock() }; value += 1; return value }
+        }
+        let statusCount = Counter()
+        let switchReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 13, csrfToken: "csrf-switch")] },
+            listPorts: { _ in [60436] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    let email = statusCount.next() == 1 ? "user@example.com" : "other@example.com"
+                    return ["userStatus": ["email": email, "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return nil
+                }
+                if method.hasSuffix("GetUserQuotaSummary") {
+                    return ["summary": Self.json(Self.fullSummary)]
+                }
+                return nil
+            }
+        )
+        let switchResult = await switchReader.fetchMatchingQuotaResult(expectedEmail: "user@example.com")
+        if case .identityConflict = switchResult {} else {
+            XCTFail("Expected .identityConflict on A->B switch during fallback, got \(switchResult)")
+        }
+
+        // Conflicting outer vs inner email/project on GetUserQuotaSummary fallback must fail closed (#15)
+        let outerInnerReader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 14, csrfToken: "csrf-nested")] },
+            listPorts: { _ in [60437] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "projectId": "proj-a", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return nil
+                }
+                if method.hasSuffix("GetUserQuotaSummary") {
+                    var summary = Self.json(Self.fullSummary)
+                    summary["projectId"] = "proj-b"
+                    return ["email": "user@example.com", "projectId": "proj-a", "summary": summary]
+                }
+                return nil
+            }
+        )
+        let outerInnerResult = await outerInnerReader.fetchMatchingQuotaResult(expectedEmail: "user@example.com", expectedProjectId: "proj-a")
+        if case .identityConflict = outerInnerResult {} else {
+            XCTFail("Expected .identityConflict on outer/inner project mismatch in fallback, got \(outerInnerResult)")
+        }
+    }
+
+    func testIntegralTrackedModelPercentagesSurviveCodableRoundTrip() throws {
+        var usage = ProviderUsage(provider: "antigravity", label: "Antigravity", accountId: "user@example.com")
+        usage.accountEmail = "user@example.com"
+        usage.accountPlan = "Pro"
+        usage.extra["quotaSource"] = AnyCodable("groups")
+        usage.extra["trackedModels"] = AnyCodable([
+            AnyCodable([
+                "id": AnyCodable("gemini-daily"),
+                "label": AnyCodable("Gemini · Daily"),
+                "remainingPercent": AnyCodable(0.0),
+                "resetAt": AnyCodable("2026-12-26T10:00:00Z"),
+                "isAuxiliary": AnyCodable(false)
+            ]),
+            AnyCodable([
+                "id": AnyCodable("claude-daily"),
+                "label": AnyCodable("Claude · Daily"),
+                "remainingPercent": AnyCodable(100.0),
+                "resetAt": AnyCodable("2026-12-26T10:00:00Z"),
+                "isAuxiliary": AnyCodable(false)
+            ]),
+            AnyCodable([
+                "id": AnyCodable("gemini-argon-wtu-weekly"),
+                "label": AnyCodable("Argon · Weekly"),
+                "remainingPercent": AnyCodable(60.0),
+                "resetAt": AnyCodable("2026-12-26T10:00:00Z"),
+                "isAuxiliary": AnyCodable(true)
+            ])
+        ])
+
+        let encoded = try JSONEncoder().encode(usage)
+        let decoded = try JSONDecoder().decode(ProviderUsage.self, from: encoded)
+        let provider = AntigravityProvider(homeDirectory: "/tmp/agy-roundtrip")
+        let summary = UsageNormalizer.normalize(provider: provider, usage: decoded)
+
+        XCTAssertEqual(summary.windows.map(\.label), ["Gemini · Daily", "Claude · Daily", "Argon · Weekly"])
+        XCTAssertEqual(summary.remainingPercent, 0)
+        XCTAssertEqual(summary.status, "critical")
+        XCTAssertEqual(summary.statusLabel, "Critical")
+    }
+
+    func testFallbackDetectsConflictingProjectAcrossRPCAttempts() async throws {
+        let reader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 99, csrfToken: "csrf-proj-seq")] },
+            listPorts: { _ in [60438] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return ["projectId": "proj-a"]
+                }
+                if method.hasSuffix("GetUserQuotaSummary") {
+                    var summary = Self.json(Self.fullSummary)
+                    summary["projectId"] = "proj-b"
+                    return ["email": "user@example.com", "summary": summary]
+                }
+                return nil
+            }
+        )
+        let result = await reader.fetchMatchingQuotaResult(expectedEmail: "user@example.com")
+        if case .identityConflict = result {} else {
+            XCTFail("Expected .identityConflict when projectId conflicts across RPC attempts, got \(result)")
+        }
+    }
+
+    func testUnusablePriorAttemptProjectDoesNotSatisfyStrictProjectMatch() async throws {
+        let reader = AntigravityLocalQuotaReader(
+            listProcesses: { [.init(pid: 99, csrfToken: "csrf-proj-unusable")] },
+            listPorts: { _ in [60438] },
+            callRPC: { _, method, _, _ in
+                if method.hasSuffix("GetUserStatus") {
+                    return ["userStatus": ["email": "user@example.com", "userTier": ["id": "pro", "name": "Pro"]]]
+                }
+                if method.hasSuffix("RetrieveUserQuotaSummary") {
+                    return ["projectId": "proj-a"]
+                }
+                if method.hasSuffix("GetUserQuotaSummary") {
+                    return ["email": "user@example.com", "summary": Self.json(Self.fullSummary)]
+                }
+                return nil
+            }
+        )
+        let result = await reader.fetchMatchingQuotaResult(
+            expectedEmail: "user@example.com",
+            expectedProjectId: "proj-a",
+            requireProjectMatch: true
+        )
+        if case .identityConflict = result {} else {
+            XCTFail("Expected .identityConflict when only unusable prior RPC returned projectId, got \(result)")
+        }
+    }
 }

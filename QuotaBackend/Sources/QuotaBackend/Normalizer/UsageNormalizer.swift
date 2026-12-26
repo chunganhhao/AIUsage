@@ -517,10 +517,12 @@ public enum UsageNormalizer {
     }
 
     struct TrackedModel {
+        let id: String?
         let label: String
         let remainingPercent: Double
         let resetAt: String?
         let providerLabel: String?
+        let isAuxiliary: Bool
     }
 
     static func extraTrackedModels(_ usage: ProviderUsage) -> [TrackedModel] {
@@ -528,18 +530,27 @@ public enum UsageNormalizer {
         return items.compactMap { item in
             guard let dict = item.value as? [String: AnyCodable],
                   let label = dict["label"]?.value as? String,
-                  let remainingPercent = dict["remainingPercent"]?.value as? Double else {
+                  let remainingPercent = (dict["remainingPercent"]?.value as? Double)
+                    ?? (dict["remainingPercent"]?.value as? Int).map(Double.init) else {
                 return nil
             }
 
+            let id = (dict["id"]?.value as? String).flatMap { $0.isEmpty ? nil : $0 }
             let resetAt = (dict["resetAt"]?.value as? String).flatMap { $0.isEmpty ? nil : $0 }
             let providerLabel = (dict["providerLabel"]?.value as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let isAuxiliary = (dict["isAuxiliary"]?.value as? Bool)
+                ?? (id?.localizedCaseInsensitiveContains("argon") == true
+                    || id?.localizedCaseInsensitiveContains("carbon") == true
+                    || label.localizedCaseInsensitiveContains("argon")
+                    || label.localizedCaseInsensitiveContains("carbon"))
 
             return TrackedModel(
+                id: id,
                 label: label,
                 remainingPercent: remainingPercent,
                 resetAt: resetAt,
-                providerLabel: providerLabel
+                providerLabel: providerLabel,
+                isAuxiliary: isAuxiliary
             )
         }
     }

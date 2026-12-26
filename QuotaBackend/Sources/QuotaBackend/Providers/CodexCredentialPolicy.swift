@@ -26,51 +26,492 @@ public struct CodexAccountIdentity: Equatable, Sendable {
         )
     }
 
-    /// 同时支持 Codex 原生 auth.json 和 CPA 扁平文件；先取当前生效 token 组的用户原生 ID，最后才取 sub。
-    public init(authJSON json: [String: Any]) {
+    private struct ResolvedAuthLayout {
+        let preferFlat: Bool
+        let rawIdToken: String?
+        let activeAccessToken: String?
+        let isWorkspaceSwitched: Bool
+        let internalConflict: Bool
+        let allowRootFallback: Bool
+        let accountCandidates: [Any?]
+        let explicitUserCandidates: [Any?]
+    }
+
+    private static func resolveAuthLayout(from json: [String: Any]) -> ResolvedAuthLayout {
+        if CodexCredentialPolicy.nonEmptyString(json["OPENAI_API_KEY"]) != nil {
+            return ResolvedAuthLayout(
+                preferFlat: true,
+                rawIdToken: nil,
+                activeAccessToken: nil,
+                isWorkspaceSwitched: false,
+                internalConflict: true,
+                allowRootFallback: false,
+                accountCandidates: [],
+                explicitUserCandidates: []
+            )
+        }
         let tokens = json["tokens"] as? [String: Any] ?? [:]
-        let flatAccess = (json["access_token"] ?? json["accessToken"]) as? String
-        let nestedAccess = (tokens["access_token"] ?? tokens["accessToken"]) as? String
-        let flatId = (json["id_token"] ?? json["idToken"]) as? String
-        let nestedId = (tokens["id_token"] ?? tokens["idToken"]) as? String
+        let flatFields = CodexCredentialPolicy.tokenFields(json)
+        let nestedFields = CodexCredentialPolicy.tokenFields(tokens)
+        let flatAccess = flatFields.access
+        let nestedAccess = nestedFields.access
+        let flatId = flatFields.id
+        let nestedId = nestedFields.id
+        let flatRefresh = flatFields.refresh
 
         let hasFlatTokens = flatAccess != nil || flatId != nil
+        let hasFlatAny = hasFlatTokens || flatRefresh != nil
         let hasNestedTokens = nestedAccess != nil || nestedId != nil
+        let hasNestedAny = hasNestedTokens || nestedFields.refresh != nil
         let preferFlat: Bool
         if hasFlatTokens && hasNestedTokens {
             preferFlat = Self.tokenIssuedAt(flatAccess) >= Self.tokenIssuedAt(nestedAccess)
-        } else {
+        } else if hasFlatTokens || hasNestedTokens {
             preferFlat = hasFlatTokens
+        } else {
+            preferFlat = hasFlatAny && !hasNestedAny
         }
 
         let rawIdToken = preferFlat ? (flatId ?? (hasFlatTokens ? nil : nestedId)) : (nestedId ?? (hasNestedTokens ? nil : flatId))
         let activeAccessToken = preferFlat ? (flatAccess ?? (hasFlatTokens ? nil : nestedAccess)) : (nestedAccess ?? (hasNestedTokens ? nil : flatAccess))
+        let nestedAccountCandidates: [Any?] = [tokens["account_id"], tokens["accountId"], tokens["chatgpt_account_id"]]
+        let flatAccountCandidates: [Any?] = [json["account_id"], json["accountId"], json["chatgpt_account_id"]]
+        let selectedContainerAccountCandidates: [Any?] = preferFlat ? flatAccountCandidates : nestedAccountCandidates
+        let rootAccountCandidates: [Any?] = preferFlat ? nestedAccountCandidates : flatAccountCandidates
+        let selectedExplicitAccountId = selectedContainerAccountCandidates.lazy.compactMap { $0 as? String }.first {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let fallbackExplicitAccountId = rootAccountCandidates.lazy.compactMap { $0 as? String }.first {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let rootExplicitIdentity = Self(
+            accountId: fallbackExplicitAccountId,
+            userId: CodexCredentialPolicy.nonEmptyString(json["chatgpt_user_id"]) ?? CodexCredentialPolicy.nonEmptyString(json["user_id"]),
+            email: CodexCredentialPolicy.nonEmptyString(json["email"])
+        )
         let (accessIdentity, idTokenIdentity) = Self.tokenPairIdentities(activeAccessToken, rawIdToken)
-        let internalConflict = activeAccessToken != nil && rawIdToken != nil && accessIdentity.conflicts(with: idTokenIdentity)
-        if internalConflict {
+        let accessNativeIdentity = Self.tokenIdentity(activeAccessToken, includeSubjectFallback: false)
+        let idNativeIdentity = Self.tokenIdentity(rawIdToken, includeSubjectFallback: false)
+        let switchedTokenPairNativeIdentity = Self(
+            accountId: accessNativeIdentity.accountId,
+            userId: accessNativeIdentity.userId ?? idNativeIdentity.userId,
+            email: accessNativeIdentity.email ?? idNativeIdentity.email
+        )
+        let selectedContainerDict = preferFlat ? json : tokens
+        let selectedContainerExplicitIdentity = Self(
+            accountId: selectedExplicitAccountId,
+            userId: CodexCredentialPolicy.nonEmptyString(selectedContainerDict["chatgpt_user_id"])
+                ?? CodexCredentialPolicy.nonEmptyString(selectedContainerDict["user_id"]),
+            email: CodexCredentialPolicy.nonEmptyString(selectedContainerDict["email"])
+        )
+        let selectedContainerConflictsAccess = selectedContainerExplicitIdentity.conflicts(with: switchedTokenPairNativeIdentity)
+        let switchExplicitAccountId = selectedContainerConflictsAccess
+            ? nil
+            : (selectedExplicitAccountId
+                ?? (!preferFlat && !hasFlatAny && !rootExplicitIdentity.conflicts(with: switchedTokenPairNativeIdentity)
+                    ? fallbackExplicitAccountId
+                    : nil))
+        let isWorkspaceSwitched = Self.isWorkspaceSwitchedTokenPair(
+            accessToken: activeAccessToken,
+            idToken: rawIdToken,
+            explicitAccountId: switchExplicitAccountId
+        )
+        let selectedTokenPairEffectiveNativeIdentity = Self(
+            accountId: accessNativeIdentity.accountId ?? (isWorkspaceSwitched ? nil : idNativeIdentity.accountId),
+            userId: accessNativeIdentity.userId ?? idNativeIdentity.userId,
+            email: accessNativeIdentity.email ?? idNativeIdentity.email
+        )
+        let selectedContainerConflictsTokens = selectedContainerConflictsAccess
+            || selectedContainerExplicitIdentity.conflicts(with: selectedTokenPairEffectiveNativeIdentity)
+        let internalConflict = activeAccessToken != nil && rawIdToken != nil && (
+            (accessIdentity.conflicts(with: idTokenIdentity) && !isWorkspaceSwitched)
+            || CodexCredentialPolicy.legacySubjectsConflict(lhsAccess: activeAccessToken, lhsId: nil, rhsAccess: rawIdToken, rhsId: nil)
+        )
+        let claims = [rawIdToken, activeAccessToken].compactMap { Self.jwtPayload($0) }
+        let auth = claims.compactMap { $0["https://api.openai.com/auth"] as? [String: Any] }
+        let workspaceClaims = isWorkspaceSwitched ? [activeAccessToken].compactMap { Self.jwtPayload($0) } : claims
+        let workspaceAuth = workspaceClaims.compactMap { $0["https://api.openai.com/auth"] as? [String: Any] }
+        func firstNormalized(_ values: [Any?]) -> String? {
+            values.lazy.compactMap { Self.normalized($0 as? String) }.first
+        }
+        let selectedTokenOwnAccount = firstNormalized(workspaceAuth.map { $0["chatgpt_account_id"] } + workspaceClaims.map { $0["chatgpt_account_id"] })
+        let selectedTokenNativeUser = firstNormalized(auth.map { $0["chatgpt_user_id"] } + claims.map { $0["chatgpt_user_id"] }
+            + auth.map { $0["user_id"] } + claims.map { $0["user_id"] })
+        let selectedTokenSubjectUser = firstNormalized(claims.map { $0["sub"] })
+        let selectedTokenOwnUser = selectedTokenNativeUser ?? selectedTokenSubjectUser
+        let selectedTokenOwnEmail = firstNormalized(claims.map { $0["email"] }
+            + claims.map { ($0["https://api.openai.com/profile"] as? [String: Any])?["email"] })
+        let selectedTokenOwnNativeIdentity = Self(
+            accountId: selectedTokenOwnAccount,
+            userId: selectedTokenNativeUser,
+            email: selectedTokenOwnEmail
+        )
+        let selectedTokenOwnIdentity = Self(
+            accountId: selectedTokenOwnAccount,
+            userId: selectedTokenOwnUser,
+            email: selectedTokenOwnEmail
+        )
+        let allowSelectedContainerAccounts = !selectedContainerConflictsTokens
+        let selectedOwnIdentity = Self(
+            accountId: selectedTokenOwnAccount ?? (allowSelectedContainerAccounts ? firstNormalized(selectedContainerAccountCandidates) : nil),
+            userId: selectedTokenOwnUser,
+            email: selectedTokenOwnEmail
+        )
+        let flatRootExplicitIdentity = Self(
+            accountId: Self.explicitAccountId(in: json),
+            userId: CodexCredentialPolicy.nonEmptyString(json["chatgpt_user_id"]) ?? CodexCredentialPolicy.nonEmptyString(json["user_id"]),
+            email: CodexCredentialPolicy.nonEmptyString(json["email"])
+        )
+        let selectedContainerNativeUser = allowSelectedContainerAccounts ? selectedContainerExplicitIdentity.userId : nil
+        let selectedContainerEmail = allowSelectedContainerAccounts ? selectedContainerExplicitIdentity.email : nil
+        let selectedContainerComparisonIdentity = Self(
+            accountId: selectedOwnIdentity.accountId,
+            userId: selectedTokenNativeUser ?? selectedContainerNativeUser ?? selectedTokenSubjectUser,
+            email: selectedTokenOwnEmail ?? selectedContainerEmail
+        )
+        let selectedContainerNativeComparisonIdentity = Self(
+            accountId: selectedOwnIdentity.accountId,
+            userId: selectedTokenNativeUser ?? selectedContainerNativeUser,
+            email: selectedTokenOwnEmail ?? selectedContainerEmail
+        )
+        let selectedContainerHasNativeUserId = (selectedTokenNativeUser ?? selectedContainerNativeUser) != nil
+        let rootFallbackEligible = allowSelectedContainerAccounts
+            && !flatRootExplicitIdentity.conflicts(with: selectedContainerNativeComparisonIdentity)
+            && (preferFlat || !rootExplicitIdentity.conflicts(with: selectedContainerNativeComparisonIdentity))
+        let selectedNativeUserId = selectedTokenNativeUser
+            ?? selectedContainerNativeUser
+            ?? (rootFallbackEligible ? flatRootExplicitIdentity.userId : nil)
+        let selectedFallbackUserId = selectedNativeUserId ?? selectedTokenSubjectUser
+        let selectedFallbackEmail = selectedTokenOwnEmail
+            ?? selectedContainerEmail
+            ?? (rootFallbackEligible ? flatRootExplicitIdentity.email : nil)
+        let selectedComparisonIdentity = Self(
+            accountId: selectedOwnIdentity.accountId,
+            userId: selectedFallbackUserId,
+            email: selectedFallbackEmail
+        )
+        let selectedHasNativeUserId = selectedNativeUserId != nil
+        func secondaryTokenConflictsSelected(_ token: String?) -> Bool {
+            func conflictsWith(_ target: Self, targetHasNativeUser: Bool) -> Bool {
+                let nativeOnly = Self.tokenIdentity(token, includeSubjectFallback: false)
+                if targetHasNativeUser || nativeOnly.userId != nil {
+                    return nativeOnly.conflicts(with: target)
+                }
+                return Self.tokenIdentity(token, includeSubjectFallback: true).conflicts(with: target)
+            }
+            return conflictsWith(selectedContainerComparisonIdentity, targetHasNativeUser: selectedContainerHasNativeUserId)
+                || conflictsWith(selectedComparisonIdentity, targetHasNativeUser: selectedHasNativeUserId)
+                || CodexCredentialPolicy.legacySubjectsConflict(lhsAccess: activeAccessToken, lhsId: rawIdToken, rhsAccess: token, rhsId: nil)
+        }
+        let nestedExplicitAccountId = Self.explicitAccountId(in: tokens)
+        let nestedExplicitIdentity = Self(
+            accountId: nestedExplicitAccountId,
+            userId: CodexCredentialPolicy.nonEmptyString(tokens["chatgpt_user_id"]) ?? CodexCredentialPolicy.nonEmptyString(tokens["user_id"]),
+            email: CodexCredentialPolicy.nonEmptyString(tokens["email"])
+        )
+        let nestedTokenPair = Self.tokenPairIdentities(nestedAccess, nestedId)
+        let nestedIsWorkspaceSwitched = Self.isWorkspaceSwitchedTokenPair(
+            accessToken: nestedAccess,
+            idToken: nestedId,
+            explicitAccountId: nestedExplicitAccountId
+        )
+        let nestedTokenOwnIdentity = Self(
+            accountId: nestedTokenPair.access.accountId ?? (nestedIsWorkspaceSwitched ? nil : nestedTokenPair.id.accountId),
+            userId: nestedTokenPair.access.userId ?? nestedTokenPair.id.userId,
+            email: nestedTokenPair.access.email ?? nestedTokenPair.id.email
+        )
+        let nestedAccessNative = Self.tokenIdentity(nestedAccess, includeSubjectFallback: false)
+        let nestedIdNative = Self.tokenIdentity(nestedId, includeSubjectFallback: false)
+        let nestedTokenOwnNativeIdentity = Self(
+            accountId: nestedAccessNative.accountId ?? (nestedIsWorkspaceSwitched ? nil : nestedIdNative.accountId),
+            userId: nestedAccessNative.userId ?? nestedIdNative.userId,
+            email: nestedAccessNative.email ?? nestedIdNative.email
+        )
+        let nestedInternalConflict = (nestedAccess != nil && nestedId != nil
+            && ((nestedTokenPair.access.conflicts(with: nestedTokenPair.id)
+                && !nestedIsWorkspaceSwitched)
+                || CodexCredentialPolicy.legacySubjectsConflict(lhsAccess: nestedAccess, lhsId: nil, rhsAccess: nestedId, rhsId: nil)))
+            || nestedExplicitIdentity.conflicts(with: nestedTokenOwnNativeIdentity)
+        let flatTokenPair = Self.tokenPairIdentities(flatAccess, flatId)
+        let flatIsWorkspaceSwitched = Self.isWorkspaceSwitchedTokenPair(
+            accessToken: flatAccess,
+            idToken: flatId,
+            explicitAccountId: Self.explicitAccountId(in: json)
+        )
+        let flatTokenOwnIdentity = Self(
+            accountId: flatTokenPair.access.accountId ?? (flatIsWorkspaceSwitched ? nil : flatTokenPair.id.accountId),
+            userId: flatTokenPair.access.userId ?? flatTokenPair.id.userId,
+            email: flatTokenPair.access.email ?? flatTokenPair.id.email
+        )
+        let flatAccessNative = Self.tokenIdentity(flatAccess, includeSubjectFallback: false)
+        let flatIdNative = Self.tokenIdentity(flatId, includeSubjectFallback: false)
+        let flatTokenOwnNativeIdentity = Self(
+            accountId: flatAccessNative.accountId ?? (flatIsWorkspaceSwitched ? nil : flatIdNative.accountId),
+            userId: flatAccessNative.userId ?? flatIdNative.userId,
+            email: flatAccessNative.email ?? flatIdNative.email
+        )
+        let flatInternalConflict = (flatAccess != nil && flatId != nil
+            && ((flatTokenPair.access.conflicts(with: flatTokenPair.id)
+                && !flatIsWorkspaceSwitched)
+                || CodexCredentialPolicy.legacySubjectsConflict(lhsAccess: flatAccess, lhsId: nil, rhsAccess: flatId, rhsId: nil)))
+            || flatRootExplicitIdentity.conflicts(with: flatTokenOwnNativeIdentity)
+        let flatSecondaryConflicts = nestedInternalConflict
+            || nestedExplicitIdentity.conflicts(with: selectedContainerComparisonIdentity)
+            || nestedExplicitIdentity.conflicts(with: selectedComparisonIdentity)
+            || (hasNestedTokens && (
+                secondaryTokenConflictsSelected(nestedAccess)
+                || secondaryTokenConflictsSelected(nestedId)
+            ))
+        let nestedSecondaryConflicts = hasFlatTokens && (
+            flatInternalConflict
+            || secondaryTokenConflictsSelected(flatAccess)
+            || secondaryTokenConflictsSelected(flatId)
+        )
+        let secondaryHasAny = preferFlat ? hasNestedAny : hasFlatAny
+        let secondaryHasTokens = preferFlat ? hasNestedTokens : hasFlatTokens
+        let secondaryTokenIdentityForMatch = preferFlat ? nestedTokenOwnIdentity : flatTokenOwnIdentity
+        let secondaryExplicitIdentityForMatch = preferFlat ? nestedExplicitIdentity : flatRootExplicitIdentity
+        let primaryHasTokens = activeAccessToken != nil || rawIdToken != nil
+        let primaryMatchIdentity = primaryHasTokens ? selectedTokenOwnIdentity : selectedContainerComparisonIdentity
+        func sharesTokenProvenUserOrAccount(_ lhs: Self, _ rhs: Self) -> Bool {
+            guard !lhs.conflicts(with: rhs) else { return false }
+            if let lUser = lhs.userId, let rUser = rhs.userId, lUser == rUser { return true }
+            if let lEmail = lhs.email, let rEmail = rhs.email, lEmail == rEmail { return true }
+            if let lAcc = lhs.accountId, let rAcc = rhs.accountId, lAcc == rAcc { return true }
+            return false
+        }
+        let secondaryMatchesPrimary = !secondaryHasAny || (
+            secondaryHasTokens
+                ? sharesTokenProvenUserOrAccount(secondaryTokenIdentityForMatch, primaryMatchIdentity)
+                : secondaryExplicitIdentityForMatch.matches(primaryMatchIdentity)
+        )
+        let rootMetadataConflicts = preferFlat
+            ? flatRootExplicitIdentity.conflicts(with: selectedTokenOwnNativeIdentity)
+            : (rootExplicitIdentity.conflicts(with: selectedContainerNativeComparisonIdentity) || nestedSecondaryConflicts)
+        let allowRootFallback = !internalConflict
+            && !rootMetadataConflicts
+            && !selectedContainerConflictsTokens
+            && (preferFlat || secondaryMatchesPrimary)
+        let allowSecondaryAccountFallback = allowRootFallback
+            && secondaryMatchesPrimary
+            && !(preferFlat ? flatSecondaryConflicts : nestedSecondaryConflicts)
+        let accountCandidates: [Any?] = allowSecondaryAccountFallback
+            ? (selectedContainerAccountCandidates + rootAccountCandidates)
+            : (allowSelectedContainerAccounts && !(preferFlat && rootMetadataConflicts) ? selectedContainerAccountCandidates : [])
+        let allowSelectedContainerNativeUser = !internalConflict
+            && !selectedContainerConflictsTokens
+            && !rootMetadataConflicts
+            && !(preferFlat ? flatSecondaryConflicts : nestedSecondaryConflicts)
+        let explicitUserCandidates: [Any?] = {
+            var candidates: [Any?] = []
+            if allowSelectedContainerNativeUser {
+                candidates.append(selectedContainerDict["chatgpt_user_id"])
+                candidates.append(selectedContainerDict["user_id"])
+            }
+            if allowRootFallback && !preferFlat {
+                candidates.append(json["chatgpt_user_id"])
+                candidates.append(json["user_id"])
+            }
+            return candidates
+        }()
+        return ResolvedAuthLayout(
+            preferFlat: preferFlat,
+            rawIdToken: rawIdToken,
+            activeAccessToken: activeAccessToken,
+            isWorkspaceSwitched: isWorkspaceSwitched,
+            internalConflict: internalConflict,
+            allowRootFallback: allowRootFallback,
+            accountCandidates: accountCandidates,
+            explicitUserCandidates: explicitUserCandidates
+        )
+    }
+
+    /// 同时支持 Codex 原生 auth.json 和 CPA 扁平文件；先取当前生效 token 组的用户原生 ID，最后才取 sub。
+    public init(authJSON json: [String: Any]) {
+        let layout = Self.resolveAuthLayout(from: json)
+        if layout.internalConflict {
             self.init(accountId: nil, userId: nil, email: nil)
             return
         }
-        let activeIdToken = rawIdToken
+        let activeIdToken = layout.rawIdToken
+        let activeAccessToken = layout.activeAccessToken
 
         let claims = [activeIdToken, activeAccessToken].compactMap { Self.jwtPayload($0) }
         let auth = claims.compactMap { $0["https://api.openai.com/auth"] as? [String: Any] }
+        let workspaceClaims = layout.isWorkspaceSwitched ? [activeAccessToken].compactMap { Self.jwtPayload($0) } : claims
+        let workspaceAuth = workspaceClaims.compactMap { $0["https://api.openai.com/auth"] as? [String: Any] }
         func first(_ values: [Any?]) -> String? {
             values.lazy.compactMap { Self.normalized($0 as? String) }.first
         }
-        let accountCandidates: [Any?] = preferFlat
-            ? [json["account_id"], json["accountId"], json["chatgpt_account_id"], tokens["account_id"], tokens["accountId"]]
-            : [tokens["account_id"], tokens["accountId"], json["account_id"], json["accountId"], json["chatgpt_account_id"]]
-        let accountId = first(auth.map { $0["chatgpt_account_id"] } + claims.map { $0["chatgpt_account_id"] } + accountCandidates)
-        let rootUserCandidates: [Any?] = internalConflict ? [] : [json["chatgpt_user_id"], json["user_id"]]
+        let accountId = first(workspaceAuth.map { $0["chatgpt_account_id"] } + workspaceClaims.map { $0["chatgpt_account_id"] } + layout.accountCandidates)
         let userId = first(auth.map { $0["chatgpt_user_id"] } + claims.map { $0["chatgpt_user_id"] }
             + auth.map { $0["user_id"] } + claims.map { $0["user_id"] }
-            + rootUserCandidates + claims.map { $0["sub"] })
-        let rootEmailCandidates: [Any?] = internalConflict ? [] : [json["email"]]
+            + layout.explicitUserCandidates + claims.map { $0["sub"] })
+        let rootEmailCandidates: [Any?] = layout.allowRootFallback ? [json["email"]] : []
         let email = first(claims.map { $0["email"] }
             + claims.map { ($0["https://api.openai.com/profile"] as? [String: Any])?["email"] }
             + rootEmailCandidates)
         self.init(accountId: accountId, userId: userId, email: email)
+    }
+
+    static func explicitAccountId(in container: [String: Any]) -> String? {
+        for key in ["account_id", "accountId", "chatgpt_account_id"] {
+            if let raw = (container[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty {
+                return raw
+            }
+        }
+        return nil
+    }
+
+    private static func strictIssuedAt(_ token: String?) -> Double? {
+        guard let raw = jwtPayload(token)?["iat"] as? NSNumber,
+              CFGetTypeID(raw) != CFBooleanGetTypeID() else {
+            return nil
+        }
+        let value = raw.doubleValue
+        return (value.isFinite && value > 0) ? value : nil
+    }
+
+    /// Upstream Codex `switch-workspace-token` replaces `tokens.account_id` + `tokens.access_token`
+    /// while retaining the pre-switch `id_token`. Allow that mismatch ONLY when both tokens carry
+    /// the same native ChatGPT user ID (never legacy `sub`), emails do not conflict, the explicit
+    /// workspace `account_id` matches the `access_token`, and the retained `id_token` has a strictly
+    /// older positive `iat` than `access_token` (never falling back to `exp`).
+    static func isWorkspaceSwitchedTokenPair(
+        accessToken: String?,
+        idToken: String?,
+        explicitAccountId: String?
+    ) -> Bool {
+        guard let explicit = normalized(explicitAccountId),
+              let accessToken, let idToken,
+              let accessIssuedAt = strictIssuedAt(accessToken),
+              let idIssuedAt = strictIssuedAt(idToken),
+              accessIssuedAt > idIssuedAt else {
+            return false
+        }
+        let access = tokenIdentity(accessToken, includeSubjectFallback: false)
+        let id = tokenIdentity(idToken, includeSubjectFallback: false)
+        guard let accessAccount = access.accountId,
+              let idAccount = id.accountId,
+              accessAccount == explicit,
+              idAccount != accessAccount,
+              let accessUser = access.userId,
+              accessUser == id.userId else {
+            return false
+        }
+        if let accessEmail = access.email, let idEmail = id.email, accessEmail != idEmail {
+            return false
+        }
+        return true
+    }
+
+    public static func isWorkspaceSwitchedAuthJSON(_ json: [String: Any]) -> Bool {
+        guard let selection = CodexCredentialPolicy.resolveEffectiveAuthSelection(from: json),
+              !selection.isApiKeyMode,
+              !selection.idConflictsWithAccess else {
+            return false
+        }
+        return selection.isWorkspaceSwitched
+    }
+
+    /// Resolves the effective `chatgpt_plan_type` JWT claim for display/discovery.
+    /// For workspace-switched auth files, read ONLY from `access_token` so the previous
+    /// workspace's `id_token` plan can never leak into the active workspace.
+    public static func effectiveJWTPlanType(fromAuthJSON json: [String: Any]) -> String? {
+        guard let selection = CodexCredentialPolicy.resolveEffectiveAuthSelection(from: json),
+              !selection.isApiKeyMode,
+              !selection.idConflictsWithAccess else {
+            return nil
+        }
+        func planClaim(_ token: String?) -> String? {
+            guard let payload = jwtPayload(token),
+                  let auth = payload["https://api.openai.com/auth"] as? [String: Any],
+                  let raw = (auth["chatgpt_plan_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }
+        if selection.isWorkspaceSwitched {
+            return planClaim(selection.accessToken)
+        }
+        if selection.borrowedIdFromSecondary {
+            return planClaim(selection.accessToken) ?? planClaim(selection.idToken)
+        }
+        return planClaim(selection.idToken) ?? planClaim(selection.accessToken)
+    }
+
+    /// Resolves display plan metadata strictly from the selected auth layout without leaking
+    /// a conflicting secondary layout's `plan_type`.
+    public static func effectiveDisplayPlanType(fromAuthJSON json: [String: Any]) -> String? {
+        if let jwtPlan = effectiveJWTPlanType(fromAuthJSON: json) {
+            return jwtPlan
+        }
+        func planIn(_ container: [String: Any]) -> String? {
+            CodexCredentialPolicy.nonEmptyString(container["plan_type"])
+                ?? CodexCredentialPolicy.nonEmptyString(container["planType"])
+        }
+        if let selection = CodexCredentialPolicy.resolveEffectiveAuthSelection(from: json) {
+            guard !selection.isApiKeyMode,
+                  !selection.idConflictsWithAccess,
+                  !selection.isWorkspaceSwitched else {
+                return nil
+            }
+            let secondaryHasAny = selection.secondary.access != nil
+                || selection.secondary.id != nil
+                || selection.secondary.refresh != nil
+            if selection.flatIsNewer {
+                if selection.rootConflictsWithSelected {
+                    return nil
+                }
+                return planIn(json)
+                    ?? (!selection.groupsConflict
+                        && !selection.nestedContainerMetadataConflicts
+                        && selection.primaryMatchesSecondary
+                        ? planIn(selection.nestedDict)
+                        : nil)
+            } else {
+                if selection.nestedContainerMetadataConflicts {
+                    return nil
+                }
+                return planIn(selection.nestedDict)
+                    ?? (!selection.groupsConflict
+                        && !selection.rootConflictsWithSelected
+                        && (!secondaryHasAny || selection.primaryMatchesSecondary)
+                        ? planIn(json)
+                        : nil)
+            }
+        }
+        let tokens = json["tokens"] as? [String: Any] ?? [:]
+        let flatFields = CodexCredentialPolicy.tokenFields(json)
+        let nestedFields = CodexCredentialPolicy.tokenFields(tokens)
+        let hasFlatAny = flatFields.access != nil || flatFields.id != nil || flatFields.refresh != nil
+        let hasNestedAny = nestedFields.access != nil || nestedFields.id != nil || nestedFields.refresh != nil
+        let rootExplicit = Self(
+            accountId: Self.explicitAccountId(in: json),
+            userId: CodexCredentialPolicy.nonEmptyString(json["chatgpt_user_id"]) ?? CodexCredentialPolicy.nonEmptyString(json["user_id"]),
+            email: CodexCredentialPolicy.nonEmptyString(json["email"])
+        )
+        if hasFlatAny && !hasNestedAny {
+            let flatIdIdentity = Self.tokenIdentity(flatFields.id, includeSubjectFallback: false)
+            return rootExplicit.conflicts(with: flatIdIdentity) ? nil : planIn(json)
+        }
+        if hasNestedAny && !hasFlatAny {
+            let nestedExplicit = Self(
+                accountId: Self.explicitAccountId(in: tokens),
+                userId: CodexCredentialPolicy.nonEmptyString(tokens["chatgpt_user_id"]) ?? CodexCredentialPolicy.nonEmptyString(tokens["user_id"]),
+                email: CodexCredentialPolicy.nonEmptyString(tokens["email"])
+            )
+            let nestedIdIdentity = Self.tokenIdentity(nestedFields.id, includeSubjectFallback: false)
+            if nestedExplicit.conflicts(with: nestedIdIdentity) {
+                return nil
+            }
+            let allowRootFallback = !rootExplicit.conflicts(with: nestedExplicit)
+                && !rootExplicit.conflicts(with: nestedIdIdentity)
+            return planIn(tokens) ?? (allowRootFallback ? planIn(json) : nil)
+        }
+        return nil
     }
 
     static func tokenIdentity(_ token: String?, includeSubjectFallback: Bool = true) -> Self {
@@ -137,40 +578,22 @@ public struct CodexAccountIdentity: Equatable, Sendable {
     /// Extracts the case-preserving `(userId, accountId)` principal pair used by
     /// Codex Desktop (`ChatGPT.app`) `electron-account-renderer-state-v1`.
     public static func rendererPrincipal(fromAuthJSON json: [String: Any]) -> (userId: String, accountId: String)? {
-        let tokens = json["tokens"] as? [String: Any] ?? [:]
-        let flatAccess = (json["access_token"] ?? json["accessToken"]) as? String
-        let nestedAccess = (tokens["access_token"] ?? tokens["accessToken"]) as? String
-        let flatId = (json["id_token"] ?? json["idToken"]) as? String
-        let nestedId = (tokens["id_token"] ?? tokens["idToken"]) as? String
-
-        let hasFlatTokens = flatAccess != nil || flatId != nil
-        let hasNestedTokens = nestedAccess != nil || nestedId != nil
-        let preferFlat: Bool
-        if hasFlatTokens && hasNestedTokens {
-            preferFlat = Self.tokenIssuedAt(flatAccess) >= Self.tokenIssuedAt(nestedAccess)
-        } else {
-            preferFlat = hasFlatTokens
-        }
-
-        let rawIdToken = preferFlat ? (flatId ?? (hasFlatTokens ? nil : nestedId)) : (nestedId ?? (hasNestedTokens ? nil : flatId))
-        let activeAccessToken = preferFlat ? (flatAccess ?? (hasFlatTokens ? nil : nestedAccess)) : (nestedAccess ?? (hasNestedTokens ? nil : flatAccess))
-        let (accessIdentity, idTokenIdentity) = Self.tokenPairIdentities(activeAccessToken, rawIdToken)
-        if activeAccessToken != nil && rawIdToken != nil && accessIdentity.conflicts(with: idTokenIdentity) {
+        let layout = Self.resolveAuthLayout(from: json)
+        guard !layout.internalConflict else {
             return nil
         }
 
-        let claims = [rawIdToken, activeAccessToken].compactMap { Self.jwtPayload($0) }
+        let claims = [layout.rawIdToken, layout.activeAccessToken].compactMap { Self.jwtPayload($0) }
         let auth = claims.compactMap { $0["https://api.openai.com/auth"] as? [String: Any] }
+        let workspaceClaims = layout.isWorkspaceSwitched ? [layout.activeAccessToken].compactMap { Self.jwtPayload($0) } : claims
+        let workspaceAuth = workspaceClaims.compactMap { $0["https://api.openai.com/auth"] as? [String: Any] }
         func first(_ values: [Any?]) -> String? {
             values.lazy.compactMap { Self.trimmedCasePreserving($0 as? String) }.first
         }
-        let accountCandidates: [Any?] = preferFlat
-            ? [json["account_id"], json["accountId"], json["chatgpt_account_id"], tokens["account_id"], tokens["accountId"]]
-            : [tokens["account_id"], tokens["accountId"], json["account_id"], json["accountId"], json["chatgpt_account_id"]]
-        guard let accountId = first(auth.map { $0["chatgpt_account_id"] } + claims.map { $0["chatgpt_account_id"] } + accountCandidates),
+        guard let accountId = first(workspaceAuth.map { $0["chatgpt_account_id"] } + workspaceClaims.map { $0["chatgpt_account_id"] } + layout.accountCandidates),
               let userId = first(auth.map { $0["chatgpt_user_id"] } + claims.map { $0["chatgpt_user_id"] }
                   + auth.map { $0["user_id"] } + claims.map { $0["user_id"] }
-                  + [json["chatgpt_user_id"], json["user_id"]] + claims.map { $0["sub"] }) else {
+                  + layout.explicitUserCandidates + claims.map { $0["sub"] }) else {
             return nil
         }
         return (userId: userId, accountId: accountId)
@@ -971,11 +1394,14 @@ public enum CodexCredentialPolicy {
         let accountId: String
         let email: String?
         let identity: CodexAccountIdentity
+        let tokenDerivedIdentity: CodexAccountIdentity
+        let isWorkspaceSwitched: Bool
         let lastRefreshRaw: String?
         let lastRefreshTime: TimeInterval?
         let expiredRaw: String?
         let expiredTime: TimeInterval?
         let accessIssuedAt: Double
+        let oauthProvenance: [String: Any]?
     }
 
     private struct ParsedAuthSnapshot {
@@ -992,7 +1418,10 @@ public enum CodexCredentialPolicy {
         let expiredRaw: String?
         let expiredTime: TimeInterval?
         let accessIssuedAt: Double
+        let oauthProvenance: [String: Any]?
         let isAlreadyCleanNative: Bool
+        let preservesNativeMetadataOnNormalize: Bool
+        let selectedIsFlat: Bool
     }
 
     /// Reconciles the managed auth payload for `expectedIdentity` against live candidate files
@@ -1023,7 +1452,13 @@ public enum CodexCredentialPolicy {
         if let managedSourceData {
             guard let sourceSnapshot = parseAuthSnapshot(from: managedSourceData),
                   expectedIdentity.matches(sourceSnapshot.identity),
-                  nativeSnapshot.identity.matches(sourceSnapshot.identity) else {
+                  nativeSnapshot.identity.matches(sourceSnapshot.identity),
+                  !legacySubjectsConflict(
+                      lhsAccess: nativeSnapshot.accessToken,
+                      lhsId: nativeSnapshot.idToken,
+                      rhsAccess: sourceSnapshot.accessToken,
+                      rhsId: sourceSnapshot.idToken
+                  ) else {
                 return invalidReconciledPayload()
             }
             if let sKey = sourceSnapshot.identity.nativeKey,
@@ -1045,7 +1480,13 @@ public enum CodexCredentialPolicy {
                 continue
             }
             guard expectedIdentity.matches(candSnapshot.identity),
-                  managedSnapshot.identity.matches(candSnapshot.identity) else {
+                  managedSnapshot.identity.matches(candSnapshot.identity),
+                  !legacySubjectsConflict(
+                      lhsAccess: managedSnapshot.accessToken,
+                      lhsId: managedSnapshot.idToken,
+                      rhsAccess: candSnapshot.accessToken,
+                      rhsId: candSnapshot.idToken
+                  ) else {
                 continue
             }
             if let mKey = managedSnapshot.identity.nativeKey,
@@ -1249,11 +1690,6 @@ public enum CodexCredentialPolicy {
         if container["id_token"] is String && snakeId == nil && camelId != nil { return nil }
         let idToken = snakeId ?? camelId
 
-        let pair = CodexAccountIdentity.tokenPairIdentities(accessToken, idToken)
-        if idToken != nil && pair.access.conflicts(with: pair.id) {
-            return nil
-        }
-
         let containerAcct = nonEmptyString(container["account_id"])
             ?? nonEmptyString(container["accountId"])
             ?? nonEmptyString(container["chatgpt_account_id"])
@@ -1264,11 +1700,36 @@ public enum CodexCredentialPolicy {
             return nil
         }
 
+        let pair = CodexAccountIdentity.tokenPairIdentities(accessToken, idToken)
+        let switchExplicitAcct = containerAcct ?? (!hasOtherGroup ? rootAcct : nil)
+        let isWorkspaceSwitched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+            accessToken: accessToken,
+            idToken: idToken,
+            explicitAccountId: switchExplicitAcct
+        )
+        let tokenDerivedIdentity = CodexAccountIdentity(
+            accountId: pair.access.accountId ?? (isWorkspaceSwitched ? nil : pair.id.accountId),
+            userId: pair.access.userId ?? pair.id.userId,
+            email: pair.access.email ?? pair.id.email
+        )
+        if idToken != nil && pair.access.conflicts(with: pair.id) && !isWorkspaceSwitched {
+            return nil
+        }
+        if idToken != nil && legacySubjectsConflict(lhsAccess: accessToken, lhsId: nil, rhsAccess: idToken, rhsId: nil) {
+            return nil
+        }
+
         var isolatedTokens: [String: Any] = ["access_token": accessToken]
         if let refreshToken { isolatedTokens["refresh_token"] = refreshToken }
         if let idToken { isolatedTokens["id_token"] = idToken }
         if let acct = containerAcct ?? rootAcct {
             isolatedTokens["account_id"] = acct
+        }
+        if let containerUser = nonEmptyString(container["chatgpt_user_id"]) ?? nonEmptyString(container["user_id"]) {
+            isolatedTokens["chatgpt_user_id"] = containerUser
+        }
+        if let containerEmail = nonEmptyString(container["email"]) {
+            isolatedTokens["email"] = containerEmail
         }
         var isolatedJSON: [String: Any] = [
             "auth_mode": (root["auth_mode"] as? String) ?? "chatgpt",
@@ -1306,10 +1767,12 @@ public enum CodexCredentialPolicy {
             userId: nonEmptyString(root["chatgpt_user_id"]) ?? nonEmptyString(root["user_id"]),
             email: nonEmptyString(root["email"])
         )
+        let accessNative = CodexAccountIdentity.tokenIdentity(accessToken, includeSubjectFallback: false)
+        let idNative = CodexAccountIdentity.tokenIdentity(idToken, includeSubjectFallback: false)
         if groupIdentity.conflicts(with: explicitContainerIdentity)
             || groupIdentity.conflicts(with: explicitRootIdentity)
-            || pair.access.conflicts(with: groupIdentity)
-            || pair.id.conflicts(with: groupIdentity) {
+            || accessNative.conflicts(with: groupIdentity)
+            || (!isWorkspaceSwitched && idNative.conflicts(with: groupIdentity)) {
             return nil
         }
 
@@ -1323,26 +1786,42 @@ public enum CodexCredentialPolicy {
             ? (nonEmptyString(root["flat_last_refresh"]) ?? nonEmptyString(root["last_refresh"]))
             : (nonEmptyString(container["last_refresh"]) ?? nonEmptyString(root["last_refresh"]))
         let lastRefreshTime = lastRefreshRaw.flatMap(SharedFormatters.parseISO8601)?.timeIntervalSince1970
-        let expiredRaw: String? = isFlat
-            ? nonEmptyString(root["expired"])
-            : (nonEmptyString(container["expired"]) ?? nonEmptyString(root["expired"]))
+        let expiredRaw = effectiveExpiryRaw(container: container, root: root, isFlatGroup: isFlat)
         let expiredTime = expiredRaw.flatMap(SharedFormatters.parseISO8601)?.timeIntervalSince1970
         let accessIssued = jwtIssuedAt(accessToken)
         let accessIssuedAt = accessIssued > 0 ? accessIssued : jwtIssuedAt(idToken)
         let email = nonEmptyString(container["email"]) ?? nonEmptyString(root["email"]) ?? groupIdentity.email
+        let rootRefresh = tokenFields(root).refresh
+        let allowRootProvenanceFallback = !isFlat
+            && !hasOtherGroup
+            && rootRefresh == nil
+        let oauthProvenance = (container["oauth_provenance"] as? [String: Any])
+            ?? (allowRootProvenanceFallback ? (root["oauth_provenance"] as? [String: Any]) : nil)
 
+        let casePreservingAccountId: String = {
+            if let principalAcct = CodexAccountIdentity.rendererPrincipal(fromAuthJSON: isolatedJSON)?.accountId,
+               principalAcct.lowercased() == resolvedAccountId {
+                return principalAcct
+            }
+            if let cAcct = containerAcct, cAcct.lowercased() == resolvedAccountId { return cAcct }
+            if let rAcct = rootAcct, rAcct.lowercased() == resolvedAccountId { return rAcct }
+            return resolvedAccountId
+        }()
         return ValidatedTokenGroup(
             accessToken: accessToken,
             refreshToken: refreshToken,
             idToken: idToken,
-            accountId: resolvedAccountId,
+            accountId: casePreservingAccountId,
             email: email,
             identity: groupIdentity,
+            tokenDerivedIdentity: tokenDerivedIdentity,
+            isWorkspaceSwitched: isWorkspaceSwitched,
             lastRefreshRaw: lastRefreshRaw,
             lastRefreshTime: lastRefreshTime,
             expiredRaw: expiredRaw,
             expiredTime: expiredTime,
-            accessIssuedAt: accessIssuedAt
+            accessIssuedAt: accessIssuedAt,
+            oauthProvenance: oauthProvenance
         )
     }
 
@@ -1350,10 +1829,7 @@ public enum CodexCredentialPolicy {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        if nonEmptyString(json["OPENAI_API_KEY"]) != nil,
-           json["tokens"] == nil,
-           nonEmptyString(json["access_token"]) == nil,
-           nonEmptyString(json["accessToken"]) == nil {
+        if nonEmptyString(json["OPENAI_API_KEY"]) != nil {
             return nil
         }
 
@@ -1369,11 +1845,19 @@ public enum CodexCredentialPolicy {
         guard hasFlat || hasNested else { return nil }
 
         let selectedGroup: ValidatedTokenGroup
+        let companionGroup: ValidatedTokenGroup?
+        let selectedIsFlat: Bool
         if hasFlat && hasNested {
             guard let flatGroup = validateTokenGroup(container: json, root: json, isFlat: true, hasOtherGroup: true),
                   let nestedGroup = validateTokenGroup(container: tokens, root: json, isFlat: false, hasOtherGroup: true),
                   !flatGroup.identity.conflicts(with: nestedGroup.identity),
-                  flatGroup.identity.matches(nestedGroup.identity) else {
+                  flatGroup.identity.matches(nestedGroup.identity),
+                  !legacySubjectsConflict(
+                      lhsAccess: flatGroup.accessToken,
+                      lhsId: flatGroup.idToken,
+                      rhsAccess: nestedGroup.accessToken,
+                      rhsId: nestedGroup.idToken
+                  ) else {
                 return nil
             }
             if let fKey = flatGroup.identity.nativeKey,
@@ -1381,8 +1865,15 @@ public enum CodexCredentialPolicy {
                fKey != nKey {
                 return nil
             }
+            let flatHasTokenWorkspace = flatGroup.tokenDerivedIdentity.accountId != nil
+            let nestedHasTokenWorkspace = nestedGroup.tokenDerivedIdentity.accountId != nil
             let preferFlat: Bool
-            if flatGroup.accessIssuedAt != nestedGroup.accessIssuedAt {
+            if flatHasTokenWorkspace != nestedHasTokenWorkspace {
+                preferFlat = flatHasTokenWorkspace
+            } else if !flatHasTokenWorkspace && !nestedHasTokenWorkspace {
+                preferFlat = CodexAccountIdentity.tokenIssuedAt(flatGroup.accessToken)
+                    >= CodexAccountIdentity.tokenIssuedAt(nestedGroup.accessToken)
+            } else if flatGroup.accessIssuedAt != nestedGroup.accessIssuedAt {
                 preferFlat = flatGroup.accessIssuedAt > nestedGroup.accessIssuedAt
             } else if let fLR = flatGroup.lastRefreshTime, let nLR = nestedGroup.lastRefreshTime, fLR != nLR {
                 preferFlat = fLR > nLR
@@ -1390,16 +1881,22 @@ public enum CodexCredentialPolicy {
                 preferFlat = true
             }
             selectedGroup = preferFlat ? flatGroup : nestedGroup
+            companionGroup = preferFlat ? nestedGroup : flatGroup
+            selectedIsFlat = preferFlat
         } else if hasFlat {
             guard let flatGroup = validateTokenGroup(container: json, root: json, isFlat: true, hasOtherGroup: false) else {
                 return nil
             }
             selectedGroup = flatGroup
+            companionGroup = nil
+            selectedIsFlat = true
         } else {
             guard let nestedGroup = validateTokenGroup(container: tokens, root: json, isFlat: false, hasOtherGroup: false) else {
                 return nil
             }
             selectedGroup = nestedGroup
+            companionGroup = nil
+            selectedIsFlat = false
         }
 
         let aggregateIdentity = CodexAccountIdentity(authJSON: json)
@@ -1409,21 +1906,98 @@ public enum CodexCredentialPolicy {
             return nil
         }
 
+        let hasFlatRefresh = tokenFields(json).refresh != nil
         let hasCamelNested = tokens["accessToken"] != nil
             || tokens["refreshToken"] != nil
             || tokens["idToken"] != nil
             || tokens["accountId"] != nil
-        let isAlreadyCleanNative = (json["tokens"] is [String: Any])
+        let hasNestedExplicitAccountId = CodexAccountIdentity.explicitAccountId(in: tokens) != nil
+        let rootSuppliesAccountId = CodexAccountIdentity.explicitAccountId(in: json) != nil
+        let isNativeDictionaryShape = (json["tokens"] is [String: Any])
             && (json["auth_mode"] != nil)
             && !hasFlat
             && !hasCamelNested
+        let tokensOnlyIdentity = CodexAccountIdentity(authJSON: ["tokens": tokens])
+        let nestedIdentityIsSelfContained = tokensOnlyIdentity.accountId != nil
+            && tokensOnlyIdentity.matches(selectedGroup.identity)
+            && tokensOnlyIdentity.nativeKey == selectedGroup.identity.nativeKey
+        let isAlreadyCleanNative = isNativeDictionaryShape
+            && !hasFlatRefresh
+            && (hasNestedExplicitAccountId || !rootSuppliesAccountId)
+            && nestedIdentityIsSelfContained
+        let preservesNativeMetadataOnNormalize = isNativeDictionaryShape
+            && !isAlreadyCleanNative
+
+        let effectiveSelection = resolveEffectiveAuthSelection(from: json)
+        var resolvedRefreshToken = selectedGroup.refreshToken
+        var resolvedProvenance = selectedGroup.oauthProvenance
+        if let companionGroup {
+            let companionProvenByTokens = companionGroup.tokenDerivedIdentity.matches(selectedGroup.tokenDerivedIdentity)
+            let companionPair = CodexAccountIdentity.tokenPairIdentities(companionGroup.accessToken, companionGroup.idToken)
+            let companionTokensConflictSelected = companionPair.access.conflicts(with: selectedGroup.identity)
+                || (companionGroup.isWorkspaceSwitched
+                    ? CodexAccountIdentity(accountId: nil, userId: companionPair.id.userId, email: companionPair.id.email).conflicts(with: selectedGroup.identity)
+                    : companionPair.id.conflicts(with: selectedGroup.identity))
+            let selectionAllowsCompanion = effectiveSelection.map {
+                !$0.isApiKeyMode
+                    && !$0.idConflictsWithAccess
+                    && !$0.groupsConflict
+                    && $0.primaryMatchesSecondary
+            } ?? false
+            if companionProvenByTokens && !companionTokensConflictSelected && selectionAllowsCompanion {
+                if resolvedRefreshToken == nil, let companionRefresh = companionGroup.refreshToken {
+                    resolvedRefreshToken = companionRefresh
+                    resolvedProvenance = companionGroup.oauthProvenance
+                } else if resolvedProvenance == nil,
+                          let activeRefresh = resolvedRefreshToken,
+                          companionGroup.refreshToken == activeRefresh {
+                    resolvedProvenance = companionGroup.oauthProvenance
+                }
+            }
+        } else if let selection = effectiveSelection,
+                  !selection.isApiKeyMode,
+                  !selection.idConflictsWithAccess,
+                  selection.flatIsNewer == selectedIsFlat {
+            if resolvedRefreshToken == nil,
+               selection.borrowedRefreshFromSecondary,
+               let borrowedRefresh = selection.refreshToken {
+                resolvedRefreshToken = borrowedRefresh
+                let donorContainer = selectedIsFlat ? tokens : json
+                resolvedProvenance = donorContainer["oauth_provenance"] as? [String: Any]
+            }
+            if resolvedProvenance == nil,
+               !selection.groupsConflict,
+               selection.primaryMatchesSecondary,
+               let activeRefresh = resolvedRefreshToken,
+               selection.secondary.refresh == activeRefresh,
+               (selection.flatIsNewer ? !selection.nestedContainerMetadataConflicts : !selection.rootConflictsWithSelected) {
+                let donorContainer = selectedIsFlat ? tokens : json
+                resolvedProvenance = donorContainer["oauth_provenance"] as? [String: Any]
+            }
+        }
+
+        if let effectiveSelection, !effectiveSelection.isApiKeyMode {
+            if effectiveSelection.idConflictsWithAccess {
+                return nil
+            }
+            if effectiveSelection.refreshToken != resolvedRefreshToken {
+                return nil
+            }
+            if let companionGroup, selectedIsFlat != effectiveSelection.flatIsNewer {
+                guard !effectiveSelection.groupsConflict,
+                      effectiveSelection.primaryMatchesSecondary,
+                      companionGroup.tokenDerivedIdentity.matches(selectedGroup.tokenDerivedIdentity) else {
+                    return nil
+                }
+            }
+        }
 
         return ParsedAuthSnapshot(
             rawData: data,
             rawJSON: json,
             identity: selectedGroup.identity,
             accessToken: selectedGroup.accessToken,
-            refreshToken: selectedGroup.refreshToken,
+            refreshToken: resolvedRefreshToken,
             idToken: selectedGroup.idToken,
             accountId: selectedGroup.accountId,
             email: selectedGroup.email,
@@ -1432,22 +2006,93 @@ public enum CodexCredentialPolicy {
             expiredRaw: selectedGroup.expiredRaw,
             expiredTime: selectedGroup.expiredTime,
             accessIssuedAt: selectedGroup.accessIssuedAt,
-            isAlreadyCleanNative: isAlreadyCleanNative
+            oauthProvenance: resolvedProvenance,
+            isAlreadyCleanNative: isAlreadyCleanNative,
+            preservesNativeMetadataOnNormalize: preservesNativeMetadataOnNormalize,
+            selectedIsFlat: selectedIsFlat
         )
+    }
+
+    private static func validatedExplicitNativeUser(from snapshot: ParsedAuthSnapshot) -> String? {
+        let tokenNativeUser = CodexAccountIdentity.tokenIdentity(snapshot.idToken, includeSubjectFallback: false).userId
+            ?? CodexAccountIdentity.tokenIdentity(snapshot.accessToken, includeSubjectFallback: false).userId
+        guard tokenNativeUser == nil else { return nil }
+        let rawTokens = snapshot.rawJSON["tokens"] as? [String: Any] ?? [:]
+        let flatFirst = snapshot.selectedIsFlat
+        let primaryContainer = flatFirst ? snapshot.rawJSON : rawTokens
+        let secondaryContainer = flatFirst ? rawTokens : snapshot.rawJSON
+        let rawCandidate = nonEmptyString(primaryContainer["chatgpt_user_id"])
+            ?? nonEmptyString(primaryContainer["user_id"])
+            ?? nonEmptyString(secondaryContainer["chatgpt_user_id"])
+            ?? nonEmptyString(secondaryContainer["user_id"])
+        guard let rawCandidate,
+              rawCandidate.lowercased() == snapshot.identity.userId else {
+            return nil
+        }
+        return rawCandidate
+    }
+
+    static func applyExplicitNativeUser(_ explicitUser: String, to dict: inout [String: Any]) {
+        let existingChatgpt = nonEmptyString(dict["chatgpt_user_id"])
+        let existingUser = nonEmptyString(dict["user_id"])
+        if existingChatgpt == nil && existingUser == nil {
+            dict["chatgpt_user_id"] = explicitUser
+        } else {
+            if let existingChatgpt, existingChatgpt.lowercased() == explicitUser.lowercased() {
+                dict["chatgpt_user_id"] = explicitUser
+            }
+            if let existingUser, existingUser.lowercased() == explicitUser.lowercased() {
+                dict["user_id"] = explicitUser
+            }
+        }
     }
 
     private static func buildCleanNativePayload(from snapshot: ParsedAuthSnapshot) -> (Data, [String: Any]) {
         if snapshot.isAlreadyCleanNative {
             return (snapshot.rawData, snapshot.rawJSON)
         }
+        let validatedExplicitNativeUser = Self.validatedExplicitNativeUser(from: snapshot)
+        if snapshot.preservesNativeMetadataOnNormalize,
+           var tokensDict = snapshot.rawJSON["tokens"] as? [String: Any] {
+            var patched = snapshot.rawJSON
+            if let acct = snapshot.accountId, !acct.isEmpty,
+               CodexAccountIdentity.explicitAccountId(in: tokensDict) == nil {
+                tokensDict["account_id"] = acct
+            }
+            if let explicitUser = validatedExplicitNativeUser {
+                Self.applyExplicitNativeUser(explicitUser, to: &tokensDict)
+            }
+            if let rt = snapshot.refreshToken, !rt.isEmpty {
+                tokensDict["refresh_token"] = rt
+            }
+            if let oauthProvenance = snapshot.oauthProvenance {
+                tokensDict["oauth_provenance"] = oauthProvenance
+            } else {
+                tokensDict.removeValue(forKey: "oauth_provenance")
+            }
+            patched["tokens"] = tokensDict
+            patched.removeValue(forKey: "refresh_token")
+            patched.removeValue(forKey: "refreshToken")
+            patched.removeValue(forKey: "oauth_provenance")
+            patched.removeValue(forKey: "flat_last_refresh")
+            let data = (try? JSONSerialization.data(withJSONObject: patched, options: [.prettyPrinted, .sortedKeys])) ?? snapshot.rawData
+            return (data, patched)
+        }
+        var tokensDict: [String: Any] = [
+            "access_token": snapshot.accessToken,
+            "refresh_token": snapshot.refreshToken ?? "",
+            "account_id": snapshot.accountId ?? "",
+            "id_token": snapshot.idToken ?? ""
+        ]
+        if let explicitUser = validatedExplicitNativeUser {
+            tokensDict["chatgpt_user_id"] = explicitUser
+        }
+        if let oauthProvenance = snapshot.oauthProvenance {
+            tokensDict["oauth_provenance"] = oauthProvenance
+        }
         var native: [String: Any] = [
             "auth_mode": (snapshot.rawJSON["auth_mode"] as? String) ?? "chatgpt",
-            "tokens": [
-                "access_token": snapshot.accessToken,
-                "refresh_token": snapshot.refreshToken ?? "",
-                "account_id": snapshot.accountId ?? "",
-                "id_token": snapshot.idToken ?? ""
-            ] as [String: Any],
+            "tokens": tokensDict,
             "last_refresh": snapshot.lastRefreshRaw ?? SharedFormatters.iso8601String(from: Date())
         ]
         if let email = snapshot.email, !email.isEmpty {
@@ -1462,11 +2107,30 @@ public enum CodexCredentialPolicy {
         guard var json = (try? JSONSerialization.jsonObject(with: originalData)) as? [String: Any] else {
             return nil
         }
+        let resolvedBestExpired: String? = {
+            let jwtExp = (CodexAccountIdentity.jwtPayload(best.accessToken)?["exp"] as? NSNumber)?.doubleValue
+            if let expRaw = best.expiredRaw {
+                if let expTime = best.expiredTime, expTime <= Date().timeIntervalSince1970 + 300,
+                   let jwtExp, jwtExp > expTime {
+                    return SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: jwtExp))
+                }
+                return expRaw
+            }
+            if let jwtExp {
+                return SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: jwtExp))
+            }
+            return nil
+        }()
+        let validatedNativeUser = Self.validatedExplicitNativeUser(from: best)
         let hadNested = json["tokens"] is [String: Any]
         if var tokens = json["tokens"] as? [String: Any] {
             tokens["access_token"] = best.accessToken
             tokens.removeValue(forKey: "accessToken")
-            if let rt = best.refreshToken { tokens["refresh_token"] = rt }
+            if let rt = best.refreshToken {
+                tokens["refresh_token"] = rt
+            } else {
+                tokens.removeValue(forKey: "refresh_token")
+            }
             tokens.removeValue(forKey: "refreshToken")
             if let it = best.idToken {
                 tokens["id_token"] = it
@@ -1476,6 +2140,22 @@ public enum CodexCredentialPolicy {
             tokens.removeValue(forKey: "idToken")
             if let acct = best.accountId { tokens["account_id"] = acct }
             tokens.removeValue(forKey: "accountId")
+            tokens.removeValue(forKey: "chatgpt_account_id")
+            if let explicitUser = validatedNativeUser {
+                Self.applyExplicitNativeUser(explicitUser, to: &tokens)
+            }
+            if let bestProvenance = best.oauthProvenance {
+                tokens["oauth_provenance"] = bestProvenance
+            } else {
+                tokens.removeValue(forKey: "oauth_provenance")
+            }
+            if tokens["expired"] != nil {
+                if let exp = resolvedBestExpired {
+                    tokens["expired"] = exp
+                } else {
+                    tokens.removeValue(forKey: "expired")
+                }
+            }
             tokens.removeValue(forKey: "last_refresh")
             json["tokens"] = tokens
         }
@@ -1487,7 +2167,11 @@ public enum CodexCredentialPolicy {
         if hasFlatTokens {
             json["access_token"] = best.accessToken
             json.removeValue(forKey: "accessToken")
-            if let rt = best.refreshToken { json["refresh_token"] = rt }
+            if let rt = best.refreshToken {
+                json["refresh_token"] = rt
+            } else {
+                json.removeValue(forKey: "refresh_token")
+            }
             json.removeValue(forKey: "refreshToken")
             if let it = best.idToken {
                 json["id_token"] = it
@@ -1495,29 +2179,43 @@ public enum CodexCredentialPolicy {
                 json.removeValue(forKey: "id_token")
             }
             json.removeValue(forKey: "idToken")
-            if let acct = best.accountId, json["account_id"] != nil || json["accountId"] != nil {
+            let bestTokenAccount: String? = {
+                let pair = CodexAccountIdentity.tokenPairIdentities(best.accessToken, best.idToken)
+                let switched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+                    accessToken: best.accessToken,
+                    idToken: best.idToken,
+                    explicitAccountId: best.accountId
+                )
+                return pair.access.accountId ?? (switched ? nil : pair.id.accountId)
+            }()
+            if let acct = best.accountId,
+               bestTokenAccount == nil
+                   || json["account_id"] != nil || json["accountId"] != nil || json["chatgpt_account_id"] != nil
+                   || CodexAccountIdentity.isWorkspaceSwitchedTokenPair(accessToken: best.accessToken, idToken: best.idToken, explicitAccountId: acct) {
                 json["account_id"] = acct
                 json.removeValue(forKey: "accountId")
+                json.removeValue(forKey: "chatgpt_account_id")
             }
+            if let explicitUser = validatedNativeUser {
+                Self.applyExplicitNativeUser(explicitUser, to: &json)
+            }
+            if let bestProvenance = best.oauthProvenance {
+                json["oauth_provenance"] = bestProvenance
+            } else {
+                json.removeValue(forKey: "oauth_provenance")
+            }
+        } else if hadNested {
+            json.removeValue(forKey: "refresh_token")
+            json.removeValue(forKey: "refreshToken")
+            json.removeValue(forKey: "oauth_provenance")
         }
         json.removeValue(forKey: "flat_last_refresh")
         if let lr = best.lastRefreshRaw {
             json["last_refresh"] = lr
         }
         if json["expired"] != nil {
-            let jwtExp = (CodexAccountIdentity.jwtPayload(best.accessToken)?["exp"] as? NSNumber)?.doubleValue
-            let validBestExpired: String? = {
-                guard let expRaw = best.expiredRaw else { return nil }
-                if let expTime = best.expiredTime, expTime <= Date().timeIntervalSince1970 + 300,
-                   let jwtExp, jwtExp > expTime {
-                    return nil
-                }
-                return expRaw
-            }()
-            if let exp = validBestExpired {
+            if let exp = resolvedBestExpired {
                 json["expired"] = exp
-            } else if let jwtExp {
-                json["expired"] = SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: jwtExp))
             } else {
                 json.removeValue(forKey: "expired")
             }
@@ -1525,13 +2223,38 @@ public enum CodexCredentialPolicy {
         guard let healedData = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]),
               let healedSnapshot = parseAuthSnapshot(from: healedData),
               healedSnapshot.identity.matches(best.identity),
+              healedSnapshot.refreshToken == best.refreshToken,
+              resolveEffectiveAuthSelection(from: json)?.refreshToken == best.refreshToken,
               CodexAccountIdentity(authJSON: json).matches(best.identity) else {
             return nil
         }
         return healedData
     }
 
-    private static func nonEmptyString(_ value: Any?) -> String? {
+    /// Case-sensitive legacy JWT `sub` extracted only when the token pair carries no native user ID.
+    static func legacyOnlySubject(accessToken: String?, idToken: String?) -> String? {
+        let accessNative = CodexAccountIdentity.tokenIdentity(accessToken, includeSubjectFallback: false).userId
+        let idNative = CodexAccountIdentity.tokenIdentity(idToken, includeSubjectFallback: false).userId
+        guard accessNative == nil && idNative == nil else { return nil }
+        let raw = (CodexAccountIdentity.jwtPayload(idToken)?["sub"] as? String)
+            ?? (CodexAccountIdentity.jwtPayload(accessToken)?["sub"] as? String)
+        return nonEmptyString(raw)
+    }
+
+    static func legacySubjectsConflict(
+        lhsAccess: String?,
+        lhsId: String?,
+        rhsAccess: String?,
+        rhsId: String?
+    ) -> Bool {
+        guard let lhsSub = legacyOnlySubject(accessToken: lhsAccess, idToken: lhsId),
+              let rhsSub = legacyOnlySubject(accessToken: rhsAccess, idToken: rhsId) else {
+            return false
+        }
+        return lhsSub != rhsSub
+    }
+
+    static func nonEmptyString(_ value: Any?) -> String? {
         guard let str = value as? String else { return nil }
         let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
@@ -2150,6 +2873,27 @@ public enum CodexCredentialPolicy {
         return authRestored && backupRestored && stashRestored
     }
 
+    static func codexAuthLockBases(for paths: [String], homeDirectory: String) -> [String] {
+        let native = "\(homeDirectory)/.codex/auth.json"
+        let nativeBak = "\(homeDirectory)/.codex/auth.json.bak"
+        let nativeNorm = AccountCredentialStore.normalizedAuthFilePath(native)
+        let nativeBakNorm = AccountCredentialStore.normalizedAuthFilePath(nativeBak)
+        var unique = Set<String>()
+        for rawPath in paths {
+            let expanded = NSString(string: rawPath).expandingTildeInPath
+            guard !isLegacyCPAArchivePath(expanded, homeDirectory: homeDirectory) else { continue }
+            let norm = AccountCredentialStore.normalizedAuthFilePath(expanded)
+            let candidate = (norm == nativeNorm || norm == nativeBakNorm) ? native : expanded
+            let resolved = URL(fileURLWithPath: candidate)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            guard !isLegacyCPAArchivePath(resolved, homeDirectory: homeDirectory) else { continue }
+            unique.insert(resolved)
+        }
+        return unique.sorted()
+    }
+
     /// Acquires the shared cross-process advisory flock used by Codex OAuth refresh and account switching.
     public static func withCodexAuthFileLock<T: Sendable>(
         paths: [String],
@@ -2157,57 +2901,60 @@ public enum CodexCredentialPolicy {
         timeoutSeconds: Double = 20,
         operation: @Sendable () async throws -> T
     ) async throws -> T {
-        let lockable = paths.filter { !isLegacyCPAArchivePath($0, homeDirectory: homeDirectory) }
-        guard !lockable.isEmpty else {
+        let lockBases = Self.codexAuthLockBases(for: paths, homeDirectory: homeDirectory)
+        guard !lockBases.isEmpty else {
             return try await operation()
-        }
-        let native = "\(homeDirectory)/.codex/auth.json"
-        let nativePath = AccountCredentialStore.normalizedAuthFilePath(native)
-        let nativeIsShared = lockable.contains { AccountCredentialStore.normalizedAuthFilePath($0) == nativePath }
-        // Linked copies may arrive in a different order in another process.
-        let bases = (nativeIsShared ? [native] : lockable).map {
-            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
-        }
-        let lockBase = bases.sorted()[0]
-        guard !isLegacyCPAArchivePath(lockBase, homeDirectory: homeDirectory) else {
-            return try await operation()
-        }
-        let lockDir = (lockBase as NSString).deletingLastPathComponent
-        if !FileManager.default.fileExists(atPath: lockDir) {
-            try FileManager.default.createDirectory(
-                atPath: lockDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        }
-        let fd = open(lockBase + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw ProviderError("refresh_lock_failed", "Cannot open the Codex credential refresh lock.")
-        }
-        if case .failed(let err) = Self.tightenOpenRegularFilePermissions(fd: fd) {
-            Self.policyLog.warning("Could not tighten Codex refresh lock permissions errno=\(err, privacy: .public)")
         }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var acquiredFDs: [Int32] = []
+        acquiredFDs.reserveCapacity(lockBases.count)
+        func releaseAllLocks() {
+            for fd in acquiredFDs.reversed() {
+                _ = flock(fd, LOCK_UN)
+                close(fd)
+            }
+            acquiredFDs.removeAll()
+        }
         do {
-            while true {
-                try Task.checkCancellation()
-                if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
-                guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
-                    throw ProviderError("refresh_lock_failed", "Cannot acquire the Codex credential refresh lock.")
+            for lockBase in lockBases {
+                let lockDir = (lockBase as NSString).deletingLastPathComponent
+                if !FileManager.default.fileExists(atPath: lockDir) {
+                    try FileManager.default.createDirectory(
+                        atPath: lockDir,
+                        withIntermediateDirectories: true,
+                        attributes: [.posixPermissions: 0o700]
+                    )
                 }
-                guard Date() < deadline else {
-                    throw ProviderError("refresh_lock_timeout", "Another process is refreshing Codex credentials. Try again shortly.")
+                let fd = open(lockBase + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                guard fd >= 0 else {
+                    throw ProviderError("refresh_lock_failed", "Cannot open the Codex credential refresh lock.")
                 }
-                try await Task.sleep(nanoseconds: 50_000_000)
+                if case .failed(let err) = Self.tightenOpenRegularFilePermissions(fd: fd) {
+                    Self.policyLog.warning("Could not tighten Codex refresh lock permissions errno=\(err, privacy: .public)")
+                }
+                do {
+                    while true {
+                        try Task.checkCancellation()
+                        if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
+                        guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
+                            throw ProviderError("refresh_lock_failed", "Cannot acquire the Codex credential refresh lock.")
+                        }
+                        guard Date() < deadline else {
+                            throw ProviderError("refresh_lock_timeout", "Another process is refreshing Codex credentials. Try again shortly.")
+                        }
+                        try await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                } catch {
+                    close(fd)
+                    throw error
+                }
+                acquiredFDs.append(fd)
             }
         } catch {
-            close(fd)
+            releaseAllLocks()
             throw error
         }
-        defer {
-            _ = flock(fd, LOCK_UN)
-            close(fd)
-        }
+        defer { releaseAllLocks() }
         return try await operation()
     }
 
@@ -2520,7 +3267,13 @@ public enum CodexCredentialPolicy {
         let idToken: String?
         let flatIsNewer: Bool
         let groupsConflict: Bool
+        let rootConflictsWithSelected: Bool
+        let nestedContainerMetadataConflicts: Bool
+        let primaryMatchesSecondary: Bool
+        let borrowedRefreshFromSecondary: Bool
+        let borrowedIdFromSecondary: Bool
         let idConflictsWithAccess: Bool
+        let isWorkspaceSwitched: Bool
         let primary: TokenFields
         let secondary: TokenFields
         let nestedDict: [String: Any]
@@ -2540,22 +3293,114 @@ public enum CodexCredentialPolicy {
         _ group: TokenFields,
         container: [String: Any],
         root: [String: Any],
-        includeRootEmail: Bool
+        includeRootEmail: Bool,
+        allowRootAccountFallback: Bool = true,
+        isFlatContainer: Bool = false,
+        allowContainerAccount: Bool = true
     ) -> CodexAccountIdentity {
+        let containerAcct = allowContainerAccount
+            ? CodexAccountIdentity.explicitAccountId(in: container)
+            : nil
+        let rootAcct = allowRootAccountFallback ? CodexAccountIdentity.explicitAccountId(in: root) : nil
         var synthetic: [String: Any] = [:]
-        if let acct = container["account_id"] ?? container["accountId"] ?? root["account_id"] ?? root["accountId"] ?? root["chatgpt_account_id"] {
+        if let acct = containerAcct ?? rootAcct {
             synthetic["account_id"] = acct
         }
         if includeRootEmail, let email = root["email"] {
+            synthetic["email"] = email
+        } else if !isFlatContainer, let email = container["email"] {
             synthetic["email"] = email
         }
         var tok: [String: Any] = [:]
         if let access = group.access { tok["access_token"] = access }
         if let refresh = group.refresh { tok["refresh_token"] = refresh }
         if let id = group.id { tok["id_token"] = id }
-        if let acct = container["account_id"] ?? container["accountId"] { tok["account_id"] = acct }
+        if let acct = containerAcct { tok["account_id"] = acct }
         synthetic["tokens"] = tok
         return CodexAccountIdentity(authJSON: synthetic)
+    }
+
+    static func effectiveIdentity(
+        from json: [String: Any],
+        selection: EffectiveAuthSelection
+    ) -> CodexAccountIdentity {
+        let selectedContainer = selection.flatIsNewer ? json : selection.nestedDict
+        let selectedGroup = TokenFields(
+            access: selection.accessToken,
+            refresh: selection.refreshToken,
+            id: selection.idToken
+        )
+        let secondaryHasAny = selection.secondary.access != nil
+            || selection.secondary.id != nil
+            || selection.secondary.refresh != nil
+        let selectedContainerConflicts = selection.flatIsNewer
+            ? selection.rootConflictsWithSelected
+            : selection.nestedContainerMetadataConflicts
+        let allowSelectedContainerNativeUser = !selection.groupsConflict
+            && !selection.idConflictsWithAccess
+            && !selectedContainerConflicts
+            && !selection.rootConflictsWithSelected
+        let secondarySharesPrimaryTokenIdentity: Bool = {
+            guard secondaryHasAny, !selection.primaryMatchesSecondary else { return true }
+            let primaryPair = CodexAccountIdentity.tokenPairIdentities(selection.accessToken, selection.idToken)
+            let primaryToken = CodexAccountIdentity(
+                accountId: primaryPair.access.accountId ?? (selection.isWorkspaceSwitched ? nil : primaryPair.id.accountId),
+                userId: primaryPair.access.userId ?? primaryPair.id.userId,
+                email: primaryPair.access.email ?? primaryPair.id.email
+            )
+            let secondaryPair = CodexAccountIdentity.tokenPairIdentities(selection.secondary.access, selection.secondary.id)
+            let secondaryToken = CodexAccountIdentity(
+                accountId: secondaryPair.access.accountId ?? secondaryPair.id.accountId,
+                userId: secondaryPair.access.userId ?? secondaryPair.id.userId,
+                email: secondaryPair.access.email ?? secondaryPair.id.email
+            )
+            guard !primaryToken.conflicts(with: secondaryToken) else { return false }
+            if let lu = primaryToken.userId, let ru = secondaryToken.userId, lu == ru { return true }
+            if let le = primaryToken.email, let re = secondaryToken.email, le == re { return true }
+            if let la = primaryToken.accountId, let ra = secondaryToken.accountId, la == ra { return true }
+            return false
+        }()
+        let allowRootIdentityFallback = allowSelectedContainerNativeUser
+            && (!secondaryHasAny || selection.primaryMatchesSecondary)
+        let allowRootNativeUserFallback = allowSelectedContainerNativeUser
+            && secondarySharesPrimaryTokenIdentity
+        let base = tokenGroupIdentity(
+            selectedGroup,
+            container: selectedContainerConflicts ? [:] : selectedContainer,
+            root: json,
+            includeRootEmail: allowRootIdentityFallback,
+            allowRootAccountFallback: allowRootIdentityFallback,
+            isFlatContainer: selection.flatIsNewer,
+            allowContainerAccount: !selectedContainerConflicts
+        )
+        let tokenNativeUser = CodexAccountIdentity.tokenIdentity(selection.idToken, includeSubjectFallback: false).userId
+            ?? CodexAccountIdentity.tokenIdentity(selection.accessToken, includeSubjectFallback: false).userId
+        let containerNativeUser = allowSelectedContainerNativeUser
+            ? (nonEmptyString(selectedContainer["chatgpt_user_id"])
+                ?? nonEmptyString(selectedContainer["user_id"]))
+            : nil
+        let rootNativeUser = allowRootNativeUserFallback
+            ? (nonEmptyString(json["chatgpt_user_id"])
+                ?? nonEmptyString(json["user_id"]))
+            : nil
+        return CodexAccountIdentity(
+            accountId: base.accountId,
+            userId: tokenNativeUser ?? containerNativeUser ?? rootNativeUser ?? base.userId,
+            email: base.email
+        )
+    }
+
+    static func effectiveExpiryRaw(
+        container: [String: Any],
+        root: [String: Any],
+        isFlatGroup: Bool
+    ) -> String? {
+        let flatFields = tokenFields(root)
+        let hasIndependentFlatGroup = !isFlatGroup
+            && (flatFields.access != nil || flatFields.refresh != nil)
+            && nonEmptyString(container["last_refresh"]) != nil
+        return nonEmptyString(container["expired"])
+            ?? (hasIndependentFlatGroup ? nil : nonEmptyString(root["expired"]))
     }
 
     static func groupNeedsRefresh(
@@ -2568,7 +3413,7 @@ public enum CodexCredentialPolicy {
         let lastRefreshRaw = nonEmptyString(container[groupLastRefreshKey])
             ?? nonEmptyString(container["last_refresh"])
             ?? nonEmptyString(root["last_refresh"])
-        let expiryRaw = nonEmptyString(container["expired"]) ?? nonEmptyString(root["expired"])
+        let expiryRaw = effectiveExpiryRaw(container: container, root: root, isFlatGroup: isFlatGroup)
         let lastRefresh = lastRefreshRaw.flatMap(SharedFormatters.parseISO8601)
         let expiryDate = expiryRaw.flatMap(SharedFormatters.parseISO8601)
         var refreshNeeded: Bool
@@ -2599,7 +3444,13 @@ public enum CodexCredentialPolicy {
                 idToken: nil,
                 flatIsNewer: true,
                 groupsConflict: false,
+                rootConflictsWithSelected: false,
+                nestedContainerMetadataConflicts: false,
+                primaryMatchesSecondary: false,
+                borrowedRefreshFromSecondary: false,
+                borrowedIdFromSecondary: false,
                 idConflictsWithAccess: false,
+                isWorkspaceSwitched: false,
                 primary: TokenFields(access: apiKey, refresh: nil, id: nil),
                 secondary: empty,
                 nestedDict: [:]
@@ -2611,6 +3462,8 @@ public enum CodexCredentialPolicy {
         let flat = tokenFields(json)
         let hasFlat = flat.access != nil || flat.id != nil
         let hasNested = nested.access != nil || nested.id != nil
+        let hasFlatAny = hasFlat || flat.refresh != nil
+        let hasNestedAny = hasNested || nested.refresh != nil
         let flatIsNewer: Bool
         if hasFlat && hasNested {
             flatIsNewer = CodexAccountIdentity.tokenIssuedAt(flat.access) >= CodexAccountIdentity.tokenIssuedAt(nested.access)
@@ -2620,19 +3473,223 @@ public enum CodexCredentialPolicy {
         let primary = flatIsNewer ? flat : nested
         let secondary = flatIsNewer ? nested : flat
 
-        let nestedIdentity = tokenGroupIdentity(nested, container: nestedDict, root: json, includeRootEmail: !hasFlat)
-        let flatIdentity = tokenGroupIdentity(flat, container: json, root: json, includeRootEmail: !hasNested)
-        let groupsConflict = hasFlat && hasNested && nestedIdentity.conflicts(with: flatIdentity)
+        let nestedExplicitIdentity = CodexAccountIdentity(
+            accountId: CodexAccountIdentity.explicitAccountId(in: nestedDict),
+            userId: nonEmptyString(nestedDict["chatgpt_user_id"]) ?? nonEmptyString(nestedDict["user_id"]),
+            email: nonEmptyString(nestedDict["email"])
+        )
+        let nestedExplicitAccountId = CodexAccountIdentity.explicitAccountId(in: nestedDict)
+        let nestedWorkspaceSwitched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+            accessToken: nested.access,
+            idToken: nested.id,
+            explicitAccountId: nestedExplicitAccountId
+        )
+        let nestedPair = CodexAccountIdentity.tokenPairIdentities(nested.access, nested.id)
+        let nestedAccessNative = CodexAccountIdentity.tokenIdentity(nested.access, includeSubjectFallback: false)
+        let nestedIdNative = CodexAccountIdentity.tokenIdentity(nested.id, includeSubjectFallback: false)
+        let nestedTokenOwnIdentity = CodexAccountIdentity(
+            accountId: nestedPair.access.accountId ?? (nestedWorkspaceSwitched ? nil : nestedPair.id.accountId),
+            userId: nestedPair.access.userId ?? nestedPair.id.userId,
+            email: nestedPair.access.email ?? nestedPair.id.email
+        )
+        let nestedTokenOwnNativeIdentity = CodexAccountIdentity(
+            accountId: nestedAccessNative.accountId ?? (nestedWorkspaceSwitched ? nil : nestedIdNative.accountId),
+            userId: nestedAccessNative.userId ?? nestedIdNative.userId,
+            email: nestedAccessNative.email ?? nestedIdNative.email
+        )
+        let nestedContainerMetadataConflicts = nestedExplicitIdentity.conflicts(with: nestedTokenOwnNativeIdentity)
+        let nestedIdentity = tokenGroupIdentity(
+            nested,
+            container: nestedContainerMetadataConflicts ? [:] : nestedDict,
+            root: json,
+            includeRootEmail: !hasFlatAny && !nestedContainerMetadataConflicts,
+            allowRootAccountFallback: !hasFlatAny && !nestedContainerMetadataConflicts
+        )
+        let flatExplicitIdentity = CodexAccountIdentity(
+            accountId: CodexAccountIdentity.explicitAccountId(in: json),
+            userId: nonEmptyString(json["chatgpt_user_id"]) ?? nonEmptyString(json["user_id"]),
+            email: nonEmptyString(json["email"])
+        )
+        let flatExplicitAccountId = CodexAccountIdentity.explicitAccountId(in: json)
+        let flatWorkspaceSwitched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+            accessToken: flat.access,
+            idToken: flat.id,
+            explicitAccountId: flatExplicitAccountId
+        )
+        let flatPair = CodexAccountIdentity.tokenPairIdentities(flat.access, flat.id)
+        let flatAccessNative = CodexAccountIdentity.tokenIdentity(flat.access, includeSubjectFallback: false)
+        let flatIdNative = CodexAccountIdentity.tokenIdentity(flat.id, includeSubjectFallback: false)
+        let flatTokenOwnIdentity = CodexAccountIdentity(
+            accountId: flatPair.access.accountId ?? (flatWorkspaceSwitched ? nil : flatPair.id.accountId),
+            userId: flatPair.access.userId ?? flatPair.id.userId,
+            email: flatPair.access.email ?? flatPair.id.email
+        )
+        let flatTokenOwnNativeIdentity = CodexAccountIdentity(
+            accountId: flatAccessNative.accountId ?? (flatWorkspaceSwitched ? nil : flatIdNative.accountId),
+            userId: flatAccessNative.userId ?? flatIdNative.userId,
+            email: flatAccessNative.email ?? flatIdNative.email
+        )
+        let flatRootMetadataConflicts = flatExplicitIdentity.conflicts(with: flatTokenOwnNativeIdentity)
+        let flatIdentity = tokenGroupIdentity(
+            flat,
+            container: json,
+            root: json,
+            includeRootEmail: !hasNestedAny && !flatRootMetadataConflicts,
+            allowRootAccountFallback: !flatRootMetadataConflicts,
+            isFlatContainer: true,
+            allowContainerAccount: !flatRootMetadataConflicts
+        )
+        let primaryIdentity = flatIsNewer ? flatIdentity : nestedIdentity
+        let secondaryIdentity = flatIsNewer ? nestedIdentity : flatIdentity
+        let secondaryExplicitIdentity = flatIsNewer ? nestedExplicitIdentity : flatExplicitIdentity
+        let secondaryContainer = flatIsNewer ? nestedDict : json
+        let secondaryExplicitAccountId = CodexAccountIdentity.explicitAccountId(in: secondaryContainer)
+        let secondaryWorkspaceSwitched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+            accessToken: secondary.access,
+            idToken: secondary.id,
+            explicitAccountId: secondaryExplicitAccountId
+        )
+        let secondaryPair = CodexAccountIdentity.tokenPairIdentities(secondary.access, secondary.id)
+        let secondaryContainerMetadataConflicts = flatIsNewer
+            ? nestedContainerMetadataConflicts
+            : flatRootMetadataConflicts
+        let secondarySwitchedIdUserEmail = CodexAccountIdentity(
+            accountId: nil,
+            userId: secondaryPair.id.userId,
+            email: secondaryPair.id.email
+        )
+        let secondaryHasInternalConflict = secondary.access != nil
+            && secondary.id != nil
+            && ((secondaryPair.access.conflicts(with: secondaryPair.id)
+                && !secondaryWorkspaceSwitched)
+                || legacySubjectsConflict(lhsAccess: secondary.access, lhsId: nil, rhsAccess: secondary.id, rhsId: nil))
+        let secondaryTokensConflictPrimary = secondaryPair.access.conflicts(with: primaryIdentity)
+            || (secondaryWorkspaceSwitched
+                ? secondarySwitchedIdUserEmail.conflicts(with: primaryIdentity)
+                : secondaryPair.id.conflicts(with: primaryIdentity))
+        let secondaryAccessNative = CodexAccountIdentity.tokenIdentity(secondary.access, includeSubjectFallback: false)
+        let secondaryIdNative = CodexAccountIdentity.tokenIdentity(secondary.id, includeSubjectFallback: false)
+        let secondarySwitchedIdNativeUserEmail = CodexAccountIdentity(
+            accountId: nil,
+            userId: secondaryIdNative.userId,
+            email: secondaryIdNative.email
+        )
+        let secondaryTokensConflictExplicit = secondaryAccessNative.conflicts(with: secondaryExplicitIdentity)
+            || (secondaryWorkspaceSwitched
+                ? secondarySwitchedIdNativeUserEmail.conflicts(with: secondaryExplicitIdentity)
+                : secondaryIdNative.conflicts(with: secondaryExplicitIdentity))
+        let secondaryIsUnusableDonor = secondaryHasInternalConflict
+            || secondaryContainerMetadataConflicts
+            || secondaryTokensConflictPrimary
+            || secondaryTokensConflictExplicit
+        let explicitContainersConflict = flatIsNewer
+            ? (!flatRootMetadataConflicts && nestedExplicitIdentity.conflicts(with: flatExplicitIdentity))
+            : (!nestedContainerMetadataConflicts && flatExplicitIdentity.conflicts(with: nestedExplicitIdentity))
+        let flatIdentityNativeOnly = CodexAccountIdentity(
+            accountId: flatIdentity.accountId,
+            userId: flatTokenOwnNativeIdentity.userId,
+            email: flatIdentity.email
+        )
+        let nestedIdentityNativeOnly = CodexAccountIdentity(
+            accountId: nestedIdentity.accountId,
+            userId: nestedTokenOwnNativeIdentity.userId,
+            email: nestedIdentity.email
+        )
+        let groupsConflict = (hasFlatAny && hasNestedAny && (
+            nestedIdentity.conflicts(with: flatIdentity)
+            || legacySubjectsConflict(lhsAccess: flat.access, lhsId: flat.id, rhsAccess: nested.access, rhsId: nested.id)
+            || (flatIsNewer
+                ? nestedExplicitIdentity.conflicts(with: flatIdentityNativeOnly)
+                : flatExplicitIdentity.conflicts(with: nestedIdentityNativeOnly))
+            || explicitContainersConflict
+            || secondaryTokensConflictPrimary
+        ))
+        let nestedOwnIdentity = tokenGroupIdentity(
+            nested,
+            container: nestedDict,
+            root: json,
+            includeRootEmail: false,
+            allowRootAccountFallback: false
+        )
+        let nestedAccessIdentity = CodexAccountIdentity.tokenIdentity(nested.access, includeSubjectFallback: false)
+        let nestedSwitchedTokenPairNativeIdentity = CodexAccountIdentity(
+            accountId: nestedAccessNative.accountId,
+            userId: nestedAccessNative.userId ?? nestedIdNative.userId,
+            email: nestedAccessNative.email ?? nestedIdNative.email
+        )
+        let nestedOwnNativeIdentity = CodexAccountIdentity(
+            accountId: nestedOwnIdentity.accountId,
+            userId: nestedAccessNative.userId ?? nestedIdNative.userId,
+            email: nestedOwnIdentity.email
+        )
+        let rootConflictsWithSelected = flatIsNewer
+            ? flatRootMetadataConflicts
+            : (flatExplicitIdentity.conflicts(with: nestedOwnNativeIdentity)
+                || flatExplicitIdentity.conflicts(with: nestedAccessIdentity)
+                || flatExplicitIdentity.conflicts(with: nestedSwitchedTokenPairNativeIdentity)
+                || (!nestedContainerMetadataConflicts && flatExplicitIdentity.conflicts(with: nestedExplicitIdentity)))
+        let secondaryHasTokens = secondary.access != nil || secondary.id != nil
+        let secondaryTokenDerivedIdentity = CodexAccountIdentity(
+            accountId: secondaryPair.access.accountId
+                ?? (secondaryWorkspaceSwitched ? nil : secondaryPair.id.accountId),
+            userId: secondaryPair.access.userId ?? secondaryPair.id.userId,
+            email: secondaryPair.access.email ?? secondaryPair.id.email
+        )
+        let primaryHasTokens = primary.access != nil || primary.id != nil
+        let primaryTokenDerivedIdentity = flatIsNewer ? flatTokenOwnIdentity : nestedTokenOwnIdentity
+        let primaryDonorMatchIdentity = primaryHasTokens ? primaryTokenDerivedIdentity : primaryIdentity
+        let primaryMatchesSecondary = !secondaryIsUnusableDonor && (
+            secondaryHasTokens
+                ? secondaryTokenDerivedIdentity.matches(primaryDonorMatchIdentity)
+                : secondaryExplicitIdentity.matches(primaryDonorMatchIdentity)
+        )
 
         guard let accessToken = primary.access ?? (groupsConflict ? nil : secondary.access) else {
             return nil
         }
 
-        let refreshToken = primary.refresh ?? (groupsConflict ? nil : secondary.refresh)
-        let candidateIdToken = primary.id ?? (groupsConflict ? nil : secondary.id)
+        let canBorrowSecondary = !groupsConflict
+            && !secondaryIsUnusableDonor
+            && primaryMatchesSecondary
+            && !primaryIdentity.conflicts(with: secondaryIdentity)
+            && !primaryIdentity.conflicts(with: secondaryExplicitIdentity)
+        let borrowedRefreshFromSecondary = primary.refresh == nil && canBorrowSecondary && secondary.refresh != nil
+        let refreshToken = primary.refresh ?? (canBorrowSecondary ? secondary.refresh : nil)
+        let selectedContainer = flatIsNewer ? json : nestedDict
+        let selectedContainerConflicts = flatIsNewer
+            ? rootConflictsWithSelected
+            : nestedContainerMetadataConflicts
+        let selectedExplicitAccountId = selectedContainerConflicts
+            ? nil
+            : (CodexAccountIdentity.explicitAccountId(in: selectedContainer)
+                ?? (!groupsConflict && !rootConflictsWithSelected && !(hasFlatAny && hasNestedAny)
+                    ? CodexAccountIdentity.explicitAccountId(in: json)
+                    : nil))
+        let borrowedIdCandidate: String? = {
+            guard primary.id == nil, canBorrowSecondary, let secId = secondary.id else { return nil }
+            let borrowedPair = CodexAccountIdentity.tokenPairIdentities(accessToken, secId)
+            let borrowedSwitched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+                accessToken: accessToken,
+                idToken: secId,
+                explicitAccountId: selectedExplicitAccountId
+            )
+            if (borrowedPair.access.conflicts(with: borrowedPair.id) && !borrowedSwitched)
+                || legacySubjectsConflict(lhsAccess: accessToken, lhsId: nil, rhsAccess: secId, rhsId: nil) {
+                return nil
+            }
+            return secId
+        }()
+        let candidateIdToken = primary.id ?? borrowedIdCandidate
+        let isWorkspaceSwitched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+            accessToken: accessToken,
+            idToken: candidateIdToken,
+            explicitAccountId: selectedExplicitAccountId
+        )
         let primaryIdentities = CodexAccountIdentity.tokenPairIdentities(accessToken, candidateIdToken)
         let idConflictsWithAccess = candidateIdToken != nil
-            && primaryIdentities.access.conflicts(with: primaryIdentities.id)
+            && ((primaryIdentities.access.conflicts(with: primaryIdentities.id)
+                && !isWorkspaceSwitched)
+                || legacySubjectsConflict(lhsAccess: accessToken, lhsId: nil, rhsAccess: candidateIdToken, rhsId: nil))
         let idToken = idConflictsWithAccess ? nil : candidateIdToken
 
         return EffectiveAuthSelection(
@@ -2642,7 +3699,13 @@ public enum CodexCredentialPolicy {
             idToken: idToken,
             flatIsNewer: flatIsNewer,
             groupsConflict: groupsConflict,
+            rootConflictsWithSelected: rootConflictsWithSelected,
+            nestedContainerMetadataConflicts: nestedContainerMetadataConflicts,
+            primaryMatchesSecondary: primaryMatchesSecondary,
+            borrowedRefreshFromSecondary: borrowedRefreshFromSecondary,
+            borrowedIdFromSecondary: primary.id == nil && borrowedIdCandidate != nil && !idConflictsWithAccess,
             idConflictsWithAccess: idConflictsWithAccess,
+            isWorkspaceSwitched: isWorkspaceSwitched,
             primary: primary,
             secondary: secondary,
             nestedDict: nestedDict
@@ -2841,6 +3904,7 @@ enum CodexRefreshGuardStore {
     struct ArchivedExactChainTable: Codable, Equatable, Sendable {
         static let digestByteCount = 16
         static let recordByteCount = 40 // 16B rt16 + 16B at16 + 8B little-endian Double bits
+        static let zeroDigest16 = Data(repeating: 0, count: digestByteCount)
 
         var data: Data
 
@@ -2890,11 +3954,14 @@ enum CodexRefreshGuardStore {
         }
 
         func matchesExactPair(_ chain: BurnedChainRecord) -> Bool {
-            guard let rt16 = Self.digest16(fromHex: chain.refreshTokenDigest),
-                  let at16 = Self.digest16(fromHex: chain.accessTokenDigest),
+            let rtOpt = Self.digest16(fromHex: chain.refreshTokenDigest)
+            let atOpt = Self.digest16(fromHex: chain.accessTokenDigest)
+            guard (rtOpt != nil || atOpt != nil),
                   data.count >= Self.recordByteCount else {
                 return false
             }
+            let rt16 = rtOpt ?? Self.zeroDigest16
+            let at16 = atOpt ?? Self.zeroDigest16
             var offset = 0
             while offset + Self.recordByteCount <= data.count {
                 if data[offset..<(offset + 16)] == rt16 && data[(offset + 16)..<(offset + 32)] == at16 {
@@ -2906,8 +3973,8 @@ enum CodexRefreshGuardStore {
         }
 
         func matches(accessDigest: String?, refreshDigest: String?) -> Bool {
-            let at16 = accessDigest.flatMap(Self.digest16(fromHex:))
-            let rt16 = refreshDigest.flatMap(Self.digest16(fromHex:))
+            let at16 = accessDigest.flatMap(Self.digest16(fromHex:)).flatMap { $0 == Self.zeroDigest16 ? nil : $0 }
+            let rt16 = refreshDigest.flatMap(Self.digest16(fromHex:)).flatMap { $0 == Self.zeroDigest16 ? nil : $0 }
             guard (at16 != nil || rt16 != nil), data.count >= Self.recordByteCount else {
                 return false
             }
@@ -2926,9 +3993,13 @@ enum CodexRefreshGuardStore {
 
         mutating func append(_ record: BurnedChainRecord, fallbackIssuedAt: Double) {
             guard !matchesExactPair(record) else { return }
-            let rt16 = Self.digest16(fromHex: record.refreshTokenDigest) ?? Data(repeating: 0, count: Self.digestByteCount)
-            let at16 = Self.digest16(fromHex: record.accessTokenDigest) ?? Data(repeating: 0, count: Self.digestByteCount)
-            let issuedAt = (record.accessTokenIssuedAt.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? fallbackIssuedAt
+            let rtOpt = Self.digest16(fromHex: record.refreshTokenDigest)
+            let atOpt = Self.digest16(fromHex: record.accessTokenDigest)
+            let rt16 = rtOpt ?? Self.zeroDigest16
+            let at16 = atOpt ?? Self.zeroDigest16
+            let issuedAt = atOpt != nil
+                ? ((record.accessTokenIssuedAt.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? fallbackIssuedAt)
+                : 0
             data.append(rt16)
             data.append(at16)
             data.append(Self.encodeDoubleLE(issuedAt))
@@ -3031,6 +4102,17 @@ enum CodexRefreshGuardStore {
     struct DispatchRecordResult: Equatable, Sendable {
         let wasPreviouslyBurned: Bool
         let wasVerifiedRecovery: Bool
+        let removedSameAccessVerifiedChains: [BurnedChainRecord]
+
+        init(
+            wasPreviouslyBurned: Bool,
+            wasVerifiedRecovery: Bool,
+            removedSameAccessVerifiedChains: [BurnedChainRecord] = []
+        ) {
+            self.wasPreviouslyBurned = wasPreviouslyBurned
+            self.wasVerifiedRecovery = wasVerifiedRecovery
+            self.removedSameAccessVerifiedChains = removedSameAccessVerifiedChains
+        }
     }
 
     struct Entry: Codable, Equatable, Sendable {
@@ -3226,8 +4308,8 @@ enum CodexRefreshGuardStore {
 
         func matchesExactBurned(accessDigest: String?, refreshDigest: String?) -> Bool {
             if burnedChains.contains(where: {
-                (accessDigest != nil && $0.accessTokenDigest == accessDigest)
-                    || (refreshDigest != nil && !refreshDigest!.isEmpty && $0.refreshTokenDigest == refreshDigest)
+                (accessDigest != nil && !accessDigest!.isEmpty && !$0.accessTokenDigest.isEmpty && $0.accessTokenDigest == accessDigest)
+                    || (refreshDigest != nil && !refreshDigest!.isEmpty && !$0.refreshTokenDigest.isEmpty && $0.refreshTokenDigest == refreshDigest)
             }) {
                 return true
             }
@@ -3236,7 +4318,8 @@ enum CodexRefreshGuardStore {
 
         func matchesOverflowFilter(accessDigest: String?, refreshDigest: String?) -> Bool {
             guard let overflowFilter else { return false }
-            if let accessDigest, overflowFilter.mightContain(domain: BurnedChainBloomFilter.accessDomain, digestHex: accessDigest) {
+            if let accessDigest, !accessDigest.isEmpty,
+               overflowFilter.mightContain(domain: BurnedChainBloomFilter.accessDomain, digestHex: accessDigest) {
                 return true
             }
             if let refreshDigest, !refreshDigest.isEmpty,
@@ -3361,17 +4444,7 @@ enum CodexRefreshGuardStore {
                     return .unchangedOrInadmissible
                 }
                 let selectedContainer = selection.flatIsNewer ? json : selection.nestedDict
-                let selectedGroup = CodexCredentialPolicy.TokenFields(
-                    access: selection.accessToken,
-                    refresh: selection.refreshToken,
-                    id: selection.idToken
-                )
-                let identity = CodexCredentialPolicy.tokenGroupIdentity(
-                    selectedGroup,
-                    container: selectedContainer,
-                    root: json,
-                    includeRootEmail: !selection.groupsConflict
-                )
+                let identity = CodexCredentialPolicy.effectiveIdentity(from: json, selection: selection)
                 let issuedAt = CodexCredentialPolicy.jwtIssuedAt(selection.accessToken)
                 let accessIssuedAt: Double? = issuedAt > 0 ? issuedAt : nil
                 var requiresRecovery = false
@@ -3598,38 +4671,30 @@ enum CodexRefreshGuardStore {
         homeDirectory: String,
         timeoutSeconds: Double = 20
     ) async throws {
-        let lockable = paths.filter { !CodexCredentialPolicy.isLegacyCPAArchivePath($0, homeDirectory: homeDirectory) }
-        guard !lockable.isEmpty else { return }
-        let native = "\(homeDirectory)/.codex/auth.json"
-        let nativePath = AccountCredentialStore.normalizedAuthFilePath(native)
-        let nativeIsShared = lockable.contains { AccountCredentialStore.normalizedAuthFilePath($0) == nativePath }
-        let bases = (nativeIsShared ? [native] : lockable).map {
-            URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath)
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-                .path
-        }
-        guard let lockBase = bases.sorted().first else { return }
-        let lockPath = lockBase + ".lock"
-        let fd = Darwin.open(lockPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return }
-        defer {
-            _ = flock(fd, LOCK_UN)
-            _ = Darwin.close(fd)
-        }
+        let lockBases = CodexCredentialPolicy.codexAuthLockBases(for: paths, homeDirectory: homeDirectory)
+        guard !lockBases.isEmpty else { return }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while true {
-            try Task.checkCancellation()
-            if flock(fd, LOCK_SH | LOCK_NB) == 0 {
-                return
+        for lockBase in lockBases {
+            let lockPath = lockBase + ".lock"
+            let fd = Darwin.open(lockPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer {
+                _ = flock(fd, LOCK_UN)
+                _ = Darwin.close(fd)
             }
-            guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
-                return
+            while true {
+                try Task.checkCancellation()
+                if flock(fd, LOCK_SH | LOCK_NB) == 0 {
+                    break
+                }
+                guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
+                    break
+                }
+                guard Date() < deadline else {
+                    return
+                }
+                try await Task.sleep(nanoseconds: 50_000_000)
             }
-            guard Date() < deadline else {
-                return
-            }
-            try await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -3778,11 +4843,16 @@ enum CodexRefreshGuardStore {
         guard !popped.isEmpty else { return }
         var filter = entry.overflowFilter ?? BurnedChainBloomFilter()
         var maxIssuedAt = entry.compactedIssuedAtFloor ?? 0
+        let zero16 = ArchivedExactChainTable.zeroDigest16
         for item in popped {
-            filter.insert(domain: BurnedChainBloomFilter.refreshDomain, digest16: item.rt16)
-            filter.insert(domain: BurnedChainBloomFilter.accessDomain, digest16: item.at16)
-            if item.issuedAt.isFinite && item.issuedAt > maxIssuedAt {
-                maxIssuedAt = item.issuedAt
+            if item.rt16 != zero16 {
+                filter.insert(domain: BurnedChainBloomFilter.refreshDomain, digest16: item.rt16)
+            }
+            if item.at16 != zero16 {
+                filter.insert(domain: BurnedChainBloomFilter.accessDomain, digest16: item.at16)
+                if item.issuedAt.isFinite && item.issuedAt > maxIssuedAt {
+                    maxIssuedAt = item.issuedAt
+                }
             }
         }
         entry.archivedExactChains = archived.count > 0 ? archived : nil
@@ -3923,9 +4993,15 @@ enum CodexRefreshGuardStore {
                 accessDigest: chain.accessTokenDigest,
                 refreshDigest: refreshOpt
             )
+            let removedSameAccessVerifiedChains = entry.verifiedRecoveryChains.filter { existing in
+                !chain.accessTokenDigest.isEmpty
+                    && existing.accessTokenDigest == chain.accessTokenDigest
+                    && (chain.refreshTokenDigest.isEmpty || existing.refreshTokenDigest != chain.refreshTokenDigest)
+                    && existing != chain
+            }
             entry.verifiedRecoveryChains.removeAll {
                 (!chain.refreshTokenDigest.isEmpty && $0.refreshTokenDigest == chain.refreshTokenDigest)
-                    || $0.accessTokenDigest == chain.accessTokenDigest
+                    || (!chain.accessTokenDigest.isEmpty && $0.accessTokenDigest == chain.accessTokenDigest)
             }
             appendChain(chain, to: &entry)
             var postAppendDoc = doc
@@ -3945,7 +5021,29 @@ enum CodexRefreshGuardStore {
             try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
             return DispatchRecordResult(
                 wasPreviouslyBurned: false,
-                wasVerifiedRecovery: wasVerifiedRecovery
+                wasVerifiedRecovery: wasVerifiedRecovery,
+                removedSameAccessVerifiedChains: removedSameAccessVerifiedChains
+            )
+        }
+    }
+
+    private static func restoreVerifiedChains(_ chains: [BurnedChainRecord], into entry: inout Entry) {
+        for candidate in chains {
+            let refreshOpt = candidate.refreshTokenDigest.isEmpty ? nil : candidate.refreshTokenDigest
+            guard !entry.matchesExactBurned(
+                    accessDigest: candidate.accessTokenDigest,
+                    refreshDigest: refreshOpt
+                  ),
+                  (refreshOpt == nil || !entry.matchesOverflowFilter(accessDigest: nil, refreshDigest: refreshOpt)),
+                  !entry.matchesCompactedFloor(accessIssuedAt: candidate.accessTokenIssuedAt),
+                  !entry.verifiedRecoveryChains.contains(candidate) else {
+                continue
+            }
+            entry.verifiedRecoveryChains.append(candidate)
+        }
+        if entry.verifiedRecoveryChains.count > maxVerifiedRecoveryChainsPerIdentity {
+            entry.verifiedRecoveryChains.removeFirst(
+                entry.verifiedRecoveryChains.count - maxVerifiedRecoveryChainsPerIdentity
             )
         }
     }
@@ -3959,7 +5057,8 @@ enum CodexRefreshGuardStore {
         consumedPath: String? = nil,
         consumedTokenFingerprint: String,
         wasPreviouslyBurned: Bool,
-        wasVerifiedRecovery: Bool = false
+        wasVerifiedRecovery: Bool = false,
+        restoredVerifiedChains: [BurnedChainRecord] = []
     ) {
         _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
             guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
@@ -3971,19 +5070,11 @@ enum CodexRefreshGuardStore {
             }
             if !wasPreviouslyBurned {
                 entry.burnedChains.removeAll { $0 == chain }
-                let refreshHitsOverflow = !chain.refreshTokenDigest.isEmpty
-                    && entry.matchesOverflowFilter(accessDigest: nil, refreshDigest: chain.refreshTokenDigest)
-                let belowCompactedFloor = entry.matchesCompactedFloor(accessIssuedAt: chain.accessTokenIssuedAt)
-                if wasVerifiedRecovery
-                    && !refreshHitsOverflow
-                    && !belowCompactedFloor
-                    && !entry.verifiedRecoveryChains.contains(chain) {
-                    entry.verifiedRecoveryChains.append(chain)
-                    if entry.verifiedRecoveryChains.count > maxVerifiedRecoveryChainsPerIdentity {
-                        entry.verifiedRecoveryChains.removeFirst(
-                            entry.verifiedRecoveryChains.count - maxVerifiedRecoveryChainsPerIdentity
-                        )
-                    }
+                if !restoredVerifiedChains.isEmpty {
+                    restoreVerifiedChains(restoredVerifiedChains, into: &entry)
+                }
+                if wasVerifiedRecovery {
+                    restoreVerifiedChains([chain], into: &entry)
                 }
             }
             if entry.isEmpty {
@@ -4002,10 +5093,12 @@ enum CodexRefreshGuardStore {
         identityKey: String,
         chain: BurnedChainRecord,
         didRotateRefreshToken: Bool,
+        didRotateAccessToken: Bool = true,
         wasPreviouslyBurned: Bool,
         consumedPath: String? = nil,
         consumedTokenFingerprint: String,
-        preservedVerifiedChain: BurnedChainRecord? = nil
+        preservedVerifiedChain: BurnedChainRecord? = nil,
+        restoredVerifiedChains: [BurnedChainRecord] = []
     ) {
         _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
             guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
@@ -4015,25 +5108,31 @@ enum CodexRefreshGuardStore {
             entry.unpersistedStops.removeAll {
                 matchesStopTarget($0, consumedPath: consumedPath, consumedTokenFingerprint: consumedTokenFingerprint)
             }
-            if didRotateRefreshToken {
+            if didRotateRefreshToken && didRotateAccessToken {
                 appendChain(chain, to: &entry)
+            } else if didRotateRefreshToken && !didRotateAccessToken {
+                if !wasPreviouslyBurned {
+                    entry.burnedChains.removeAll { $0 == chain }
+                }
+                let refreshOnlyChain = BurnedChainRecord(
+                    refreshTokenDigest: chain.refreshTokenDigest,
+                    accessTokenDigest: "",
+                    accessTokenIssuedAt: nil
+                )
+                appendChain(refreshOnlyChain, to: &entry)
+                if !wasPreviouslyBurned {
+                    restoreVerifiedChains(restoredVerifiedChains, into: &entry)
+                    if let preservedVerifiedChain {
+                        restoreVerifiedChains([preservedVerifiedChain], into: &entry)
+                    }
+                }
             } else if !wasPreviouslyBurned {
                 entry.burnedChains.removeAll { $0 == chain }
-                if let preservedVerifiedChain,
-                   !entry.matchesExactBurned(
-                       accessDigest: preservedVerifiedChain.accessTokenDigest,
-                       refreshDigest: preservedVerifiedChain.refreshTokenDigest.isEmpty ? nil : preservedVerifiedChain.refreshTokenDigest
-                   ),
-                   (preservedVerifiedChain.refreshTokenDigest.isEmpty
-                       || !entry.matchesOverflowFilter(accessDigest: nil, refreshDigest: preservedVerifiedChain.refreshTokenDigest)),
-                   !entry.matchesCompactedFloor(accessIssuedAt: preservedVerifiedChain.accessTokenIssuedAt),
-                   !entry.verifiedRecoveryChains.contains(preservedVerifiedChain) {
-                    entry.verifiedRecoveryChains.append(preservedVerifiedChain)
-                    if entry.verifiedRecoveryChains.count > maxVerifiedRecoveryChainsPerIdentity {
-                        entry.verifiedRecoveryChains.removeFirst(
-                            entry.verifiedRecoveryChains.count - maxVerifiedRecoveryChainsPerIdentity
-                        )
-                    }
+                if !didRotateAccessToken {
+                    restoreVerifiedChains(restoredVerifiedChains, into: &entry)
+                }
+                if let preservedVerifiedChain {
+                    restoreVerifiedChains([preservedVerifiedChain], into: &entry)
                 }
             }
             if entry.isEmpty {
@@ -4041,6 +5140,32 @@ enum CodexRefreshGuardStore {
             } else {
                 doc.entriesByIdentity[identityKey] = entry
             }
+            try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
+        }
+    }
+
+    static func downgradeInFlightBurnToRefreshOnly(
+        homeDirectory: String,
+        identityKey: String,
+        chain: BurnedChainRecord,
+        wasPreviouslyBurned: Bool,
+        restoredVerifiedChains: [BurnedChainRecord] = []
+    ) {
+        _ = try? withGuardFileLock(homeDirectory: homeDirectory) { fileURL in
+            guard case .loaded(var doc) = load(homeDirectory: homeDirectory),
+                  var entry = doc.entriesByIdentity[identityKey],
+                  !wasPreviouslyBurned else {
+                return
+            }
+            entry.burnedChains.removeAll { $0 == chain }
+            let refreshOnlyChain = BurnedChainRecord(
+                refreshTokenDigest: chain.refreshTokenDigest,
+                accessTokenDigest: "",
+                accessTokenIssuedAt: nil
+            )
+            appendChain(refreshOnlyChain, to: &entry)
+            restoreVerifiedChains(restoredVerifiedChains, into: &entry)
+            doc.entriesByIdentity[identityKey] = entry
             try writeDocument(doc, to: fileURL, homeDirectory: homeDirectory)
         }
     }
@@ -4070,8 +5195,8 @@ enum CodexRefreshGuardStore {
             var entry = doc.entriesByIdentity[identityKey] ?? Entry()
             if let burnedChain {
                 entry.verifiedRecoveryChains.removeAll {
-                    $0.refreshTokenDigest == burnedChain.refreshTokenDigest
-                        || $0.accessTokenDigest == burnedChain.accessTokenDigest
+                    (!burnedChain.refreshTokenDigest.isEmpty && $0.refreshTokenDigest == burnedChain.refreshTokenDigest)
+                        || (!burnedChain.accessTokenDigest.isEmpty && $0.accessTokenDigest == burnedChain.accessTokenDigest)
                 }
                 appendChain(burnedChain, to: &entry)
             }

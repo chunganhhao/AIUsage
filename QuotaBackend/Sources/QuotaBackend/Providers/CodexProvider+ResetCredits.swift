@@ -42,6 +42,9 @@ extension CodexProvider {
         var request = QuotaHTTP.request(url: url, timeout: timeoutSeconds)
         request.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue(creds.accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
+        if creds.isFedrampAccount {
+            request.setValue("true", forHTTPHeaderField: "X-OpenAI-Fedramp")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(Self.requestUserAgent, forHTTPHeaderField: "User-Agent")
         return request

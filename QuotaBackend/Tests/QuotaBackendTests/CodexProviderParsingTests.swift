@@ -13,6 +13,8 @@ final class CodexProviderParsingTests: XCTestCase {
             "team": "Business", "self_serve_business_prolite": "Business",
             "self_serve_business_usage_based": "Business", "business": "Business",
             "ent26": "Enterprise", "enterprise": "Enterprise", "hc": "Enterprise",
+            "hc_consumption": "Enterprise", "law": "Enterprise", "finserv": "Enterprise",
+            "enterprise_cbp_trial": "Enterprise",
             "enterprise_cbp_automation": "Enterprise", "enterprise_cbp_usage_based": "Enterprise",
             "edu": "Edu", "education": "Edu", "edu_plus": "Edu Plus", "edu_pro": "Edu Pro",
             "sci": "Academic Researchers", "sci_plus": "Academic Researchers Plus",
@@ -30,6 +32,7 @@ final class CodexProviderParsingTests: XCTestCase {
             "Pro (More)": "Personal", "Pro (Max)": "Personal",
             "team": "Business", "self_serve_business_prolite": "Business", "Business": "Business",
             "ent26": "Enterprise", "enterprise_cbp_automation": "Enterprise", "Enterprise": "Enterprise",
+            "hc_consumption": "Enterprise", "law": "Enterprise", "finserv": "Enterprise", "enterprise_cbp_trial": "Enterprise",
             "edu_plus": "Edu", "Edu Pro": "Edu", "sci": "Edu", "Academic Researchers Plus": "Edu"
         ]
         for (plan, type) in expected {
@@ -164,6 +167,95 @@ final class CodexProviderParsingTests: XCTestCase {
         let summary = UsageNormalizer.normalize(provider: provider, usage: decoded)
         XCTAssertEqual(summary.windows.map(\.label), ["Codex Other · 5h"])
         XCTAssertEqual(summary.windows.first?.remainingPercent, 75)
+    }
+
+    func testNewUsageLimitStateAndNormalModelSlug() throws {
+        let usage = parse("""
+        {"plan_type":"hc_consumption",
+         "rate_limit":{"allowed":false,"limit_reached":true,
+           "primary_window":{"used_percent":20,"limit_window_seconds":18000}},
+         "rate_limit_reached_type":{"kind":"workspace_owner_credits_depleted"},
+         "spend_control":{"reached":true},
+         "additional_rate_limits":[{"limit_name":"gpt-5.3-codex-spark","metered_feature":"codex_spark",
+           "normal_model_slug":"gpt-5.3-codex",
+           "rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}]}
+        """)
+        XCTAssertEqual(usage.accountPlan, "Enterprise")
+        XCTAssertEqual(usage.extra["ordinaryUsageAllowed"]?.value as? Bool, false)
+        XCTAssertEqual(usage.extra["rateLimitReached"]?.value as? Bool, true)
+        XCTAssertEqual(usage.extra["rateLimitReachedType"]?.value as? String, "workspace_owner_credits_depleted")
+        XCTAssertEqual(usage.extra["spendControlReached"]?.value as? Bool, true)
+        let extra = try XCTUnwrap(usage.extra["extraWindows"]?.value as? [AnyCodable])
+        let firstDict = try XCTUnwrap(extra.first?.value as? [String: AnyCodable])
+        XCTAssertEqual(firstDict["normalModelSlug"]?.value as? String, "gpt-5.3-codex")
+        XCTAssertEqual(firstDict["meteredFeature"]?.value as? String, "codex_spark")
+
+        let summary = UsageNormalizer.normalize(provider: provider, usage: usage)
+        XCTAssertEqual(summary.status, "critical")
+        XCTAssertEqual(summary.metrics.first { $0.label == "Limit State" }?.value, "Workspace credits depleted")
+
+        // String form of rate_limit_reached_type
+        let stringForm = parse(#"{"plan_type":"plus","rate_limit_reached_type":"workspace_member_credits_depleted"}"#)
+        let stringSummary = UsageNormalizer.normalize(provider: provider, usage: stringForm)
+        XCTAssertEqual(stringSummary.status, "critical")
+        XCTAssertEqual(stringSummary.metrics.first { $0.label == "Limit State" }?.value, "Member credits depleted")
+
+        // Safe OAuth issuer resolution strictly allowlists https://auth.openai.com and binds client_id provenance
+        XCTAssertEqual(CodexProvider.resolveRefreshURL(forIssuer: "https://auth.openai.com")?.absoluteString, "https://auth.openai.com/oauth/token")
+        let validProv = CodexProvider.resolveOAuthEndpoint(issuer: "https://auth.openai.com", clientId: "app_custom")
+        XCTAssertTrue(validProv.usedProvenance)
+        XCTAssertEqual(validProv.clientId, "app_custom")
+        for unsafe in [
+            "http://auth.openai.com",
+            "https://gov.openai.com",
+            "https://api.openai.com/unrelated",
+            "https://evil.example.com",
+            "https://auth.openai.com.evil.com",
+            "https://user:pass@auth.openai.com",
+            "https://auth.openai.com/a/../b",
+            "https://auth.openai.com/other",
+            "https://auth.openai.com?next=http://evil"
+        ] {
+            let resolved = CodexProvider.resolveOAuthEndpoint(issuer: unsafe, clientId: "app_untrusted")
+            XCTAssertFalse(resolved.usedProvenance, unsafe)
+            XCTAssertEqual(resolved.url?.absoluteString, CodexProvider.refreshURL, unsafe)
+            XCTAssertEqual(resolved.clientId, CodexProvider.oauthClientId, unsafe)
+        }
+
+        // Ordinary rate limit exhaustion without allowed=false still escalates to critical
+        let exhausted = parse(#"{"plan_type":"plus","rate_limit":{"limit_reached":true,"primary_window":{"used_percent":20,"limit_window_seconds":18000}}}"#)
+        let exhaustedSummary = UsageNormalizer.normalize(provider: provider, usage: exhausted)
+        XCTAssertEqual(exhaustedSummary.status, "critical")
+        XCTAssertEqual(exhaustedSummary.metrics.first { $0.label == "Limit State" }?.value, "Rate limit reached")
+    }
+
+    func testWindowLabelRejectsOutOfRangeLimitSeconds() {
+        XCTAssertNil(CodexProvider.windowLabel(forLimitSeconds: 1e20))
+        XCTAssertNil(CodexProvider.windowLabel(forLimitSeconds: .infinity))
+        XCTAssertNil(CodexProvider.windowLabel(forLimitSeconds: .nan))
+        XCTAssertNil(CodexProvider.windowLabel(forLimitSeconds: 0.1))
+        XCTAssertEqual(CodexProvider.windowLabel(forLimitSeconds: 18_000), "5h Window")
+    }
+
+    func testOutOfRangeResetAtDoesNotCrash() {
+        let parsed = parse(#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":20,"limit_window_seconds":18000,"reset_at":1e30}},"spend_control":{"individual_limit":{"used_percent":10,"reset_at":1e30}}}"#)
+        XCTAssertNil(parsed.primary?.resetAt)
+        XCTAssertNil(parsed.primary?.resetDescription)
+        let extraWindows = parsed.extra["extraWindows"]?.value as? [AnyCodable]
+        let spendEntry = extraWindows?.first?.value as? [String: AnyCodable]
+        XCTAssertNotNil(spendEntry)
+        XCTAssertEqual(spendEntry?["label"]?.value as? String, "Monthly Credit Limit")
+        XCTAssertEqual(spendEntry?["resetAt"]?.value as? String, "")
+        XCTAssertEqual(spendEntry?["resetDescription"]?.value as? String, "")
+
+        let validFuture = Int(Date().timeIntervalSince1970) + 3600
+        let validParsed = parse(#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":20,"limit_window_seconds":18000,"reset_at":\#(validFuture)}},"spend_control":{"individual_limit":{"used_percent":10,"reset_at":\#(validFuture)}}}"#)
+        XCTAssertNotNil(validParsed.primary?.resetAt)
+        XCTAssertTrue(validParsed.primary?.resetDescription?.hasPrefix("Resets in ") == true)
+        let validSpend = (validParsed.extra["extraWindows"]?.value as? [AnyCodable])?.first?.value as? [String: AnyCodable]
+        XCTAssertNotNil(validSpend)
+        XCTAssertFalse((validSpend?["resetAt"]?.value as? String ?? "").isEmpty)
+        XCTAssertTrue((validSpend?["resetDescription"]?.value as? String ?? "").hasPrefix("Resets in "))
     }
 
     private func parse(_ text: String) -> ProviderUsage {

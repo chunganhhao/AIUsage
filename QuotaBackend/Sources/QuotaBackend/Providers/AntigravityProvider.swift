@@ -294,7 +294,15 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
             tierName: local.tierName,
             projectId: local.projectId ?? expectedProjectId ?? authFile.projectId
         )
-        let quota = QuotaSnapshot(models: local.models, isGrouped: true)
+        let quota = QuotaSnapshot(
+            models: local.models,
+            isGrouped: true,
+            overageEnabled: local.overageEnabled,
+            prepaidBalanceState: local.prepaidBalanceState,
+            fromBusinessAiCode: local.fromBusinessAiCode,
+            bankedResets: local.bankedResets,
+            modelAvailabilities: local.modelAvailabilities
+        )
         let transport = "loopback_rpc"
         var usage = buildUsage(
             authContext: authContext,
@@ -441,10 +449,49 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
         }
     }
 
+    struct BankedResetInfo: Equatable, Sendable {
+        let resetId: String
+        let displayLabel: String?
+        let expireTime: String?
+        let claimable: Bool
+        let ineligibleReason: String?
+        let remainingCount: Int
+        let bucketIds: [String]
+    }
+
+    struct ModelAvailabilityInfo: Equatable, Sendable {
+        let modelId: String
+        let state: String
+        let explanation: String?
+    }
+
     private struct QuotaSnapshot {
         let models: [ModelQuota]
         /// true = 来自 retrieveUserQuotaSummary 的分组窗口；false = 旧的按模型配额。
         let isGrouped: Bool
+        let overageEnabled: Bool?
+        let prepaidBalanceState: String?
+        let fromBusinessAiCode: Bool
+        let bankedResets: [BankedResetInfo]
+        let modelAvailabilities: [ModelAvailabilityInfo]
+
+        init(
+            models: [ModelQuota],
+            isGrouped: Bool,
+            overageEnabled: Bool? = nil,
+            prepaidBalanceState: String? = nil,
+            fromBusinessAiCode: Bool = false,
+            bankedResets: [BankedResetInfo] = [],
+            modelAvailabilities: [ModelAvailabilityInfo] = []
+        ) {
+            self.models = models
+            self.isGrouped = isGrouped
+            self.overageEnabled = overageEnabled
+            self.prepaidBalanceState = prepaidBalanceState
+            self.fromBusinessAiCode = fromBusinessAiCode
+            self.bankedResets = bankedResets
+            self.modelAvailabilities = modelAvailabilities
+        }
     }
 
     // MARK: - Build Usage
@@ -492,9 +539,62 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
                 "label": AnyCodable(model.label),
                 "remainingPercent": AnyCodable(model.remainingPercent),
                 "resetAt": AnyCodable(model.resetAt ?? ""),
-                "providerLabel": AnyCodable(model.providerLabel ?? "")
+                "providerLabel": AnyCodable(model.providerLabel ?? ""),
+                "isAuxiliary": AnyCodable(model.isAuxiliary)
             ] as [String: AnyCodable])
         })
+        if let overageEnabled = quota.overageEnabled {
+            usage.extra["overageEnabled"] = AnyCodable(overageEnabled)
+        }
+        if let prepaidBalanceState = quota.prepaidBalanceState {
+            usage.extra["prepaidBalanceState"] = AnyCodable(prepaidBalanceState)
+        }
+        if quota.fromBusinessAiCode {
+            usage.extra["fromBusinessAiCode"] = AnyCodable(true)
+        }
+        if !quota.bankedResets.isEmpty {
+            let maxCount = 1_000_000
+            func saturatingAdd(_ a: Int, _ b: Int) -> Int {
+                let (sum, overflow) = a.addingReportingOverflow(b)
+                return overflow ? maxCount : min(maxCount, max(0, sum))
+            }
+            var totalRemaining = 0
+            var claimableCount = 0
+            for reset in quota.bankedResets {
+                let bounded = min(maxCount, max(0, reset.remainingCount))
+                let effectiveTotal = reset.claimable ? max(1, bounded) : bounded
+                totalRemaining = saturatingAdd(totalRemaining, effectiveTotal)
+                if reset.claimable {
+                    claimableCount = saturatingAdd(claimableCount, effectiveTotal)
+                }
+            }
+            usage.extra["bankedResetsRemainingCount"] = AnyCodable(totalRemaining)
+            usage.extra["bankedResetsClaimableCount"] = AnyCodable(claimableCount)
+            usage.extra["bankedResets"] = AnyCodable(quota.bankedResets.map { reset in
+                var entry: [String: AnyCodable] = [
+                    "resetId": AnyCodable(reset.resetId),
+                    "claimable": AnyCodable(reset.claimable),
+                    "remainingCount": AnyCodable(reset.remainingCount),
+                    "bucketIds": AnyCodable(reset.bucketIds.map { AnyCodable($0) })
+                ]
+                if let label = reset.displayLabel { entry["displayLabel"] = AnyCodable(label) }
+                if let expireTime = reset.expireTime { entry["expireTime"] = AnyCodable(expireTime) }
+                if let reason = reset.ineligibleReason { entry["ineligibleReason"] = AnyCodable(reason) }
+                return AnyCodable(entry)
+            })
+        }
+        if !quota.modelAvailabilities.isEmpty {
+            usage.extra["modelAvailabilities"] = AnyCodable(quota.modelAvailabilities.map { item in
+                var entry: [String: AnyCodable] = [
+                    "modelId": AnyCodable(item.modelId),
+                    "state": AnyCodable(item.state)
+                ]
+                if let explanation = item.explanation {
+                    entry["explanation"] = AnyCodable(explanation)
+                }
+                return AnyCodable(entry)
+            })
+        }
 
         return usage
     }
@@ -522,34 +622,99 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
     }
 
     static func parseQuotaSummaryPayload(_ response: [String: Any]) -> [ModelQuota]? {
-        guard let groups = response["groups"] as? [[String: Any]] else { return nil }
         var models: [ModelQuota] = []
 
-        for group in groups {
-            let groupName = summaryGroupName(group["displayName"] as? String)
-            let providerTag = groupName.localizedCaseInsensitiveContains("Gemini") ? "Google" : "Claude/3P"
-            for bucket in group["buckets"] as? [[String: Any]] ?? [] {
-                // 禁用的桶不计入：周额度用尽时 5 小时桶会被禁用（周桶自己已经是 0%）；
-                // 套餐不含该模型组时也会禁用，按 0% 算会把整个账号误报成用尽。
-                if bucket["disabled"] as? Bool == true { continue }
+        if let groups = response["groups"] as? [[String: Any]] {
+            for group in groups {
+                let groupName = summaryGroupName(group["displayName"] as? String)
+                let providerTag = groupName.localizedCaseInsensitiveContains("Gemini") ? "Google" : "Claude/3P"
+                parseSummaryBuckets(
+                    group["buckets"] as? [[String: Any]] ?? [],
+                    groupName: groupName,
+                    providerTag: providerTag,
+                    into: &models
+                )
+            }
+        }
 
-                let resetAt = (bucket["resetTime"] as? String)
-                    .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-                // proto3 JSON 会省略零值：用尽的桶没有 remainingFraction，只剩 resetTime。
-                guard let fraction = doubleValue(bucket["remainingFraction"]) ?? (resetAt == nil ? nil : 0) else { continue }
-
-                let bucketId = (bucket["bucketId"] as? String) ?? ""
-                models.append(ModelQuota(
-                    id: bucketId.isEmpty ? "\(groupName)-\(models.count)" : bucketId,
-                    label: summaryWindowLabel(groupName: groupName, bucket: bucket),
-                    remainingPercent: min(100, max(0, fraction * 100)),
-                    resetAt: resetAt,
-                    providerLabel: providerTag
-                ))
+        if models.isEmpty, let flatBuckets = response["buckets"] as? [[String: Any]] {
+            for bucket in flatBuckets {
+                let inferredGroup = inferredBucketGroupName(bucket)
+                let providerTag = inferredGroup.localizedCaseInsensitiveContains("Gemini")
+                    ? "Google"
+                    : (inferredGroup == "Quota" ? nil : "Claude/3P")
+                parseSummaryBuckets([bucket], groupName: inferredGroup, providerTag: providerTag, into: &models)
             }
         }
 
         return models.isEmpty ? nil : models
+    }
+
+    private static func strictBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
+    }
+
+    private static func strictFiniteDouble(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            let d = number.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let s = value as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let d = Double(trimmed), d.isFinite else { return nil }
+            return d
+        }
+        return nil
+    }
+
+    private static func parseSummaryBuckets(
+        _ buckets: [[String: Any]],
+        groupName: String,
+        providerTag: String?,
+        into models: inout [ModelQuota]
+    ) {
+        for bucket in buckets {
+            // 禁用的桶不计入：周额度用尽时 5 小时桶会被禁用（周桶自己已经是 0%）；
+            // 套餐不含该模型组时也会禁用，按 0% 算会把整个账号误报成用尽。
+            if strictBool(bucket["disabled"]) == true { continue }
+            if let rawDisabled = bucket["disabled"], !(rawDisabled is NSNull), strictBool(rawDisabled) == nil {
+                continue
+            }
+
+            let resetAt = (bucket["resetTime"] as? String)
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            let fraction: Double
+            if let rawFraction = bucket["remainingFraction"], !(rawFraction is NSNull) {
+                // Present but malformed (e.g., bool / non-finite / non-numeric): skip instead of reporting 0%.
+                guard let parsed = strictFiniteDouble(rawFraction) else { continue }
+                fraction = parsed
+            } else {
+                // proto3 JSON omits zero values: exhausted buckets carry only resetTime.
+                guard resetAt != nil else { continue }
+                fraction = 0
+            }
+
+            let bucketId = (bucket["bucketId"] as? String) ?? ""
+            models.append(ModelQuota(
+                id: bucketId.isEmpty ? "\(groupName)-\(models.count)" : bucketId,
+                label: summaryWindowLabel(groupName: groupName, bucket: bucket),
+                remainingPercent: min(100, max(0, fraction * 100)),
+                resetAt: resetAt,
+                providerLabel: providerTag
+            ))
+        }
+    }
+
+    private static func inferredBucketGroupName(_ bucket: [String: Any]) -> String {
+        let id = (bucket["bucketId"] as? String)?.lowercased() ?? ""
+        if id.contains("gemini") { return "Gemini" }
+        if id.contains("3p") || id.contains("claude") || id.contains("gpt") { return "Claude + GPT" }
+        return "Quota"
     }
 
     /// "Gemini Models" → "Gemini"，"Claude and GPT models" → "Claude + GPT"，"Gemini 4 Argon" 原样保留。
@@ -569,6 +734,9 @@ public struct AntigravityProvider: MultiAccountProviderFetcher, CredentialAccept
         if window == "weekly" || bucketId.hasSuffix("-weekly") { return "\(groupName) · Weekly" }
         if let name = (bucket["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return "\(groupName) · \(name)"
+        }
+        if let refreshLabel = (bucket["refreshWindowLabel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !refreshLabel.isEmpty {
+            return "\(groupName) · \(refreshLabel)"
         }
         return groupName
     }

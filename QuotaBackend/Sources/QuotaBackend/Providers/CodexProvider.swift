@@ -575,6 +575,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         }
 
         var effective = sourceCreds
+        var didRecoveryRefresh = false
         var recoveryRejectedAccess = rejectedAccess
         var recoveryRejectedRefresh = rejectedRefreshTokens
         let writableRecoveryPaths = [expandedSource, expandedCredential].filter { !isLegacyCPAArchivePath($0) }
@@ -588,6 +589,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
                     rejectedRefreshTokens: recoveryRejectedRefresh
                 )
                 effective = outcome.credentials
+                didRecoveryRefresh = outcome.didMintNewToken
                 recoveryRejectedAccess = outcome.rejectedAccessTokens
                 recoveryRejectedRefresh = outcome.rejectedRefreshTokens
             } catch let refreshError as ProviderError where refreshError.code == "auth_persist_failed" {
@@ -602,19 +604,57 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
 
         let result = try await read(effective, sourceInfo(for: URL(fileURLWithPath: expandedCredential), mode: "manual"))
         if !effective.isApiKeyMode {
-            if effective.accessToken == sourceCreds.accessToken, targetData != sourceData {
-                if !isLegacyCPAArchivePath(expandedCredential) {
+            let canCopyRawSource = !didRecoveryRefresh
+                && effective.accessToken == sourceCreds.accessToken
+                && effective.refreshToken == sourceCreds.refreshToken
+                && effective.idToken == sourceCreds.idToken
+                && targetData != sourceData
+            if canCopyRawSource {
+                let targetProtected = snapshotContainsProtectedPeerOrFresher(
+                    data: targetData,
+                    disk: targetCreds,
+                    comparedTo: effective,
+                    rejectedAccessTokens: recoveryRejectedAccess,
+                    rejectedRefreshTokens: recoveryRejectedRefresh
+                )
+                if !targetProtected, !isLegacyCPAArchivePath(expandedCredential) {
                     do {
-                        guard FileManager.default.contents(atPath: expandedCredential) == targetData else {
-                            throw ProviderError("account_mismatch", "The auth file changed during recovery.")
+                        let capturedEffective = effective
+                        let lockPaths = uniqueRefreshPaths([expandedCredential, expandedSource])
+                            .filter { !isLegacyCPAArchivePath($0) }
+                        try await CodexCredentialPolicy.withCodexAuthFileLock(
+                            paths: lockPaths,
+                            homeDirectory: homeDirectory,
+                            timeoutSeconds: timeoutSeconds
+                        ) {
+                            guard FileManager.default.contents(atPath: expandedCredential) == targetData else {
+                                throw ProviderError("account_mismatch", "The auth file changed during recovery.")
+                            }
+                            guard FileManager.default.contents(atPath: expandedSource) == sourceData else {
+                                return
+                            }
+                            guard !Self.isBurnedAccessToken(capturedEffective.accessToken),
+                                  !Self.isBurnedRefreshToken(capturedEffective.refreshToken) else {
+                                return
+                            }
+                            switch CodexRefreshGuardStore.load(homeDirectory: homeDirectory) {
+                            case .corrupted:
+                                return
+                            case .loaded(let freshGuardDoc):
+                                if Self.isBurnedByGuardDocument(capturedEffective, doc: freshGuardDoc, checkRefresh: true) {
+                                    return
+                                }
+                            case .missing:
+                                break
+                            }
+                            let targetURL = URL(fileURLWithPath: expandedCredential)
+                            try CodexCredentialPolicy.writePrivateAuthData(
+                                sourceData,
+                                to: targetURL,
+                                homeDirectory: homeDirectory
+                            )
+                            CredentialWriteRecorder.current?.record(url: targetURL, data: sourceData)
                         }
-                        let targetURL = URL(fileURLWithPath: expandedCredential)
-                        try CodexCredentialPolicy.writePrivateAuthData(
-                            sourceData,
-                            to: targetURL,
-                            homeDirectory: homeDirectory
-                        )
-                        CredentialWriteRecorder.current?.record(url: targetURL, data: sourceData)
                     } catch let error as ProviderError {
                         throw error
                     } catch {
@@ -634,7 +674,13 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
     }
 
     private func sameCodexWorkspace(_ lhs: Credentials, _ rhs: Credentials) -> Bool {
-        guard !lhs.hasInternalIdentityConflict && !rhs.hasInternalIdentityConflict else { return false }
+        guard !lhs.hasInternalIdentityConflict && !rhs.hasInternalIdentityConflict,
+              !CodexCredentialPolicy.legacySubjectsConflict(
+                  lhsAccess: lhs.accessToken,
+                  lhsId: lhs.idToken,
+                  rhsAccess: rhs.accessToken,
+                  rhsId: rhs.idToken
+              ) else { return false }
         return CodexCredentialPolicy.belongsToSameWorkspace(
             lhsAccountID: lhs.accountId,
             lhsUserID: lhs.jwtUserId,
@@ -647,7 +693,13 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         guard !lhs.hasInternalIdentityConflict && !rhs.hasInternalIdentityConflict else { return false }
         let left = CodexAccountIdentity(accountId: lhs.accountId, userId: lhs.jwtUserId, email: lhs.accountEmail)
         let right = CodexAccountIdentity(accountId: rhs.accountId, userId: rhs.jwtUserId, email: rhs.accountEmail)
-        guard !left.conflicts(with: right) else { return false }
+        guard !left.conflicts(with: right),
+              !CodexCredentialPolicy.legacySubjectsConflict(
+                  lhsAccess: lhs.accessToken,
+                  lhsId: lhs.idToken,
+                  rhsAccess: rhs.accessToken,
+                  rhsId: rhs.idToken
+              ) else { return false }
         return sameCodexWorkspace(lhs, rhs)
             || (lhs.accessToken == rhs.accessToken && lhs.refreshToken == rhs.refreshToken)
     }
@@ -658,7 +710,8 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         if !expected.conflicts(with: actual) { return true }
         // 旧版曾把 JWT sub 当作 userId；只在工作区完全一致且 JWT 能证明旧 subject 时升级。
         // 工作区本身冲突时不能根据同邮箱或同用户猜测，应重新连接明确的工作区。
-        let subject = (decodeJWTPayload(token: creds.idToken)?["sub"] as? String)?
+        let subject = ((decodeJWTPayload(token: creds.idToken)?["sub"] as? String)
+            ?? (decodeJWTPayload(token: creds.accessToken)?["sub"] as? String))?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let legacyUser = subject != nil && expected.userId == subject
         guard expected.accountId != nil, expected.accountId == actual.accountId, legacyUser else { return false }
@@ -757,25 +810,40 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         var sameSecondAlternateRefresh: String? = nil
         var sameSecondAlternateId: String? = nil
         var sameSecondAlternateNeedsRefresh: Bool? = nil
+        var sameSecondAlternateIsFedramp: Bool? = nil
+        var sameSecondAlternateOAuthIssuer: String? = nil
+        var sameSecondAlternateOAuthClientId: String? = nil
+        var sameSecondAlternatePlanType: String? = nil
         var sourceData: Data? = nil
         var unpersistedSourceData: Data? = nil
         var unpersistedBurnedChain: CredentialWriteRecorder.BurnedRefreshChain? = nil
         var unpersistedIdentityKey: String? = nil
+        var isFedrampAccount: Bool = false
+        var oauthIssuer: String? = nil
+        var oauthClientId: String? = nil
+        var idTokenWasBorrowed: Bool = false
+        var rawAccountId: String? = nil
+        var rawUserId: String? = nil
 
         var sameSecondAlternateCredentials: Credentials? {
             guard let altAccess = sameSecondAlternateAccess else { return nil }
             return Credentials(
                 authFile: authFile,
                 accessToken: altAccess,
-                refreshToken: sameSecondAlternateRefresh ?? refreshToken,
-                idToken: sameSecondAlternateId ?? idToken,
+                refreshToken: sameSecondAlternateRefresh,
+                idToken: sameSecondAlternateId,
                 accountId: accountId,
                 accountEmail: accountEmail,
-                jwtPlanType: jwtPlanType,
+                jwtPlanType: sameSecondAlternatePlanType,
                 jwtUserId: jwtUserId,
                 needsRefresh: sameSecondAlternateNeedsRefresh ?? needsRefresh,
                 isApiKeyMode: isApiKeyMode,
-                sourceData: sourceData
+                sourceData: sourceData,
+                isFedrampAccount: sameSecondAlternateIsFedramp ?? false,
+                oauthIssuer: sameSecondAlternateOAuthIssuer,
+                oauthClientId: sameSecondAlternateOAuthClientId,
+                rawAccountId: rawAccountId,
+                rawUserId: rawUserId
             )
         }
     }
@@ -880,20 +948,77 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         let idConflictsWithAccess = selection.idConflictsWithAccess
         let secondary = selection.secondary
         let selectedContainer = flatIsNewer ? json : nestedDict
-        let selectedGroup = CodexCredentialPolicy.TokenFields(access: accessToken, refresh: refreshToken, id: idToken)
-        let allowRootIdentityFallback = !groupsConflict && !idConflictsWithAccess
-        let identity = CodexCredentialPolicy.tokenGroupIdentity(
-            selectedGroup,
-            container: selectedContainer,
-            root: json,
-            includeRootEmail: allowRootIdentityFallback
-        )
+        let secondaryContainer = flatIsNewer ? nestedDict : json
+        let secondaryHasAny = secondary.access != nil || secondary.id != nil || secondary.refresh != nil
+        let selectedContainerConflicts = flatIsNewer
+            ? selection.rootConflictsWithSelected
+            : selection.nestedContainerMetadataConflicts
+        let allowRootIdentityFallback = !groupsConflict
+            && !idConflictsWithAccess
+            && !selectedContainerConflicts
+            && !selection.rootConflictsWithSelected
+            && (!secondaryHasAny || selection.primaryMatchesSecondary)
+        let identity = CodexCredentialPolicy.effectiveIdentity(from: json, selection: selection)
         let accountId = identity.accountId
         let accountEmail = decodeEmail(fromJWT: idToken)
             ?? decodeEmail(fromJWT: accessToken)
             ?? (allowRootIdentityFallback ? stringValue(json["email"]) : nil)
-        let jwtPlanType = decodePlanType(fromJWT: idToken) ?? decodePlanType(fromJWT: accessToken)
+        let jwtPlanType: String?
+        if selection.isWorkspaceSwitched {
+            jwtPlanType = decodePlanType(fromJWT: accessToken)
+        } else if selection.borrowedIdFromSecondary {
+            jwtPlanType = decodePlanType(fromJWT: accessToken) ?? decodePlanType(fromJWT: idToken)
+        } else {
+            jwtPlanType = decodePlanType(fromJWT: idToken) ?? decodePlanType(fromJWT: accessToken)
+        }
+        let idMatchesAccessWorkspace: Bool = {
+            guard !selection.isWorkspaceSwitched, !selection.borrowedIdFromSecondary, let idToken else { return false }
+            let pair = CodexAccountIdentity.tokenPairIdentities(accessToken, idToken)
+            return pair.access.accountId != nil
+                && pair.access.accountId == pair.id.accountId
+                && !pair.access.conflicts(with: pair.id)
+        }()
+        let isFedrampAccount = (decodeFedrampFlag(fromJWT: accessToken)
+            ?? (idMatchesAccessWorkspace ? decodeFedrampFlag(fromJWT: idToken) : nil)) ?? false
+        let sharedRefreshCompanionProvenanceAllowed = !selection.borrowedRefreshFromSecondary
+            && !groupsConflict
+            && !idConflictsWithAccess
+            && selection.primaryMatchesSecondary
+            && refreshToken != nil
+            && secondary.refresh == refreshToken
+            && (flatIsNewer ? !selection.nestedContainerMetadataConflicts : !selection.rootConflictsWithSelected)
+        let allowPureNestedRootProvenance = !selection.borrowedRefreshFromSecondary
+            && allowRootIdentityFallback
+            && !flatIsNewer
+            && !secondaryHasAny
+        let provenanceContainer = selection.borrowedRefreshFromSecondary ? secondaryContainer : selectedContainer
+        let provenance = (provenanceContainer["oauth_provenance"] as? [String: Any])
+            ?? ((allowPureNestedRootProvenance || sharedRefreshCompanionProvenanceAllowed)
+                ? (secondaryContainer["oauth_provenance"] as? [String: Any])
+                : nil)
+        let oauthIssuer = stringValue(provenance?["issuer"])
+        let oauthClientId = stringValue(provenance?["client_id"])
         let jwtUserId = identity.userId
+        let rawPrincipal = CodexAccountIdentity.rendererPrincipal(fromAuthJSON: json)
+        let rawAccountId: String? = {
+            if let pAcct = rawPrincipal?.accountId, pAcct.lowercased() == accountId?.lowercased() {
+                return pAcct
+            }
+            if let acct = accountId {
+                let explicit = CodexAccountIdentity.explicitAccountId(in: selectedContainer)
+                    ?? CodexAccountIdentity.explicitAccountId(in: json)
+                if let explicit, explicit.lowercased() == acct.lowercased() {
+                    return explicit
+                }
+            }
+            return accountId
+        }()
+        let rawUserId: String? = {
+            if let pUser = rawPrincipal?.userId, pUser.lowercased() == jwtUserId?.lowercased() {
+                return pUser
+            }
+            return jwtUserId
+        }()
         let primaryIssuedAt = tokenIssuedAt(accessToken)
         let secondaryIssuedAt = tokenIssuedAt(secondary.access)
         let supersededAccessToken = (!groupsConflict
@@ -902,16 +1027,51 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             && primaryIssuedAt > secondaryIssuedAt)
             ? secondary.access
             : nil
-        let secondaryContainer = flatIsNewer ? nestedDict : json
+        let secondaryExplicitAccountId = CodexAccountIdentity.explicitAccountId(in: secondaryContainer)
+        let secondaryWorkspaceSwitched = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+            accessToken: secondary.access,
+            idToken: secondary.id,
+            explicitAccountId: secondaryExplicitAccountId
+        )
         let secondaryIdentities = CodexAccountIdentity.tokenPairIdentities(secondary.access, secondary.id)
         let secondaryIdConflict = secondary.access != nil
             && secondary.id != nil
-            && secondaryIdentities.access.conflicts(with: secondaryIdentities.id)
+            && ((secondaryIdentities.access.conflicts(with: secondaryIdentities.id)
+                && !secondaryWorkspaceSwitched)
+                || CodexCredentialPolicy.legacySubjectsConflict(
+                    lhsAccess: secondary.access,
+                    lhsId: nil,
+                    rhsAccess: secondary.id,
+                    rhsId: nil
+                ))
         let hasSameSecondAlternate = !groupsConflict
             && !idConflictsWithAccess
             && !secondaryIdConflict
+            && selection.primaryMatchesSecondary
             && secondary.access != nil
             && secondary.access != accessToken
+        let secondaryIdSameWorkspace: Bool = {
+            guard !secondaryWorkspaceSwitched, let altAccess = secondary.access, let altId = secondary.id else { return false }
+            let pair = CodexAccountIdentity.tokenPairIdentities(altAccess, altId)
+            return pair.access.accountId != nil
+                && pair.access.accountId == pair.id.accountId
+                && !pair.access.conflicts(with: pair.id)
+        }()
+        let altFedramp: Bool? = hasSameSecondAlternate
+            ? ((decodeFedrampFlag(fromJWT: secondary.access)
+                ?? (secondaryIdSameWorkspace ? decodeFedrampFlag(fromJWT: secondary.id) : nil)) ?? false)
+            : nil
+        let altPlan: String? = hasSameSecondAlternate
+            ? (secondaryWorkspaceSwitched
+                ? decodePlanType(fromJWT: secondary.access)
+                : (decodePlanType(fromJWT: secondary.id) ?? decodePlanType(fromJWT: secondary.access)))
+            : nil
+        let altProvenance: [String: Any]? = hasSameSecondAlternate
+            ? ((secondaryContainer["oauth_provenance"] as? [String: Any])
+                ?? (secondary.refresh != nil && secondary.refresh == refreshToken ? provenance : nil))
+            : nil
+        let altIssuer = stringValue(altProvenance?["issuer"])
+        let altClientId = stringValue(altProvenance?["client_id"])
 
         let needsRefresh = CodexCredentialPolicy.groupNeedsRefresh(
             access: accessToken,
@@ -945,7 +1105,17 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             sameSecondAlternateRefresh: hasSameSecondAlternate ? secondary.refresh : nil,
             sameSecondAlternateId: hasSameSecondAlternate ? secondary.id : nil,
             sameSecondAlternateNeedsRefresh: secondaryNeedsRefresh,
-            sourceData: data
+            sameSecondAlternateIsFedramp: altFedramp,
+            sameSecondAlternateOAuthIssuer: altIssuer,
+            sameSecondAlternateOAuthClientId: altClientId,
+            sameSecondAlternatePlanType: altPlan,
+            sourceData: data,
+            isFedrampAccount: isFedrampAccount,
+            oauthIssuer: oauthIssuer,
+            oauthClientId: oauthClientId,
+            idTokenWasBorrowed: selection.borrowedIdFromSecondary,
+            rawAccountId: rawAccountId,
+            rawUserId: rawUserId
         )
     }
 
@@ -993,18 +1163,22 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         return outcome.credentials
     }
 
-    private func syncValidatedCopies(
+    func syncValidatedCopies(
         _ validated: Credentials,
         at paths: [String],
         rejectedAccessTokens: Set<String> = [],
         rejectedRefreshTokens: Set<String> = []
     ) async {
+        let donorPaths = (validated.authFile.hasPrefix("/") || validated.authFile.hasPrefix("~"))
+            ? [validated.authFile]
+            : []
         let writablePaths = uniqueRefreshPaths(paths).filter { !isLegacyCPAArchivePath($0) }
         guard !writablePaths.isEmpty else { return }
+        let lockPaths = uniqueRefreshPaths(paths + donorPaths).filter { !isLegacyCPAArchivePath($0) }
         let key = Self.refreshLockKey(creds: validated, path: writablePaths.first, refreshToken: validated.refreshToken ?? "")
         _ = try? await CodexOAuthRefreshSerializer.shared.run(key: key) {
             try await CodexCredentialPolicy.withCodexAuthFileLock(
-                paths: writablePaths,
+                paths: lockPaths,
                 homeDirectory: self.homeDirectory,
                 timeoutSeconds: self.timeoutSeconds
             ) {
@@ -1161,13 +1335,21 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         return doc.matchesExactBurnedRefresh(refreshDigest: refreshDigest)
     }
 
-    private func reloadGuardedCredentials(
+    func reloadGuardedCredentials(
         fallback: Credentials,
         credentialPath: String?,
         expectedIdentity: CodexAccountIdentity?
     ) throws -> Credentials {
         guard let credentialPath else { return fallback }
         let reloaded = try loadCredentials(from: credentialPath)
+        guard !CodexCredentialPolicy.legacySubjectsConflict(
+            lhsAccess: fallback.accessToken,
+            lhsId: fallback.idToken,
+            rhsAccess: reloaded.accessToken,
+            rhsId: reloaded.idToken
+        ) else {
+            throw ProviderError("account_mismatch", "The auth file now belongs to a different Codex account.")
+        }
         if let expectedIdentity {
             guard credentialIdentityIsCompatible(expectedIdentity, with: reloaded) else {
                 throw ProviderError("account_mismatch", "The auth file belongs to a different Codex account. Reconnect this account.")
@@ -1498,6 +1680,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             var walRecorded = false
             var walPreviouslyBurned = false
             var walWasVerifiedRecovery = false
+            var walRemovedSameAccessVerified: [CodexRefreshGuardStore.BurnedChainRecord] = []
             if let walGuardKey, let consumedFilePath, let consumedTokenFP {
                 let dispatchRecord = try CodexRefreshGuardStore.recordInFlightDispatch(
                     homeDirectory: homeDirectory,
@@ -1510,6 +1693,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
                 )
                 walPreviouslyBurned = dispatchRecord.wasPreviouslyBurned
                 walWasVerifiedRecovery = dispatchRecord.wasVerifiedRecovery
+                walRemovedSameAccessVerified = dispatchRecord.removedSameAccessVerifiedChains
                 walRecorded = true
             }
 
@@ -1543,14 +1727,17 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
 
             switch await refreshTx.value {
             case .success(var refreshed):
-                rejectedAccess.insert(current.accessToken)
-                if refreshed.refreshToken != token {
+                let didRotateAccess = refreshed.accessToken != current.accessToken
+                let didRotateRefresh = refreshed.refreshToken != token
+                if didRotateAccess {
+                    rejectedAccess.insert(current.accessToken)
+                }
+                if didRotateRefresh {
                     rejectedRefresh.insert(token)
                 }
                 if refreshed.sourceData != nil {
                     if walRecorded, let walGuardKey, let consumedTokenFP {
-                        let didRotate = refreshed.refreshToken != token
-                        let preservedVerified: CodexRefreshGuardStore.BurnedChainRecord? = (walWasVerifiedRecovery && !didRotate)
+                        let preservedVerified: CodexRefreshGuardStore.BurnedChainRecord? = (walWasVerifiedRecovery && (!didRotateRefresh || !didRotateAccess))
                             ? CodexRefreshGuardStore.BurnedChainRecord(
                                 refreshTokenDigest: CodexCredentialPolicy.tokenDigest(refreshed.refreshToken ?? token),
                                 accessTokenDigest: CodexCredentialPolicy.tokenDigest(refreshed.accessToken),
@@ -1564,32 +1751,47 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
                             homeDirectory: homeDirectory,
                             identityKey: walGuardKey,
                             chain: guardChainRecord,
-                            didRotateRefreshToken: didRotate,
+                            didRotateRefreshToken: didRotateRefresh,
+                            didRotateAccessToken: didRotateAccess,
                             wasPreviouslyBurned: walPreviouslyBurned,
                             consumedPath: consumedFilePath,
                             consumedTokenFingerprint: consumedTokenFP,
-                            preservedVerifiedChain: preservedVerified
+                            preservedVerifiedChain: preservedVerified,
+                            restoredVerifiedChains: didRotateAccess ? [] : walRemovedSameAccessVerified
                         )
                     }
                     try Task.checkCancellation()
                 } else {
+                    let effectiveBurnedChain = CredentialWriteRecorder.BurnedRefreshChain(
+                        refreshTokenDigest: burnedChain.refreshTokenDigest,
+                        accessTokenDigest: didRotateAccess ? burnedChain.accessTokenDigest : ""
+                    )
                     refreshed.unpersistedSourceData = current.sourceData
-                    refreshed.unpersistedBurnedChain = burnedChain
+                    refreshed.unpersistedBurnedChain = effectiveBurnedChain
                     refreshed.unpersistedIdentityKey = consumedIdentityKey
                     if let consumedFilePath {
                         CredentialWriteRecorder.current?.recordDecisive(
                             url: URL(fileURLWithPath: consumedFilePath),
                             provenance: .unpersistedMint(
                                 consumedDiskData: current.sourceData,
-                                burnedChain: burnedChain,
+                                burnedChain: effectiveBurnedChain,
                                 identityKey: consumedIdentityKey
                             )
                         )
                     }
-                    if refreshed.refreshToken != token {
+                    if didRotateRefresh {
                         CredentialWriteRecorder.current?.recordBurnedRefreshChain(
-                            burnedChain,
+                            effectiveBurnedChain,
                             identityKey: consumedIdentityKey
+                        )
+                    }
+                    if walRecorded, let walGuardKey, didRotateRefresh, !didRotateAccess {
+                        CodexRefreshGuardStore.downgradeInFlightBurnToRefreshOnly(
+                            homeDirectory: homeDirectory,
+                            identityKey: walGuardKey,
+                            chain: guardChainRecord,
+                            wasPreviouslyBurned: walPreviouslyBurned,
+                            restoredVerifiedChains: walRemovedSameAccessVerified
                         )
                     }
                     try Task.checkCancellation()
@@ -1620,7 +1822,8 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
                             consumedPath: consumedFilePath,
                             consumedTokenFingerprint: consumedTokenFP,
                             wasPreviouslyBurned: walPreviouslyBurned,
-                            wasVerifiedRecovery: restoreVerifiedRecovery
+                            wasVerifiedRecovery: restoreVerifiedRecovery,
+                            restoredVerifiedChains: walRemovedSameAccessVerified
                         )
                     }
                     try Task.checkCancellation()
@@ -1740,6 +1943,68 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         }
     }
 
+    /// Returns true if `diskData` contains ANY unrejected token group (effective primary, alternate, flat, or nested)
+    /// whose `(accessToken, refreshToken)` is at least as fresh as `adopted` and differs from `adopted`'s pair.
+    private func snapshotContainsProtectedPeerOrFresher(
+        data diskData: Data,
+        disk: Credentials,
+        comparedTo adopted: Credentials,
+        rejectedAccessTokens: Set<String>,
+        rejectedRefreshTokens: Set<String>
+    ) -> Bool {
+        let adoptedAt = tokenIssuedAt(adopted.accessToken)
+        func pairIsProtected(access: String?, refresh: String?, isBorrowedEffectiveRefresh: Bool) -> Bool {
+            guard access != nil || refresh != nil else { return false }
+            let isRejected: Bool = {
+                if let refresh, rejectedRefreshTokens.contains(refresh) { return true }
+                if let access, rejectedAccessTokens.contains(access) {
+                    if access == adopted.accessToken, let refresh, refresh != adopted.refreshToken {
+                        return false
+                    }
+                    return true
+                }
+                return false
+            }()
+            guard !isRejected else { return false }
+            let distinctAccess = access != nil && access != adopted.accessToken
+            let distinctRefresh = refresh != nil && refresh != adopted.refreshToken
+            guard distinctAccess || distinctRefresh else { return false }
+            if let access {
+                return tokenIssuedAt(access) >= adoptedAt
+            }
+            // Refresh-only group: protect only independent refresh chains (not an already-stale borrowed effective refresh).
+            return !isBorrowedEffectiveRefresh || tokenIssuedAt(disk.accessToken) >= adoptedAt
+        }
+        if pairIsProtected(access: disk.accessToken, refresh: disk.refreshToken, isBorrowedEffectiveRefresh: false) {
+            return true
+        }
+        if let alt = disk.sameSecondAlternateCredentials,
+           pairIsProtected(access: alt.accessToken, refresh: alt.refreshToken, isBorrowedEffectiveRefresh: false) {
+            return true
+        }
+        if let json = try? JSONSerialization.jsonObject(with: diskData) as? [String: Any] {
+            let flat = CodexCredentialPolicy.tokenFields(json)
+            if pairIsProtected(
+                access: flat.access,
+                refresh: flat.refresh,
+                isBorrowedEffectiveRefresh: flat.access == nil && flat.refresh != nil && flat.refresh == disk.refreshToken
+            ) {
+                return true
+            }
+            if let nestedDict = json["tokens"] as? [String: Any] {
+                let nested = CodexCredentialPolicy.tokenFields(nestedDict)
+                if pairIsProtected(
+                    access: nested.access,
+                    refresh: nested.refresh,
+                    isBorrowedEffectiveRefresh: nested.access == nil && nested.refresh != nil && nested.refresh == disk.refreshToken
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// 把已通过校验的 token 补写到更旧（或已证实失效）的副本，免得它们之后拿已作废的 refresh_token 去刷新。
     /// 若两份副本同秒签发且尚未证实哪份失效，不覆盖另一份副本。
     private func syncStaleCopies(
@@ -1748,15 +2013,111 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         rejectedAccessTokens: Set<String> = [],
         rejectedRefreshTokens: Set<String> = []
     ) {
+        guard !Self.isBurnedAccessToken(adopted.accessToken),
+              !Self.isBurnedRefreshToken(adopted.refreshToken) else {
+            return
+        }
+        switch CodexRefreshGuardStore.load(homeDirectory: homeDirectory) {
+        case .corrupted:
+            return
+        case .loaded(let doc):
+            if Self.isBurnedByGuardDocument(adopted, doc: doc, checkRefresh: adopted.unpersistedSourceData == nil) {
+                return
+            }
+        case .missing:
+            break
+        }
+        if adopted.authFile.hasPrefix("/") || adopted.authFile.hasPrefix("~") {
+            let expandedDonor = NSString(string: adopted.authFile).expandingTildeInPath
+            if adopted.sourceData != nil {
+                guard let donorData = FileManager.default.contents(atPath: expandedDonor),
+                      let donorDisk = try? loadCredentials(from: expandedDonor, data: donorData),
+                      !donorDisk.isApiKeyMode,
+                      canReuseCredentials(adopted, donorDisk) else {
+                    return
+                }
+                let donorMatchesPrimary = donorDisk.accessToken == adopted.accessToken
+                    && donorDisk.refreshToken == adopted.refreshToken
+                let donorMatchesAlternate = donorDisk.sameSecondAlternateCredentials.map { alt in
+                    alt.accessToken == adopted.accessToken && alt.refreshToken == adopted.refreshToken
+                } ?? false
+                guard donorMatchesPrimary || donorMatchesAlternate,
+                      !snapshotContainsProtectedPeerOrFresher(
+                          data: donorData,
+                          disk: donorDisk,
+                          comparedTo: adopted,
+                          rejectedAccessTokens: rejectedAccessTokens,
+                          rejectedRefreshTokens: rejectedRefreshTokens
+                      ) else {
+                    return
+                }
+            } else if let donorData = FileManager.default.contents(atPath: expandedDonor),
+                      let donorDisk = try? loadCredentials(from: expandedDonor, data: donorData),
+                      !donorDisk.isApiKeyMode,
+                      canReuseCredentials(adopted, donorDisk),
+                      snapshotContainsProtectedPeerOrFresher(
+                          data: donorData,
+                          disk: donorDisk,
+                          comparedTo: adopted,
+                          rejectedAccessTokens: rejectedAccessTokens,
+                          rejectedRefreshTokens: rejectedRefreshTokens
+                      ) {
+                return
+            }
+        }
         let adoptedAt = tokenIssuedAt(adopted.accessToken)
+        func isRejected(_ candidate: Credentials) -> Bool {
+            if let rt = candidate.refreshToken, rejectedRefreshTokens.contains(rt) {
+                return true
+            }
+            if rejectedAccessTokens.contains(candidate.accessToken) {
+                if candidate.accessToken == adopted.accessToken,
+                   let rt = candidate.refreshToken,
+                   rt != adopted.refreshToken {
+                    return false
+                }
+                return true
+            }
+            return false
+        }
+        func isDistinctFresherOrPeer(_ candidate: Credentials) -> Bool {
+            !isRejected(candidate)
+                && tokenIssuedAt(candidate.accessToken) >= adoptedAt
+                && (candidate.accessToken != adopted.accessToken
+                    || (candidate.refreshToken != nil && candidate.refreshToken != adopted.refreshToken))
+        }
+        var protectedPaths = Set<String>()
+        for copy in copies where isDistinctFresherOrPeer(copy.creds) {
+            protectedPaths.insert(copy.path)
+        }
         var writtenPaths = Set<String>()
         for copy in copies where copy.creds.accessToken != adopted.accessToken {
+            guard !protectedPaths.contains(copy.path) else { continue }
             let copyAt = tokenIssuedAt(copy.creds.accessToken)
             let isStrictlyOlder = copyAt < adoptedAt
-            let isProvenRejected = rejectedAccessTokens.contains(copy.creds.accessToken)
-                || (copy.creds.refreshToken.map { rejectedRefreshTokens.contains($0) } ?? false)
-            if (isStrictlyOlder || isProvenRejected), writtenPaths.insert(copy.path).inserted {
-                persistRefreshedCredentials(adopted, replacing: copy.creds, to: copy.path)
+            let isProvenRejected = isRejected(copy.creds)
+            guard isStrictlyOlder || isProvenRejected else { continue }
+            if let diskData = FileManager.default.contents(atPath: copy.path),
+               let currentDisk = try? loadCredentials(from: copy.path, data: diskData),
+               snapshotContainsProtectedPeerOrFresher(
+                   data: diskData,
+                   disk: currentDisk,
+                   comparedTo: adopted,
+                   rejectedAccessTokens: rejectedAccessTokens,
+                   rejectedRefreshTokens: rejectedRefreshTokens
+               ) {
+                protectedPaths.insert(copy.path)
+                continue
+            }
+            if writtenPaths.insert(copy.path).inserted {
+                persistRefreshedCredentials(
+                    adopted,
+                    replacing: copy.creds,
+                    to: copy.path,
+                    guardFresherDisk: true,
+                    rejectedAccessTokens: rejectedAccessTokens,
+                    rejectedRefreshTokens: rejectedRefreshTokens
+                )
             }
         }
     }
@@ -1772,7 +2133,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             return false
         }
         let digest = CodexCredentialPolicy.tokenDigest(token)
-        return burned.contains { $0.refreshTokenDigest == digest }
+        return burned.contains { !$0.refreshTokenDigest.isEmpty && $0.refreshTokenDigest == digest }
     }
 
     private static func isBurnedAccessToken(_ token: String) -> Bool {
@@ -1781,7 +2142,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             return false
         }
         let digest = CodexCredentialPolicy.tokenDigest(token)
-        return burned.contains { $0.accessTokenDigest == digest }
+        return burned.contains { !$0.accessTokenDigest.isEmpty && $0.accessTokenDigest == digest }
     }
 
     private func isLegacyCPAArchivePath(_ path: String) -> Bool {
@@ -1892,8 +2253,44 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         }
     }
 
-    private func performOAuthRefresh(_ creds: Credentials, refreshToken: String) async throws -> Credentials {
-        guard let url = URL(string: Self.refreshURL) else {
+    private static let allowedOAuthIssuerOrigins: Set<String> = [
+        "https://auth.openai.com"
+    ]
+
+    static func resolveRefreshURL(forIssuer issuer: String?) -> URL? {
+        resolveOAuthEndpoint(issuer: issuer, clientId: nil).url
+    }
+
+    static func resolveOAuthEndpoint(issuer: String?, clientId: String?) -> (url: URL?, clientId: String, usedProvenance: Bool) {
+        let defaultURL = URL(string: Self.refreshURL)
+        guard let raw = issuer?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return (defaultURL, Self.oauthClientId, false)
+        }
+        guard let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https",
+              let host = components.host?.lowercased(),
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.port == nil || components.port == 443,
+              components.path.isEmpty || components.path == "/" else {
+            return (defaultURL, Self.oauthClientId, false)
+        }
+        let origin = "https://\(host)"
+        guard allowedOAuthIssuerOrigins.contains(origin),
+              let tokenURL = URL(string: "\(origin)/oauth/token") else {
+            return (defaultURL, Self.oauthClientId, false)
+        }
+        let resolvedClientId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveClient = (resolvedClientId?.isEmpty == false) ? resolvedClientId! : Self.oauthClientId
+        return (tokenURL, effectiveClient, true)
+    }
+
+    func performOAuthRefresh(_ creds: Credentials, refreshToken: String) async throws -> Credentials {
+        let endpoint = Self.resolveOAuthEndpoint(issuer: creds.oauthIssuer, clientId: creds.oauthClientId)
+        guard let url = endpoint.url else {
             throw ProviderError("invalid_url", "Codex OAuth refresh URL is invalid.")
         }
         var request = QuotaHTTP.request(url: url, timeout: timeoutSeconds)
@@ -1903,12 +2300,12 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         request.setValue(Self.requestUserAgent, forHTTPHeaderField: "User-Agent")
         let body: [String: Any] = [
             "grant_type": "refresh_token",
-            "client_id": Self.oauthClientId,
+            "client_id": endpoint.clientId,
             "refresh_token": refreshToken
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await QuotaHTTP.data(for: request)
+        let (data, response) = try await QuotaHTTP.data(for: request, allowRedirects: false)
         guard let http = response as? HTTPURLResponse else {
             throw ProviderError(
                 "oauth_invalid_response",
@@ -1927,19 +2324,76 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         }
 
         let newRefresh = stringValue(json["refresh_token"]) ?? refreshToken
-        let newIdToken = stringValue(json["id_token"]) ?? creds.idToken
+        let returnedIdToken = stringValue(json["id_token"])
+        let newIdToken = returnedIdToken ?? (creds.idTokenWasBorrowed ? nil : creds.idToken)
+        let retainedWorkspaceSwitchId = returnedIdToken == nil
+            && CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+                accessToken: newAccess,
+                idToken: newIdToken,
+                explicitAccountId: creds.accountId
+            )
         let originalIdentity = CodexAccountIdentity(accountId: creds.accountId, userId: creds.jwtUserId, email: creds.accountEmail)
         let (newAccessIdentity, newIdIdentity) = CodexAccountIdentity.tokenPairIdentities(newAccess, newIdToken)
-        let internalIdConflict = newIdToken != nil && newAccessIdentity.conflicts(with: newIdIdentity)
+        let origTokenNativeUser = CodexAccountIdentity.tokenIdentity(creds.idToken, includeSubjectFallback: false).userId
+            ?? CodexAccountIdentity.tokenIdentity(creds.accessToken, includeSubjectFallback: false).userId
+        let newAccessNative = CodexAccountIdentity.tokenIdentity(newAccess, includeSubjectFallback: false)
+        let newIdNative = CodexAccountIdentity.tokenIdentity(newIdToken, includeSubjectFallback: false)
+        let origSubject = ((decodeJWTPayload(token: creds.idToken)?["sub"] as? String)
+            ?? (decodeJWTPayload(token: creds.accessToken)?["sub"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let newAccessSub = (decodeJWTPayload(token: newAccess)?["sub"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let newIdSub = (decodeJWTPayload(token: newIdToken)?["sub"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyOnlySubjectChanged = origTokenNativeUser == nil
+            && newAccessNative.userId == nil
+            && newIdNative.userId == nil
+            && origSubject != nil
+            && !origSubject!.isEmpty
+            && ((newAccessSub != nil && !newAccessSub!.isEmpty && newAccessSub != origSubject)
+                || (newIdSub != nil && !newIdSub!.isEmpty && newIdSub != origSubject))
+        let sameLegacySubjectOnly = origTokenNativeUser == nil
+            && creds.jwtUserId != nil
+            && newAccessNative.userId == nil
+            && newIdNative.userId == nil
+            && origSubject != nil
+            && !origSubject!.isEmpty
+            && (newAccessSub == origSubject || (newAccessSub == nil && newIdSub == origSubject))
+            && (newIdSub == nil || newIdSub == origSubject)
+        let retainedLegacySubjectIdOnly = returnedIdToken == nil
+            && newIdToken != nil
+            && origTokenNativeUser != nil
+            && newAccessNative.userId == nil
+            && (newAccessSub == nil || newAccessSub!.isEmpty)
+            && newIdNative.userId == nil
+        let ignoreLegacySubjectFallback = sameLegacySubjectOnly || retainedLegacySubjectIdOnly
+        let internalIdConflict = newIdToken != nil && newAccessIdentity.conflicts(with: newIdIdentity) && !retainedWorkspaceSwitchId
         let refreshedIdentity = CodexAccountIdentity(authJSON: ["tokens": [
             "account_id": creds.accountId ?? "", "id_token": newIdToken ?? "", "access_token": newAccess
         ]])
+        let accessCheckIdentity = sameLegacySubjectOnly ? newAccessNative : newAccessIdentity
+        let idCheckIdentity = ignoreLegacySubjectFallback ? newIdNative : newIdIdentity
+        let refreshedCheckIdentity = ignoreLegacySubjectFallback
+            ? CodexAccountIdentity(accountId: refreshedIdentity.accountId, userId: nil, email: refreshedIdentity.email)
+            : refreshedIdentity
         guard !internalIdConflict,
-              !originalIdentity.conflicts(with: newAccessIdentity),
-              !originalIdentity.conflicts(with: newIdIdentity),
-              !originalIdentity.conflicts(with: refreshedIdentity) else {
+              !legacyOnlySubjectChanged,
+              !originalIdentity.conflicts(with: accessCheckIdentity),
+              (retainedWorkspaceSwitchId || !originalIdentity.conflicts(with: idCheckIdentity)),
+              !originalIdentity.conflicts(with: refreshedCheckIdentity) else {
             throw ProviderError("account_mismatch", "Codex OAuth returned credentials for a different account.")
         }
+        let refreshedPlan = retainedWorkspaceSwitchId
+            ? decodePlanType(fromJWT: newAccess)
+            : (decodePlanType(fromJWT: newIdToken) ?? decodePlanType(fromJWT: newAccess) ?? creds.jwtPlanType)
+        let idSameWorkspace = !retainedWorkspaceSwitchId
+            && newAccessIdentity.accountId != nil
+            && newAccessIdentity.accountId == newIdIdentity.accountId
+            && !newAccessIdentity.conflicts(with: newIdIdentity)
+        let refreshedFedramp = (decodeFedrampFlag(fromJWT: newAccess)
+            ?? (idSameWorkspace ? decodeFedrampFlag(fromJWT: newIdToken) : nil)) ?? false
+        let retainPreviousUser = ignoreLegacySubjectFallback
+            || (refreshedIdentity.userId == nil && newAccessIdentity.userId == nil)
         return Credentials(
             authFile: creds.authFile,
             accessToken: newAccess,
@@ -1947,10 +2401,15 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             idToken: newIdToken,
             accountId: creds.accountId,
             accountEmail: creds.accountEmail,
-            jwtPlanType: decodePlanType(fromJWT: newIdToken) ?? creds.jwtPlanType,
-            jwtUserId: refreshedIdentity.userId ?? newAccessIdentity.userId ?? creds.jwtUserId,
+            jwtPlanType: refreshedPlan,
+            jwtUserId: retainPreviousUser ? creds.jwtUserId : (refreshedIdentity.userId ?? newAccessIdentity.userId),
             needsRefresh: false,
-            isApiKeyMode: false
+            isApiKeyMode: false,
+            isFedrampAccount: refreshedFedramp,
+            oauthIssuer: endpoint.usedProvenance ? creds.oauthIssuer : nil,
+            oauthClientId: endpoint.usedProvenance ? creds.oauthClientId : nil,
+            rawAccountId: creds.rawAccountId,
+            rawUserId: retainPreviousUser ? creds.rawUserId : nil
         )
     }
 
@@ -1961,18 +2420,35 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         to path: String,
         onlyConsumedChain: Bool = false,
         consumedAccessToken: String? = nil,
-        consumedRefreshToken: String? = nil
+        consumedRefreshToken: String? = nil,
+        guardFresherDisk: Bool = false,
+        rejectedAccessTokens: Set<String> = [],
+        rejectedRefreshTokens: Set<String> = []
     ) -> Data? {
         guard !creds.isApiKeyMode, !creds.hasInternalIdentityConflict, !isLegacyCPAArchivePath(path) else { return nil }
         // sourcePath 常是共享的 ~/.codex/auth.json；写回前核对当前内容，不能覆盖后来登录的成员。
         guard let originalData = FileManager.default.contents(atPath: path),
               let disk = try? loadCredentials(from: path, data: originalData), !disk.isApiKeyMode,
               canReuseCredentials(original, disk) else { return nil }
+        if guardFresherDisk,
+           snapshotContainsProtectedPeerOrFresher(
+               data: originalData,
+               disk: disk,
+               comparedTo: creds,
+               rejectedAccessTokens: rejectedAccessTokens,
+               rejectedRefreshTokens: rejectedRefreshTokens
+           ) {
+            return nil
+        }
         guard var json = try? JSONSerialization.jsonObject(with: originalData) as? [String: Any] else { return nil }
+        let diskEffectiveRefresh = disk.refreshToken
 
         let payload = decodeJWTPayload(token: creds.accessToken)
         let issuedAt = (payload?["iat"] as? Double).map { Date(timeIntervalSince1970: $0) }
         let newLastRefresh = SharedFormatters.iso8601String(from: min(issuedAt ?? Date(), Date()))
+        let newExpiryString: String? = (payload?["exp"] as? Double).map {
+            SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: $0))
+        }
 
         // CPA 副本同时带嵌套 tokens 和顶层字段（CPA 读顶层）。
         // 在请求 usage 验证新 token 之前（onlyConsumedChain == true），若同文件内另一布局含独立的未消耗链，
@@ -1985,14 +2461,69 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         let hasNestedGroup = hasNestedTokens && (nestedFields.access != nil || nestedFields.refresh != nil)
         let targetAccess = consumedAccessToken ?? original.accessToken
         let targetRefresh = consumedRefreshToken ?? original.refreshToken
-        let flatMatchesConsumed = (flatFields.access != nil && flatFields.access == targetAccess)
-            || (targetRefresh != nil && flatFields.refresh == targetRefresh)
-        let nestedMatchesConsumed = (nestedFields.access != nil && nestedFields.access == targetAccess)
-            || (targetRefresh != nil && nestedFields.refresh == targetRefresh)
+        func groupMatchesConsumed(_ fields: CodexCredentialPolicy.TokenFields) -> Bool {
+            if let groupRefresh = fields.refresh {
+                if let targetRefresh {
+                    return groupRefresh == targetRefresh
+                }
+                return false
+            }
+            return fields.access != nil && fields.access == targetAccess
+        }
+        let flatMatchesConsumed = groupMatchesConsumed(flatFields)
+        let nestedMatchesConsumed = groupMatchesConsumed(nestedFields)
 
         if onlyConsumedChain, !flatMatchesConsumed, !nestedMatchesConsumed {
             return nil
         }
+
+        let idTokenToPersist = creds.idTokenWasBorrowed ? nil : creds.idToken
+        let isSwitchedWrite = CodexAccountIdentity.isWorkspaceSwitchedTokenPair(
+            accessToken: creds.accessToken,
+            idToken: idTokenToPersist,
+            explicitAccountId: creds.accountId
+        )
+        let persistedTokenNativeUser = CodexAccountIdentity.tokenIdentity(idTokenToPersist, includeSubjectFallback: false).userId
+            ?? CodexAccountIdentity.tokenIdentity(creds.accessToken, includeSubjectFallback: false).userId
+        let persistedTokenSubject = ((decodeJWTPayload(token: idTokenToPersist)?["sub"] as? String)
+            ?? (decodeJWTPayload(token: creds.accessToken)?["sub"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitNativeUserToWrite: String? = {
+            guard persistedTokenNativeUser == nil,
+                  let userId = (creds.rawUserId ?? creds.jwtUserId)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !userId.isEmpty else {
+                return nil
+            }
+            if let sub = persistedTokenSubject, userId.lowercased() == sub.lowercased() {
+                return nil
+            }
+            return userId
+        }()
+        let accountIdToWrite = creds.rawAccountId ?? creds.accountId
+        let persistedTokenAccount: String? = {
+            let pair = CodexAccountIdentity.tokenPairIdentities(creds.accessToken, idTokenToPersist)
+            return pair.access.accountId ?? (isSwitchedWrite ? nil : pair.id.accountId)
+        }()
+        let needsExplicitAccountId = accountIdToWrite != nil && persistedTokenAccount == nil
+        func shouldWriteAccountId(_ acct: String, into dict: [String: Any]) -> Bool {
+            if isSwitchedWrite || needsExplicitAccountId || dict["accountId"] != nil {
+                return true
+            }
+            if let existing = CodexCredentialPolicy.nonEmptyString(dict["account_id"]),
+               existing.lowercased() == acct.lowercased(), existing != acct {
+                return true
+            }
+            if let existing = CodexCredentialPolicy.nonEmptyString(dict["chatgpt_account_id"]),
+               existing.lowercased() == acct.lowercased(), existing != acct {
+                return true
+            }
+            return false
+        }
+        let provenanceToWrite: [String: String]? = {
+            let endpoint = Self.resolveOAuthEndpoint(issuer: creds.oauthIssuer, clientId: creds.oauthClientId)
+            guard endpoint.usedProvenance, let issuer = creds.oauthIssuer else { return nil }
+            return ["issuer": issuer, "client_id": endpoint.clientId]
+        }()
 
         if onlyConsumedChain, hasFlatGroup, hasNestedGroup, flatMatchesConsumed != nestedMatchesConsumed {
             if flatMatchesConsumed {
@@ -2003,18 +2534,88 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
                     json["tokens"] = tokens
                 }
                 json["access_token"] = creds.accessToken
-                if let rt = creds.refreshToken { json["refresh_token"] = rt }
-                if let it = creds.idToken { json["id_token"] = it }
+                json.removeValue(forKey: "accessToken")
+                if let rt = creds.refreshToken {
+                    json["refresh_token"] = rt
+                    json.removeValue(forKey: "refreshToken")
+                }
+                if let it = idTokenToPersist {
+                    json["id_token"] = it
+                    json.removeValue(forKey: "idToken")
+                } else {
+                    json.removeValue(forKey: "id_token")
+                    json.removeValue(forKey: "idToken")
+                }
+                if let acct = accountIdToWrite, shouldWriteAccountId(acct, into: json) {
+                    json["account_id"] = acct
+                    json.removeValue(forKey: "accountId")
+                    json.removeValue(forKey: "chatgpt_account_id")
+                }
+                if let explicitUser = explicitNativeUserToWrite {
+                    CodexCredentialPolicy.applyExplicitNativeUser(explicitUser, to: &json)
+                }
+                let preservesUnreplacedRefresh = creds.refreshToken == nil
+                    && CodexCredentialPolicy.tokenFields(json).refresh != nil
+                if !preservesUnreplacedRefresh {
+                    if let provenanceToWrite {
+                        json["oauth_provenance"] = provenanceToWrite
+                    } else {
+                        json.removeValue(forKey: "oauth_provenance")
+                    }
+                }
                 json["flat_last_refresh"] = newLastRefresh
                 json["last_refresh"] = newLastRefresh
+                if json["expired"] != nil {
+                    if let newExpiryString {
+                        json["expired"] = newExpiryString
+                    } else {
+                        json.removeValue(forKey: "expired")
+                    }
+                }
             } else {
                 if json["flat_last_refresh"] == nil, let oldLR = json["last_refresh"] {
                     json["flat_last_refresh"] = oldLR
                 }
                 if var tokens = json["tokens"] as? [String: Any] {
                     tokens["access_token"] = creds.accessToken
-                    if let rt = creds.refreshToken { tokens["refresh_token"] = rt }
-                    if let it = creds.idToken { tokens["id_token"] = it }
+                    tokens.removeValue(forKey: "accessToken")
+                    if let rt = creds.refreshToken {
+                        tokens["refresh_token"] = rt
+                        tokens.removeValue(forKey: "refreshToken")
+                    }
+                    if let it = idTokenToPersist {
+                        tokens["id_token"] = it
+                        tokens.removeValue(forKey: "idToken")
+                    } else {
+                        tokens.removeValue(forKey: "id_token")
+                        tokens.removeValue(forKey: "idToken")
+                    }
+                    if let acct = accountIdToWrite, shouldWriteAccountId(acct, into: tokens) {
+                        tokens["account_id"] = acct
+                        tokens.removeValue(forKey: "accountId")
+                        tokens.removeValue(forKey: "chatgpt_account_id")
+                    }
+                    if let explicitUser = explicitNativeUserToWrite {
+                        CodexCredentialPolicy.applyExplicitNativeUser(explicitUser, to: &tokens)
+                    }
+                    let preservesUnreplacedRefresh = creds.refreshToken == nil
+                        && CodexCredentialPolicy.tokenFields(tokens).refresh != nil
+                    if !preservesUnreplacedRefresh {
+                        if let provenanceToWrite {
+                            tokens["oauth_provenance"] = provenanceToWrite
+                        } else {
+                            tokens.removeValue(forKey: "oauth_provenance")
+                        }
+                    }
+                    if tokens["expired"] != nil {
+                        if let newExpiryString {
+                            tokens["expired"] = newExpiryString
+                        } else {
+                            tokens.removeValue(forKey: "expired")
+                        }
+                    } else if json["expired"] != nil, let newExpiryString {
+                        tokens["expired"] = newExpiryString
+                    }
                     tokens["last_refresh"] = newLastRefresh
                     json["tokens"] = tokens
                 }
@@ -2023,29 +2624,135 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         } else {
             if var tokens = json["tokens"] as? [String: Any] {
                 tokens["access_token"] = creds.accessToken
-                if let rt = creds.refreshToken { tokens["refresh_token"] = rt }
-                if let it = creds.idToken { tokens["id_token"] = it }
+                tokens.removeValue(forKey: "accessToken")
+                let existingNestedRefresh = CodexCredentialPolicy.tokenFields(tokens).refresh
+                let preservesUnreplacedRefresh = creds.refreshToken == nil
+                    && existingNestedRefresh != nil
+                    && existingNestedRefresh == diskEffectiveRefresh
+                if let rt = creds.refreshToken {
+                    tokens["refresh_token"] = rt
+                    tokens.removeValue(forKey: "refreshToken")
+                } else if !preservesUnreplacedRefresh {
+                    tokens.removeValue(forKey: "refresh_token")
+                    tokens.removeValue(forKey: "refreshToken")
+                }
+                if let it = idTokenToPersist {
+                    tokens["id_token"] = it
+                    tokens.removeValue(forKey: "idToken")
+                } else {
+                    tokens.removeValue(forKey: "id_token")
+                    tokens.removeValue(forKey: "idToken")
+                }
+                if let acct = accountIdToWrite, shouldWriteAccountId(acct, into: tokens) {
+                    tokens["account_id"] = acct
+                    tokens.removeValue(forKey: "accountId")
+                    tokens.removeValue(forKey: "chatgpt_account_id")
+                }
+                if let explicitUser = explicitNativeUserToWrite {
+                    CodexCredentialPolicy.applyExplicitNativeUser(explicitUser, to: &tokens)
+                }
+                if !preservesUnreplacedRefresh {
+                    if let provenanceToWrite {
+                        tokens["oauth_provenance"] = provenanceToWrite
+                    } else {
+                        tokens.removeValue(forKey: "oauth_provenance")
+                    }
+                } else if tokens["oauth_provenance"] == nil,
+                          !hasFlatGroup,
+                          let inheritedRootProv = json["oauth_provenance"] as? [String: Any],
+                          disk.oauthIssuer != nil,
+                          disk.refreshToken == existingNestedRefresh {
+                    tokens["oauth_provenance"] = inheritedRootProv
+                }
+                if tokens["expired"] != nil {
+                    if let newExpiryString {
+                        tokens["expired"] = newExpiryString
+                    } else {
+                        tokens.removeValue(forKey: "expired")
+                    }
+                }
                 tokens.removeValue(forKey: "last_refresh")
                 json["tokens"] = tokens
             }
-            if !hasNestedTokens || json["access_token"] != nil {
+            if !hasNestedTokens || json["access_token"] != nil || json["accessToken"] != nil {
                 json["access_token"] = creds.accessToken
-                if let rt = creds.refreshToken { json["refresh_token"] = rt }
-                if let it = creds.idToken { json["id_token"] = it }
+                json.removeValue(forKey: "accessToken")
+                let existingFlatRefresh = CodexCredentialPolicy.tokenFields(json).refresh
+                let preservesUnreplacedRefresh = creds.refreshToken == nil
+                    && existingFlatRefresh != nil
+                    && existingFlatRefresh == diskEffectiveRefresh
+                if let rt = creds.refreshToken {
+                    json["refresh_token"] = rt
+                    json.removeValue(forKey: "refreshToken")
+                } else if !preservesUnreplacedRefresh {
+                    json.removeValue(forKey: "refresh_token")
+                    json.removeValue(forKey: "refreshToken")
+                }
+                if let it = idTokenToPersist {
+                    json["id_token"] = it
+                    json.removeValue(forKey: "idToken")
+                } else {
+                    json.removeValue(forKey: "id_token")
+                    json.removeValue(forKey: "idToken")
+                }
+                if let acct = accountIdToWrite, shouldWriteAccountId(acct, into: json) {
+                    json["account_id"] = acct
+                    json.removeValue(forKey: "accountId")
+                    json.removeValue(forKey: "chatgpt_account_id")
+                }
+                if let explicitUser = explicitNativeUserToWrite {
+                    CodexCredentialPolicy.applyExplicitNativeUser(explicitUser, to: &json)
+                }
+                if !preservesUnreplacedRefresh {
+                    if let provenanceToWrite {
+                        json["oauth_provenance"] = provenanceToWrite
+                    } else {
+                        json.removeValue(forKey: "oauth_provenance")
+                    }
+                }
+            } else if hasNestedTokens {
+                if idTokenToPersist == nil {
+                    json.removeValue(forKey: "id_token")
+                    json.removeValue(forKey: "idToken")
+                }
+                let flatRefreshWasEligible = flatFields.refresh != nil
+                    && flatFields.refresh == diskEffectiveRefresh
+                let rootPreservesIndependentRefresh = flatFields.refresh != nil
+                    && flatRefreshWasEligible
+                    && flatFields.refresh != targetRefresh
+                    && flatFields.refresh != creds.refreshToken
+                if !rootPreservesIndependentRefresh {
+                    if flatFields.refresh != nil && (creds.refreshToken != nil || !flatRefreshWasEligible) {
+                        json.removeValue(forKey: "refresh_token")
+                        json.removeValue(forKey: "refreshToken")
+                    }
+                    if !(creds.refreshToken == nil && flatFields.refresh != nil && flatRefreshWasEligible) {
+                        json.removeValue(forKey: "oauth_provenance")
+                    }
+                }
             }
             json.removeValue(forKey: "flat_last_refresh")
             json["last_refresh"] = newLastRefresh
-        }
-
-        if json["expired"] != nil {
-            if let exp = payload?["exp"] as? Double {
-                json["expired"] = SharedFormatters.iso8601String(from: Date(timeIntervalSince1970: exp))
-            } else {
-                json.removeValue(forKey: "expired")
+            if json["expired"] != nil {
+                if let newExpiryString {
+                    json["expired"] = newExpiryString
+                } else {
+                    json.removeValue(forKey: "expired")
+                }
             }
         }
 
         if let data = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted]) {
+            guard let reparsed = try? loadCredentials(from: path, data: data),
+                  !reparsed.hasInternalIdentityConflict,
+                  creds.accountId == nil || reparsed.accountId?.lowercased() == creds.accountId?.lowercased(),
+                  creds.jwtUserId == nil || reparsed.jwtUserId?.lowercased() == creds.jwtUserId?.lowercased(),
+                  creds.refreshToken != nil
+                      || (reparsed.refreshToken == disk.refreshToken
+                          && reparsed.oauthIssuer == disk.oauthIssuer
+                          && reparsed.oauthClientId == disk.oauthClientId) else {
+                return nil
+            }
             guard FileManager.default.contents(atPath: path) == originalData else { return nil }
             let targetURL = URL(fileURLWithPath: path)
             if (try? CodexCredentialPolicy.writePrivateAuthData(data, to: targetURL, homeDirectory: homeDirectory)) != nil {
@@ -2081,6 +2788,9 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         request.setValue(Self.requestUserAgent, forHTTPHeaderField: "User-Agent")
         if let accountId = creds.accountId {
             request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
+        }
+        if creds.isFedrampAccount {
+            request.setValue("true", forHTTPHeaderField: "X-OpenAI-Fedramp")
         }
 
         // Bind decisive-request provenance before network I/O so 401-adopted read-only
@@ -2307,6 +3017,29 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             usage.codexResetCreditsAvailableCount = count
         }
 
+        if let allowed = boolValue(rateLimit["allowed"]) {
+            usage.extra["ordinaryUsageAllowed"] = AnyCodable(allowed)
+        }
+        if let limitReached = boolValue(rateLimit["limit_reached"]) {
+            usage.extra["rateLimitReached"] = AnyCodable(limitReached)
+        }
+        let reachedType: String? = {
+            if let direct = stringValue(json["rate_limit_reached_type"]) {
+                return direct
+            }
+            if let dict = json["rate_limit_reached_type"] as? [String: Any] {
+                return stringValue(dict["kind"])
+            }
+            return nil
+        }()
+        if let reachedType {
+            usage.extra["rateLimitReachedType"] = AnyCodable(reachedType)
+        }
+        let spendControl = json["spend_control"] as? [String: Any]
+        if let spendReached = boolValue(spendControl?["reached"]) {
+            usage.extra["spendControlReached"] = AnyCodable(spendReached)
+        }
+
         usage.primary = parseWindow(rateLimit["primary_window"] as? [String: Any])
         usage.secondary = parseWindow(rateLimit["secondary_window"] as? [String: Any])
         usage.tertiary = parseWindow(codeReviewLimit["primary_window"] as? [String: Any])
@@ -2323,7 +3056,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
 
         // 按量计费工作区的月度个人上限排前（计入告警），按模型的额外限额（如 Spark）随后（只展示）。
         var extraWindows: [AnyCodable] = []
-        if let spendLimit = parseSpendControlWindow(json["spend_control"] as? [String: Any]) {
+        if let spendLimit = parseSpendControlWindow(spendControl) {
             extraWindows.append(spendLimit)
         }
         extraWindows += parseAdditionalWindows(json["additional_rate_limits"])
@@ -2347,8 +3080,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         var window = RawQuotaWindow()
         window.usedPercent = min(100, max(0, usedPercent))
         window.remainingPercent = 100 - (window.usedPercent ?? 0)
-        if let resetAtRaw = (limit["reset_at"] as? NSNumber)?.doubleValue, resetAtRaw > 0 {
-            let resetDate = Date(timeIntervalSince1970: resetAtRaw)
+        if let resetDate = Self.validResetDate(fromUnixSeconds: (limit["reset_at"] as? NSNumber)?.doubleValue) {
             window.resetAt = SharedFormatters.iso8601String(from: resetDate)
             window.resetDescription = formatResetDescription(resetDate)
         }
@@ -2360,13 +3092,21 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         guard let limits = value as? [[String: Any]] else { return [] }
         return limits.flatMap { limit -> [AnyCodable] in
             let rateLimit = limit["rate_limit"] as? [String: Any] ?? [:]
+            let meteredFeature = stringValue(limit["metered_feature"])
+            let normalModelSlug = stringValue(limit["normal_model_slug"])
             let name = Self.limitDisplayName(
-                stringValue(limit["limit_name"]) ?? stringValue(limit["metered_feature"]) ?? ""
+                stringValue(limit["limit_name"]) ?? meteredFeature ?? ""
             )
             return [rateLimit["primary_window"], rateLimit["secondary_window"]].compactMap { raw in
                 guard let window = parseWindow(raw as? [String: Any]) else { return nil }
                 let span = window.label?.replacingOccurrences(of: " Window", with: "") ?? "Limit"
-                return Self.extraWindowEntry(label: "\(name) · \(span)", window: window, affectsStatus: false)
+                return Self.extraWindowEntry(
+                    label: "\(name) · \(span)",
+                    window: window,
+                    affectsStatus: false,
+                    normalModelSlug: normalModelSlug,
+                    meteredFeature: meteredFeature
+                )
             }
         }
     }
@@ -2392,14 +3132,27 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         return nil
     }
 
-    private static func extraWindowEntry(label: String, window: RawQuotaWindow, affectsStatus: Bool) -> AnyCodable {
-        AnyCodable([
+    private static func extraWindowEntry(
+        label: String,
+        window: RawQuotaWindow,
+        affectsStatus: Bool,
+        normalModelSlug: String? = nil,
+        meteredFeature: String? = nil
+    ) -> AnyCodable {
+        var entry: [String: AnyCodable] = [
             "label": AnyCodable(label),
             "usedPercent": AnyCodable(window.usedPercent ?? 0),
             "resetAt": AnyCodable(window.resetAt ?? ""),
             "resetDescription": AnyCodable(window.resetDescription ?? ""),
             "affectsStatus": AnyCodable(affectsStatus)
-        ] as [String: AnyCodable])
+        ]
+        if let normalModelSlug {
+            entry["normalModelSlug"] = AnyCodable(normalModelSlug)
+        }
+        if let meteredFeature {
+            entry["meteredFeature"] = AnyCodable(meteredFeature)
+        }
+        return AnyCodable(entry)
     }
 
     /// "gpt-5.3-codex-spark" → "GPT-5.3-Codex-Spark"，"codex_other" → "Codex Other"；已含大写的视为展示名原样保留。
@@ -2426,8 +3179,7 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
             forLimitSeconds: (window["limit_window_seconds"] as? NSNumber)?.doubleValue
         )
 
-        if let resetAtRaw = window["reset_at"] as? Double, resetAtRaw > 0 {
-            let resetDate = Date(timeIntervalSince1970: resetAtRaw)
+        if let resetDate = Self.validResetDate(fromUnixSeconds: (window["reset_at"] as? NSNumber)?.doubleValue) {
             result.resetAt = SharedFormatters.iso8601String(from: resetDate)
             result.resetDescription = formatResetDescription(resetDate)
         }
@@ -2437,9 +3189,9 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
     /// OpenAI may temporarily move a remaining quota window into `primary_window`.
     /// The reported duration is therefore the source of truth, not its position.
     static func windowLabel(forLimitSeconds seconds: Double?) -> String? {
-        guard let seconds, seconds > 0 else { return nil }
-
-        let totalSeconds = Int(seconds.rounded())
+        guard let seconds, seconds.isFinite, seconds > 0 else { return nil }
+        let rounded = seconds.rounded()
+        guard let totalSeconds = Int(exactly: rounded), totalSeconds > 0 else { return nil }
         let minute = 60
         let hour = 60 * minute
         let day = 24 * hour
@@ -2452,10 +3204,19 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         return "Quota Window"
     }
 
+    private static func validResetDate(fromUnixSeconds raw: Double?) -> Date? {
+        guard let raw, raw.isFinite, raw > 0, raw <= 4_102_444_800 else { return nil }
+        return Date(timeIntervalSince1970: raw)
+    }
+
     private func formatResetDescription(_ date: Date) -> String {
         let diff = date.timeIntervalSinceNow
+        guard diff.isFinite else { return "Resets soon" }
         if diff <= 0 { return "Resets soon" }
-        let totalMinutes = Int(diff / 60)
+        let minutesFloat = (diff / 60).rounded(.towardZero)
+        guard let totalMinutes = Int(exactly: minutesFloat), totalMinutes >= 0 else {
+            return "Resets later"
+        }
         let days = totalMinutes / 1440
         let hours = (totalMinutes % 1440) / 60
         let minutes = totalMinutes % 60
@@ -2532,6 +3293,22 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         return nil
     }
 
+    private func boolValue(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
+    }
+
+    private func decodeFedrampFlag(fromJWT token: String?) -> Bool? {
+        guard let payload = decodeJWTPayload(token: token),
+              let auth = payload["https://api.openai.com/auth"] as? [String: Any] else {
+            return nil
+        }
+        return boolValue(auth["chatgpt_account_is_fedramp"])
+    }
+
     private func decodePlanType(fromJWT token: String?) -> String? {
         guard let payload = decodeJWTPayload(token: token) else { return nil }
         if let auth = payload["https://api.openai.com/auth"] as? [String: Any] {
@@ -2559,7 +3336,8 @@ public struct CodexProvider: MultiAccountProviderFetcher, CredentialAcceptingPro
         "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business"
     ]
     private static let enterprisePlanKeys: Set<String> = [
-        "ent26", "enterprise", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "hc"
+        "ent26", "enterprise", "enterprise_cbp_automation", "enterprise_cbp_trial",
+        "enterprise_cbp_usage_based", "hc", "hc_consumption", "law", "finserv"
     ]
     /// 含展示名形式（academic_researchers*），因为 workspaceType 也会拿展示名来判断。
     private static let educationPlanKeys: Set<String> = [

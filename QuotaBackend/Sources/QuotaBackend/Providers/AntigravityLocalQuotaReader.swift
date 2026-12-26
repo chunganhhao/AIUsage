@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Reads quota directly from the running Antigravity.app `language_server` over
@@ -47,19 +48,34 @@ struct AntigravityLocalQuotaReader: Sendable {
         let tierName: String?
         let projectId: String?
         let models: [AntigravityProvider.ModelQuota]
+        let overageEnabled: Bool?
+        let prepaidBalanceState: String?
+        let fromBusinessAiCode: Bool
+        let bankedResets: [AntigravityProvider.BankedResetInfo]
+        let modelAvailabilities: [AntigravityProvider.ModelAvailabilityInfo]
 
         init(
             email: String,
             tierId: String?,
             tierName: String?,
             projectId: String? = nil,
-            models: [AntigravityProvider.ModelQuota]
+            models: [AntigravityProvider.ModelQuota],
+            overageEnabled: Bool? = nil,
+            prepaidBalanceState: String? = nil,
+            fromBusinessAiCode: Bool = false,
+            bankedResets: [AntigravityProvider.BankedResetInfo] = [],
+            modelAvailabilities: [AntigravityProvider.ModelAvailabilityInfo] = []
         ) {
             self.email = email
             self.tierId = tierId
             self.tierName = tierName
             self.projectId = projectId
             self.models = models
+            self.overageEnabled = overageEnabled
+            self.prepaidBalanceState = prepaidBalanceState
+            self.fromBusinessAiCode = fromBusinessAiCode
+            self.bankedResets = bankedResets
+            self.modelAvailabilities = modelAvailabilities
         }
     }
 
@@ -254,106 +270,217 @@ struct AntigravityLocalQuotaReader: Sendable {
            preProj != expectedProj {
             return .identityConflict
         }
-        guard let summary = await callRPC(
-            preSession.baseURL,
-            "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-            preSession.csrfToken,
-            ["request": [String: Any](), "forceRefresh": false]
-        ) else { return .unavailable }
-
-        let payload = (summary["response"] as? [String: Any]) ?? summary
-        let embeddedEmails: [String?] = [
-            summary["email"] as? String,
-            payload["email"] as? String,
-            (summary["userStatus"] as? [String: Any])?["email"] as? String,
-            (payload["userStatus"] as? [String: Any])?["email"] as? String
+        let rpcAttempts: [(method: String, body: [String: Any], unwrapSummary: Bool)] = [
+            ("exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary", ["request": [String: Any](), "forceRefresh": false], false),
+            ("exa.language_server_pb.LanguageServerService/GetUserQuotaSummary", [:], true)
         ]
-        var normalizedResponseEmails: [String] = []
-        for rawEmbedded in embeddedEmails {
-            if let embedded = rawEmbedded?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !embedded.isEmpty {
-                if embedded != lhs {
-                    return .identityConflict
-                }
-                normalizedResponseEmails.append(embedded)
-            }
-        }
-        let responseHasMatchingEmail = normalizedResponseEmails.contains(lhs)
-        let responseEmbeddedProjects = Self.embeddedProjectIds(in: [
-            summary,
-            payload,
-            summary["userStatus"] as? [String: Any],
-            payload["userStatus"] as? [String: Any]
-        ])
-        if Set(responseEmbeddedProjects.map { $0.lowercased() }).count > 1 {
-            return .identityConflict
-        }
-        if let responseProject = responseEmbeddedProjects.first?.lowercased() {
-            if let normalizedExpectedProject, responseProject != normalizedExpectedProject {
-                return .identityConflict
-            }
-            if let preProj = preSession.projectId?.lowercased(), responseProject != preProj {
-                return .identityConflict
-            }
-        }
-        let needsProjectProof = (normalizedExpectedProject != nil || requireProjectMatch || preSession.projectId != nil)
-            && responseEmbeddedProjects.isEmpty
 
-        let verifiedSession: ActiveSession
-        if !responseHasMatchingEmail || needsProjectProof {
-            // Revalidate the live IDE session after acquiring an identity-less summary so an A->B switch cannot slip through.
-            switch await probeSessionStatusResult(baseURL: preSession.baseURL, csrfToken: preSession.csrfToken) {
-            case .session(let postSession):
-                sessionCache?.set(.session(postSession), now: Date())
-                guard postSession.email.lowercased() == lhs,
-                      postSession.projectId?.lowercased() == preSession.projectId?.lowercased() else {
+        var priorAttemptProjectId: String?
+        for attempt in rpcAttempts {
+            guard let rawResponse = await callRPC(
+                preSession.baseURL,
+                attempt.method,
+                preSession.csrfToken,
+                attempt.body
+            ) else { continue }
+
+            let summary = (attempt.unwrapSummary ? (rawResponse["summary"] as? [String: Any]) : nil) ?? rawResponse
+            let payload = (summary["response"] as? [String: Any]) ?? summary
+            let embeddedEmails: [String?] = [
+                rawResponse["email"] as? String,
+                summary["email"] as? String,
+                payload["email"] as? String,
+                (rawResponse["userStatus"] as? [String: Any])?["email"] as? String,
+                (summary["userStatus"] as? [String: Any])?["email"] as? String,
+                (payload["userStatus"] as? [String: Any])?["email"] as? String
+            ]
+            var normalizedResponseEmails: [String] = []
+            for rawEmbedded in embeddedEmails {
+                if let embedded = rawEmbedded?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !embedded.isEmpty {
+                    if embedded != lhs {
+                        return .identityConflict
+                    }
+                    normalizedResponseEmails.append(embedded)
+                }
+            }
+            let responseHasMatchingEmail = normalizedResponseEmails.contains(lhs)
+            let responseEmbeddedProjects = Self.embeddedProjectIds(in: [
+                rawResponse,
+                summary,
+                payload,
+                rawResponse["userStatus"] as? [String: Any],
+                summary["userStatus"] as? [String: Any],
+                payload["userStatus"] as? [String: Any]
+            ])
+            if Set(responseEmbeddedProjects.map { $0.lowercased() }).count > 1 {
+                return .identityConflict
+            }
+            if let responseProject = responseEmbeddedProjects.first?.lowercased() {
+                if let normalizedExpectedProject, responseProject != normalizedExpectedProject {
                     return .identityConflict
                 }
-                verifiedSession = postSession
-            case .conflict(let conflicted):
-                sessionCache?.set(.conflict(conflicted), now: Date())
+                if let preProj = preSession.projectId?.lowercased(), responseProject != preProj {
+                    return .identityConflict
+                }
+                if let priorProj = priorAttemptProjectId, responseProject != priorProj {
+                    return .identityConflict
+                }
+                priorAttemptProjectId = responseProject
+            }
+            guard let models = AntigravityProvider.parseQuotaSummaryPayload(payload), !models.isEmpty else {
+                // Non-conflicting empty or unusable payload: try the fallback RPC instead of stopping early.
+                continue
+            }
+
+            let needsProjectProof = (normalizedExpectedProject != nil || requireProjectMatch || preSession.projectId != nil || priorAttemptProjectId != nil)
+                && responseEmbeddedProjects.isEmpty
+
+            let verifiedSession: ActiveSession
+            if !responseHasMatchingEmail || needsProjectProof {
+                // Revalidate the live IDE session after acquiring an identity-less summary so an A->B switch cannot slip through.
+                switch await probeSessionStatusResult(baseURL: preSession.baseURL, csrfToken: preSession.csrfToken) {
+                case .session(let postSession):
+                    sessionCache?.set(.session(postSession), now: Date())
+                    guard postSession.email.lowercased() == lhs,
+                          postSession.projectId?.lowercased() == preSession.projectId?.lowercased() else {
+                        return .identityConflict
+                    }
+                    verifiedSession = postSession
+                case .conflict(let conflicted):
+                    sessionCache?.set(.conflict(conflicted), now: Date())
+                    return .identityConflict
+                case .unavailable:
+                    sessionCache?.set(.unavailable, now: Date())
+                    return .unavailable
+                }
+            } else {
+                verifiedSession = preSession
+            }
+
+            let embeddedProjects = Self.embeddedProjectIds(in: [
+                verifiedSession.projectId.map { ["projectId": $0] },
+                rawResponse,
+                summary,
+                payload,
+                rawResponse["userStatus"] as? [String: Any],
+                summary["userStatus"] as? [String: Any],
+                payload["userStatus"] as? [String: Any]
+            ])
+            if Set(embeddedProjects.map { $0.lowercased() }).count > 1 {
                 return .identityConflict
-            case .unavailable:
-                sessionCache?.set(.unavailable, now: Date())
+            }
+            let observedProjectId = embeddedProjects.first
+            if let priorProj = priorAttemptProjectId,
+               let observedLower = observedProjectId?.lowercased(),
+               observedLower != priorProj {
+                return .identityConflict
+            }
+            if let normalizedExpectedProject,
+               let observedLower = observedProjectId?.lowercased(),
+               observedLower != normalizedExpectedProject {
+                return .identityConflict
+            }
+            if normalizedExpectedProject != nil {
+                if requireProjectMatch && observedProjectId == nil {
+                    return .identityConflict
+                }
+            } else if requireProjectMatch {
                 return .unavailable
             }
-        } else {
-            verifiedSession = preSession
+            let overage = (summary["overageInfo"] as? [String: Any])
+                ?? (payload["overageInfo"] as? [String: Any])
+                ?? (rawResponse["overageInfo"] as? [String: Any])
+            let overageEnabled = Self.strictBool(overage?["enabled"])
+            let rawPrepaidState = (overage?["prepaidBalanceState"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let prepaidBalanceState: String? = (rawPrepaidState?.isEmpty == false
+                && rawPrepaidState != "PREPAID_BALANCE_STATE_UNSPECIFIED")
+                ? rawPrepaidState
+                : nil
+            let fromBusinessAiCode = Self.strictBool(summary["fromBusinessAiCode"]) == true
+                || Self.strictBool(rawResponse["fromBusinessAiCode"]) == true
+            let bankedResets = Self.parseBankedResets(payload["bankedResets"])
+            let modelAvailabilities = Self.parseModelAvailabilities(payload["modelAvailabilities"])
+            return .matched(LocalQuotaResult(
+                email: verifiedSession.email,
+                tierId: verifiedSession.tierId,
+                tierName: verifiedSession.tierName,
+                projectId: observedProjectId,
+                models: models,
+                overageEnabled: overageEnabled,
+                prepaidBalanceState: prepaidBalanceState,
+                fromBusinessAiCode: fromBusinessAiCode,
+                bankedResets: bankedResets,
+                modelAvailabilities: modelAvailabilities
+            ))
         }
+        return .unavailable
+    }
 
-        let embeddedProjects = Self.embeddedProjectIds(in: [
-            verifiedSession.projectId.map { ["projectId": $0] },
-            summary,
-            payload,
-            summary["userStatus"] as? [String: Any],
-            payload["userStatus"] as? [String: Any]
-        ])
-        if Set(embeddedProjects.map { $0.lowercased() }).count > 1 {
-            return .identityConflict
+    private static func strictBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
         }
-        let observedProjectId = embeddedProjects.first
-        if let normalizedExpectedProject,
-           let observedLower = observedProjectId?.lowercased(),
-           observedLower != normalizedExpectedProject {
-            return .identityConflict
+        return number.boolValue
+    }
+
+    private static func strictInt(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            return nil
         }
-        guard let models = AntigravityProvider.parseQuotaSummaryPayload(payload), !models.isEmpty else {
-            return .unavailable
-        }
-        if let normalizedExpectedProject {
-            if requireProjectMatch && observedProjectId == nil {
-                return .identityConflict
+        return Int(number.stringValue)
+    }
+
+    private static func parseBankedResets(_ raw: Any?) -> [AntigravityProvider.BankedResetInfo] {
+        guard let items = raw as? [[String: Any]] else { return [] }
+        return items.compactMap { dict in
+            let resetId = (dict["resetId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayLabel = (dict["displayLabel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expireTime = (dict["expireTime"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let claimable = strictBool(dict["claimable"]) ?? false
+            let rawReason = (dict["ineligibleReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ineligibleReason: String? = (rawReason?.isEmpty == false
+                && rawReason != "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_UNSPECIFIED"
+                && rawReason != "BANKED_QUOTA_RESET_INELIGIBLE_REASON_UNSPECIFIED")
+                ? rawReason
+                : nil
+            let remainingCount = strictInt(dict["remainingCount"]) ?? 0
+            let bucketIds = (dict["bucketIds"] as? [String])?.filter { !$0.isEmpty } ?? []
+            guard !resetId.isEmpty || (displayLabel?.isEmpty == false) || remainingCount > 0 || claimable else {
+                return nil
             }
-        } else if requireProjectMatch {
-            return .unavailable
+            return AntigravityProvider.BankedResetInfo(
+                resetId: resetId,
+                displayLabel: displayLabel?.isEmpty == false ? displayLabel : nil,
+                expireTime: expireTime?.isEmpty == false ? expireTime : nil,
+                claimable: claimable,
+                ineligibleReason: ineligibleReason,
+                remainingCount: max(0, remainingCount),
+                bucketIds: bucketIds
+            )
         }
-        return .matched(LocalQuotaResult(
-            email: verifiedSession.email,
-            tierId: verifiedSession.tierId,
-            tierName: verifiedSession.tierName,
-            projectId: observedProjectId,
-            models: models
-        ))
+    }
+
+    private static func parseModelAvailabilities(_ raw: Any?) -> [AntigravityProvider.ModelAvailabilityInfo] {
+        guard let map = raw as? [String: [String: Any]] else { return [] }
+        return map.keys.sorted().compactMap { modelId in
+            guard let info = map[modelId],
+                  let state = (info["state"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !state.isEmpty,
+                  state != "MODEL_AVAILABILITY_STATE_UNSPECIFIED",
+                  state != "MODEL_AVAILABILITY_STATE_OPERATIONAL" else {
+                return nil
+            }
+            let explanation = (info["explanation"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return AntigravityProvider.ModelAvailabilityInfo(
+                modelId: modelId,
+                state: state,
+                explanation: explanation?.isEmpty == false ? explanation : nil
+            )
+        }
     }
 
     static func normalizedProjectId(_ raw: String?) -> String? {

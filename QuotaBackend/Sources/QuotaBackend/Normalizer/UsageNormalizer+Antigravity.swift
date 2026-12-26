@@ -17,10 +17,7 @@ extension UsageNormalizer {
             )
         }
 
-        let coreModels = trackedModels.filter {
-            !$0.label.localizedCaseInsensitiveContains("argon")
-                && !$0.label.localizedCaseInsensitiveContains("carbon")
-        }
+        let coreModels = trackedModels.filter { !$0.isAuxiliary }
         let primaryModels = coreModels.isEmpty ? trackedModels : coreModels
         let remainingPercent = primaryModels.map(\.remainingPercent).min() ?? pickSmallestRemaining(windows)
         let (status, statusLabel) = resolveStatus(remainingPercent)
@@ -48,12 +45,55 @@ extension UsageNormalizer {
                 : (isGrouped ? "lowest remaining window" : "lowest remaining model"),
             supporting: usage.accountEmail ?? projectId ?? "Auth file"
         )
-        base.metrics = [
+        var metrics = [
             MetricInfo(label: "Account", value: usage.accountEmail ?? "Unknown"),
             MetricInfo(label: "Project", value: projectId ?? "Unknown"),
-            MetricInfo(label: isGrouped ? "Quota Windows" : "Tracked Models", value: formatInt(modelCount)),
-            MetricInfo(label: "Source", value: formatSourceLabel(usage.source))
+            MetricInfo(label: isGrouped ? "Quota Windows" : "Tracked Models", value: formatInt(modelCount))
         ]
+        if (usage.extra["fromBusinessAiCode"]?.value as? Bool) == true {
+            metrics.append(MetricInfo(label: "Track", value: "Business AI Code"))
+        }
+        if let overageEnabled = usage.extra["overageEnabled"]?.value as? Bool {
+            let prepaid = extraString(usage, "prepaidBalanceState")
+            let overageText: String
+            if overageEnabled {
+                switch prepaid {
+                case "AVAILABLE": overageText = "Enabled · Available"
+                case "EXHAUSTED": overageText = "Enabled · Exhausted"
+                default: overageText = "Enabled"
+                }
+            } else {
+                overageText = "Disabled"
+            }
+            metrics.append(MetricInfo(label: "AI Credit Overages", value: overageText))
+        }
+        let bankedRemaining = extraInt(usage, "bankedResetsRemainingCount") ?? 0
+        let bankedClaimable = extraInt(usage, "bankedResetsClaimableCount") ?? 0
+        if bankedRemaining > 0 || bankedClaimable > 0 {
+            let value = bankedRemaining >= bankedClaimable
+                ? "\(formatInt(bankedClaimable)) claimable · \(formatInt(bankedRemaining)) total"
+                : "\(formatInt(max(bankedRemaining, bankedClaimable))) available"
+            metrics.append(MetricInfo(label: "Banked Resets", value: value))
+        }
+        if let availabilities = usage.extra["modelAvailabilities"]?.value as? [AnyCodable],
+           !availabilities.isEmpty {
+            let text: String
+            if availabilities.count == 1,
+               let dict = availabilities[0].value as? [String: AnyCodable],
+               let modelId = dict["modelId"]?.value as? String,
+               let state = dict["state"]?.value as? String {
+                let shortState = state
+                    .replacingOccurrences(of: "MODEL_AVAILABILITY_STATE_", with: "")
+                    .replacingOccurrences(of: "_", with: " ")
+                    .lowercased()
+                text = "\(modelId) · \(shortState)"
+            } else {
+                text = "\(formatInt(availabilities.count)) degraded"
+            }
+            metrics.append(MetricInfo(label: "Model Status", value: text))
+        }
+        metrics.append(MetricInfo(label: "Source", value: formatSourceLabel(usage.source)))
+        base.metrics = metrics
         base.windows = windows
         // retrieveUserQuotaSummary 返回的 4-5 个分组窗口已在 `windows` 区完整展示，
         // 再复制到 `models` 区会造成同屏重复；仅对旧 per-model 回退路径保留模型列表。

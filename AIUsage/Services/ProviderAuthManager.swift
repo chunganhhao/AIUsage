@@ -127,15 +127,16 @@ enum ProviderAuthManager {
     ) -> ProviderAuthCandidate {
         let path = authFileURL.path
         let json = loadJSONObject(at: path)
-        let tokens = json?["tokens"] as? [String: Any]
-        let email = jwtEmail(from: stringValue(tokens?["id_token"]))
-            ?? jwtEmail(from: stringValue(json?["id_token"]))
-            ?? stringValue(json?["email"])
+        let identity = json.map { CodexAccountIdentity(authJSON: $0) }
+        let email = identity?.email
         let fingerprint: String?
         if let json {
             fingerprint = codexSessionFingerprint(from: json)
         } else {
             fingerprint = nil
+        }
+        let plan = json.flatMap {
+            CodexProvider.planDisplayName(forRaw: CodexAccountIdentity.effectiveJWTPlanType(fromAuthJSON: $0))
         }
 
         return ProviderAuthCandidate(
@@ -151,7 +152,8 @@ enum ProviderAuthManager {
             credentialValue: path,
             sourcePath: path,
             shouldCopyFile: shouldCopyFile,
-            identityScope: .sharedSource
+            identityScope: .sharedSource,
+            plan: plan
         )
     }
 
@@ -557,16 +559,22 @@ enum ProviderAuthManager {
             }
             return usage
         case "codex":
-            let hasToken = nonEmptyString(tokens?["access_token"] ?? tokens?["accessToken"]) != nil
-                || nonEmptyString(tokens?["refresh_token"] ?? tokens?["refreshToken"]) != nil
-                || nonEmptyString(json["access_token"] ?? json["accessToken"]) != nil
-                || nonEmptyString(json["refresh_token"] ?? json["refreshToken"]) != nil
+            guard nonEmptyString(json["OPENAI_API_KEY"]) == nil else {
+                throw ProviderError("api_key_mode", "Codex auth file is configured for API key mode.")
+            }
+            let hasToken = nonEmptyString(tokens?["access_token"]) != nil
+                || nonEmptyString(tokens?["accessToken"]) != nil
+                || nonEmptyString(tokens?["refresh_token"]) != nil
+                || nonEmptyString(tokens?["refreshToken"]) != nil
+                || nonEmptyString(json["access_token"]) != nil
+                || nonEmptyString(json["accessToken"]) != nil
+                || nonEmptyString(json["refresh_token"]) != nil
+                || nonEmptyString(json["refreshToken"]) != nil
             guard hasToken else {
                 throw ProviderError("missing_token", "Codex auth file is missing OAuth tokens.")
             }
             let identity = CodexAccountIdentity(authJSON: json)
-            let planRaw = nonEmptyString(json["plan_type"] ?? json["planType"])
-                ?? nonEmptyString(tokens?["plan_type"] ?? tokens?["planType"])
+            let planRaw = CodexAccountIdentity.effectiveDisplayPlanType(fromAuthJSON: json)
             var usage = ProviderUsage(
                 provider: "codex",
                 label: "Codex",

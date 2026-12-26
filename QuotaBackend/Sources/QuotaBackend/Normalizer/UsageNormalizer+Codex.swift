@@ -15,7 +15,42 @@ extension UsageNormalizer {
         windows += extraWindows.filter(\.affectsStatus).map(\.info)
         let remainingPercent = pickSmallestRemaining(windows)
         windows += extraWindows.filter { !$0.affectsStatus }.map(\.info)
-        let (status, statusLabel) = resolveStatus(remainingPercent)
+        var (status, statusLabel) = resolveStatus(remainingPercent)
+
+        let ordinaryUsageAllowed = usage.extra["ordinaryUsageAllowed"]?.value as? Bool
+        let rateLimitReached = usage.extra["rateLimitReached"]?.value as? Bool
+        let rateLimitReachedType = (usage.extra["rateLimitReachedType"]?.value as? String)?.lowercased()
+        let spendControlReached = usage.extra["spendControlReached"]?.value as? Bool
+        let limitStateDisplay: String? = {
+            switch rateLimitReachedType {
+            case "workspace_owner_credits_depleted":
+                return "Workspace credits depleted"
+            case "workspace_member_credits_depleted":
+                return "Member credits depleted"
+            case "rate_limit_reached":
+                return "Rate limit reached"
+            default:
+                if spendControlReached == true {
+                    return "Monthly spend limit reached"
+                }
+                if ordinaryUsageAllowed == false {
+                    return "Usage paused"
+                }
+                if rateLimitReached == true && ordinaryUsageAllowed != true {
+                    return "Rate limit reached"
+                }
+                return nil
+            }
+        }()
+        if ordinaryUsageAllowed == false
+            || spendControlReached == true
+            || rateLimitReachedType == "workspace_owner_credits_depleted"
+            || rateLimitReachedType == "workspace_member_credits_depleted"
+            || (ordinaryUsageAllowed != true && (rateLimitReached == true || rateLimitReachedType == "rate_limit_reached")) {
+            status = "critical"
+            statusLabel = "Critical"
+        }
+
         let plan = usage.accountPlan.map { titleCase($0) } ?? "Unknown"
 
         let wsType = (usage.extra["workspaceType"]?.value as? String) ?? CodexProvider.workspaceType(fromPlan: usage.accountPlan)
@@ -49,6 +84,9 @@ extension UsageNormalizer {
         }
         if let credits = extraString(usage, "credits") {
             metrics.append(MetricInfo(label: "Credits", value: credits))
+        }
+        if let limitStateDisplay {
+            metrics.append(MetricInfo(label: "Limit State", value: limitStateDisplay))
         }
         metrics.append(MetricInfo(label: "Source", value: formatSourceLabel(usage.source)))
         base.metrics = metrics

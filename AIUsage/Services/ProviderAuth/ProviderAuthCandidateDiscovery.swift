@@ -14,8 +14,8 @@ extension ProviderAuthManager {
         if FileManager.default.fileExists(atPath: defaultURL.path),
            let json = loadJSONObject(at: defaultURL.path),
            stringValue(json["OPENAI_API_KEY"]) == nil {
-            let idToken = stringValue((json["tokens"] as? [String: Any])?["id_token"])
-            let email = jwtEmail(from: idToken) ?? stringValue(json["email"])
+            let identity = CodexAccountIdentity(authJSON: json)
+            let email = identity.email
             candidates.append(
                 ProviderAuthCandidate(
                     id: "codex:\(canonicalPath(defaultURL.path))",
@@ -31,7 +31,7 @@ extension ProviderAuthManager {
                     sourcePath: defaultURL.path,
                     shouldCopyFile: true,
                     identityScope: .sharedSource,
-                    plan: CodexProvider.planDisplayName(forRaw: jwtAuthClaim("chatgpt_plan_type", from: idToken))
+                    plan: CodexProvider.planDisplayName(forRaw: CodexAccountIdentity.effectiveJWTPlanType(fromAuthJSON: json))
                 )
             )
         }
