@@ -68,7 +68,8 @@ if let openCodeCfg = openCodeConfig {
 }
 
 var httpsConfig: HTTPSConfig?
-if ProcessInfo.processInfo.environment["ENABLE_HTTPS"] == "1",
+if (1...65_535).contains(port),
+   ProcessInfo.processInfo.environment["ENABLE_HTTPS"] == "1",
    let tlsPath = ProcessInfo.processInfo.environment["TLS_IDENTITY_PATH"] {
     let httpsPort = Int(ProcessInfo.processInfo.environment["HTTPS_PORT"] ?? "") ?? (port + 1)
     httpsConfig = HTTPSConfig(port: httpsPort, identityPath: tlsPath)

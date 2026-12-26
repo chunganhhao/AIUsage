@@ -239,6 +239,26 @@ final class SessionLiveSearchTests: XCTestCase {
         XCTAssertNil(index.search("\"quoted\"", in: sessions)[id], "引号不会破坏 FTS 查询")
     }
 
+    func testIndexRetriesAnUnreadableTranscriptWithoutASummaryChange() throws {
+        try installClaudeFixture()
+        let catalog = catalog()
+        let sessions = catalog.scan()
+        let session = try XCTUnwrap(sessions.first)
+        XCTAssertTrue(session.hasTranscript)
+        let index = SessionSearchIndex(url: indexURL, catalog: catalog)
+        let movedTranscript = home + "/held-transcript.jsonl"
+
+        try FileManager.default.moveItem(atPath: claudeFile, toPath: movedTranscript)
+        XCTAssertThrowsError(try catalog.transcript(for: session, limit: .max, cached: false))
+        XCTAssertFalse(index.update(with: sessions))
+
+        try FileManager.default.moveItem(atPath: movedTranscript, toPath: claudeFile)
+        let restoredSessions = catalog.scan()
+        XCTAssertEqual(restoredSessions, sessions)
+        XCTAssertTrue(index.update(with: restoredSessions))
+        XCTAssertEqual(index.search("comparison", in: restoredSessions)[session.id]?.excerpt?.text, "Fixed the comparison.")
+    }
+
     func testIndexUpdatesIncrementallySkipsRunningSessionsAndDropsGoneOnes() throws {
         try installClaudeFixture()
         let catalog = catalog()

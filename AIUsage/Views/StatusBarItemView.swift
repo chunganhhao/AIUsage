@@ -17,8 +17,8 @@ enum MenuBarQuotaFormatter {
     ) -> [MenuBarQuotaSegment] {
         let clampedFallback = fallbackRemainingPercent.map { Int(min(100, max(0, $0)).rounded()) }
         guard format == .windowSplit else {
-            let lowestWindow = windows.compactMap(\.remainingPercent).min().map { Int(min(100, max(0, $0)).rounded()) }
-            guard let pct = lowestWindow ?? clampedFallback else { return [] }
+            guard let pct = clampedFallback ?? windows.compactMap(\.remainingPercent).min()
+                .map({ Int(min(100, max(0, $0)).rounded()) }) else { return [] }
             return [MenuBarQuotaSegment(prefix: nil, values: [pct])]
         }
 
@@ -68,17 +68,20 @@ enum MenuBarQuotaFormatter {
             for window in windows {
                 guard let remaining = window.remainingPercent else { continue }
                 let pct = Int(min(100, max(0, remaining)).rounded())
-                let lower = window.label.lowercased()
-                if isFiveHourLabel(lower) {
+                switch window.label.lowercased() {
+                case "5h window", "cửa sổ 5 giờ", "5 小时":
                     fiveHour = fiveHour ?? pct
-                } else if isWeeklyLabel(lower) {
+                case "weekly window", "cửa sổ 7 ngày", "7 天":
                     weekly = weekly ?? pct
+                default:
+                    break
                 }
             }
             let codexValues = [fiveHour, weekly].compactMap { $0 }
             if !codexValues.isEmpty {
                 return [MenuBarQuotaSegment(prefix: nil, values: codexValues)]
             }
+            return clampedFallback.map { [MenuBarQuotaSegment(prefix: nil, values: [$0])] } ?? []
         }
 
         let genericValues = windows.compactMap(\.remainingPercent).prefix(2).map {

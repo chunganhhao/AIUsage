@@ -21,6 +21,11 @@ public struct HTTPSConfig: Sendable {
 extension QuotaHTTPServer {
 
     func startHTTPSListener(config: HTTPSConfig, host: NWEndpoint.Host) async throws -> NWListener {
+        guard (1...65_535).contains(config.port),
+              let httpsPort = NWEndpoint.Port(rawValue: UInt16(config.port)) else {
+            throw QuotaHTTPServerError.invalidPort(config.port)
+        }
+
         final class ListenerStartState: @unchecked Sendable {
             private let lock = NSLock()
             private var hasResolved = false
@@ -58,9 +63,6 @@ extension QuotaHTTPServer {
         )
 
         let params = NWParameters(tls: tlsOptions, tcp: .init())
-        guard let httpsPort = NWEndpoint.Port(rawValue: UInt16(config.port)) else {
-            throw QuotaHTTPServerError.invalidPort(config.port)
-        }
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: host, port: httpsPort)
 
         let listener = try NWListener(using: params)

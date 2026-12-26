@@ -190,6 +190,16 @@ struct Agy240MenuBarLeanUIRegression {
             )
         )
         check(agyLowest == "32%", "[MenuBar] .lowestPercent shows 32%")
+        let argonWeekly = QuotaWindow(label: "Gemini 4 Argon · Weekly", remainingPercent: 0.08, usedPercent: 99.92, value: "0.08%", note: "", resetAt: nil)
+        let agyLowestWithArgon = MenuBarQuotaFormatter.plainText(
+            segments: MenuBarQuotaFormatter.segments(
+                providerId: "antigravity",
+                windows: agyEN + [argonWeekly],
+                fallbackRemainingPercent: 32,
+                format: .lowestPercent
+            )
+        )
+        check(agyLowestWithArgon == "32%", "[MenuBar] Antigravity Lowest % ignores exhausted Argon (got: \(agyLowestWithArgon))")
 
         let codexEN = [
             QuotaWindow(label: "5h Window", remainingPercent: 67, usedPercent: 33, value: "67%", note: "", resetAt: nil),
@@ -213,6 +223,34 @@ struct Agy240MenuBarLeanUIRegression {
                 )
             )
             check(text == "67%·73%", "[MenuBar] \(lang) Codex split formats as '67%·73%' (got: \(text))")
+        }
+
+        let spark5h = QuotaWindow(label: "GPT-5.3-Codex-Spark · 5h", remainingPercent: 0, usedPercent: 100, value: "0%", note: "", resetAt: nil)
+        let codexLowestWithSpark = MenuBarQuotaFormatter.plainText(
+            segments: MenuBarQuotaFormatter.segments(
+                providerId: "codex",
+                windows: codexEN + [spark5h],
+                fallbackRemainingPercent: 67,
+                format: .lowestPercent
+            )
+        )
+        check(codexLowestWithSpark == "67%", "[MenuBar] Codex Lowest % ignores exhausted Spark (got: \(codexLowestWithSpark))")
+
+        for (lang, wins, sparkLabel) in [
+            ("EN", codexEN, spark5h.label),
+            ("VI", codexVI, "GPT-5.3-Codex-Spark · 5 giờ"),
+            ("ZH", codexZH, "GPT-5.3-Codex-Spark · 5小时")
+        ] {
+            let localizedSpark = QuotaWindow(label: sparkLabel, remainingPercent: 0, usedPercent: 100, value: "0%", note: "", resetAt: nil)
+            let text = MenuBarQuotaFormatter.plainText(
+                segments: MenuBarQuotaFormatter.segments(
+                    providerId: "codex",
+                    windows: [wins[1], localizedSpark],
+                    fallbackRemainingPercent: 73,
+                    format: .windowSplit
+                )
+            )
+            check(text == "73%", "[MenuBar] \(lang) Codex weekly-only split does not use Spark as the 5h window (got: \(text))")
         }
 
         // MARK: 3. Sidebar Retirement + Lean V2 + Cost Hiding

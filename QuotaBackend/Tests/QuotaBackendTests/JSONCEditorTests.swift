@@ -286,6 +286,56 @@ final class JSONCEditorTests: XCTestCase {
         XCTAssertEqualJSON(parse(result!), target)
     }
 
+    func testParsesAndMergesCRLFPlainJSON() throws {
+        let base = """
+        {
+            "model": "first\\r\\nsecond",
+            "options": {
+            }
+        }
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+        let original: [String: Any] = ["model": "first\r\nsecond", "options": [:] as [String: Any]]
+        XCTAssertEqualJSON(JSONCEditor.parseObject(base), original)
+
+        let target: [String: Any] = ["model": "new\r\nmodel", "options": ["enabled": true]]
+        let merged = try XCTUnwrap(JSONCEditor.merge(baseText: base, target: target))
+        XCTAssertTrue(merged.contains("\r\n        \"enabled\": true\r\n"))
+        XCTAssertFalse(merged.replacingOccurrences(of: "\r\n", with: "").contains("\n"))
+        XCTAssertEqualJSON(JSONCEditor.parseObject(merged), target)
+        XCTAssertEqualJSON(try JSONSerialization.jsonObject(with: Data(merged.utf8)) as? [String: Any], target)
+    }
+
+    func testParsesMergesAndFormatsCRLFComments() throws {
+        let base = """
+        {
+            // line comment
+            "model": "old",
+            /* block comment
+               continued */
+            "provider": {},
+        }
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+        let original: [String: Any] = ["model": "old", "provider": [:] as [String: Any]]
+        XCTAssertEqualJSON(JSONCEditor.parseObject(base), original)
+
+        let target: [String: Any] = ["model": "new", "provider": [:] as [String: Any], "enabled": true]
+        let merged = try XCTUnwrap(JSONCEditor.merge(baseText: base, target: target))
+        XCTAssertTrue(merged.contains("// line comment\r\n"))
+        XCTAssertTrue(merged.contains("/* block comment\r\n       continued */"))
+        XCTAssertEqualJSON(JSONCEditor.parseObject(merged), target)
+
+        let formatted = try XCTUnwrap(JSONCEditor.format(merged))
+        XCTAssertTrue(formatted.contains("    // line comment\n    \"model\""))
+        XCTAssertTrue(formatted.contains("    /* block comment\n    continued */\n"))
+        XCTAssertEqualJSON(JSONCEditor.parseObject(formatted), target)
+    }
+
+    func testRejectsUnescapedCRLFInStringLiteral() {
+        let base = "{\"model\":\"first\r\nsecond\"}"
+        XCTAssertNil(JSONCEditor.parseObject(base))
+        XCTAssertNil(JSONCEditor.merge(baseText: base, target: ["model": "replacement"]))
+    }
+
     // MARK: - JSON equality assert
 
     private func XCTAssertEqualJSON(_ lhs: [String: Any]?, _ rhs: [String: Any], file: StaticString = #filePath, line: UInt = #line) {
