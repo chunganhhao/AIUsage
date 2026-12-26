@@ -3708,6 +3708,7 @@ final class CodexUpstreamIntegrationTests: XCTestCase {
             "auth_mode": "chatgpt", "last_refresh": SharedFormatters.iso8601String(from: Date()),
             "tokens": ["account_id": "ws-r32-burn", "access_token": r32BurnA2, "refresh_token": "r2-r32-burn"]
         ]).write(to: r32BurnSrcURL)
+        let r32BurnHomeDir = directory.path
         StubURLProtocol.respond("https://chatgpt.com/backend-api/wham/usage", handler: { req in
             if req.headers["Authorization"] == "Bearer \(r32BurnA2)" {
                 let burnIdKey = CodexAccountIdentity(accountId: "ws-r32-burn", userId: "member-r32-burn").nativeKey!
@@ -3717,7 +3718,7 @@ final class CodexUpstreamIntegrationTests: XCTestCase {
                     accessTokenIssuedAt: Double(now + 100)
                 )
                 CodexRefreshGuardStore.updateUnpersistedStop(
-                    homeDirectory: directory.path,
+                    homeDirectory: r32BurnHomeDir,
                     identityKey: burnIdKey,
                     consumedPath: r32BurnSrcURL.path,
                     consumedTokenFingerprint: "fp-r32-burn",
