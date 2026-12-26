@@ -3644,7 +3644,7 @@ final class CodexUpstreamIntegrationTests: XCTestCase {
         try JSONEncoder().encode(CodexRefreshGuardStore.Document(entriesByIdentity: [
             r31IdKey: CodexRefreshGuardStore.Entry(compactedIssuedAtFloor: Double(now) + 100, verifiedRecoveryChains: [r31ChainR4])
         ])).write(to: r31SeedURL)
-        let r31StaleR4 = CodexRefreshGuardStore.BurnedChainRecord(refreshTokenDigest: r31RecR4, accessTokenDigest: r31RecA2, accessTokenIssuedAt: Double(now) - 10)
+        let r31StaleR4 = CodexRefreshGuardStore.BurnedChainRecord(refreshTokenDigest: CodexCredentialPolicy.tokenDigest("r9-r31-stale"), accessTokenDigest: r31RecA2, accessTokenIssuedAt: Double(now) - 10)
         CodexRefreshGuardStore.completePersistedRefresh(
             homeDirectory: r31GuardHome.path,
             identityKey: r31IdKey,
@@ -3672,7 +3672,7 @@ final class CodexUpstreamIntegrationTests: XCTestCase {
         ]
         try JSONSerialization.data(withJSONObject: r31LowerJSON).write(to: r31MixedLowerURL)
         let r31ClaimlessResp = try JSONSerialization.data(withJSONObject: ["access_token": r31ClaimlessJWT, "refresh_token": "rt-r31-new"])
-        StubURLProtocol.respond(oauth, body: String(decoding: r31ClaimlessResp, as: UTF8.self))
+        StubURLProtocol.respond(oauth, handler: { _ in (200, String(decoding: r31ClaimlessResp, as: UTF8.self)) })
         let r31RefreshedCreds = try await provider.performOAuthRefresh(mixedSrcCreds, refreshToken: "rt-mixed-new")
         XCTAssertEqual(r31RefreshedCreds.rawUserId, "User-Native")
         XCTAssertEqual(r31RefreshedCreds.jwtUserId, "user-native")
@@ -3779,7 +3779,7 @@ final class CodexUpstreamIntegrationTests: XCTestCase {
         let r32RetainOrig = try provider.loadCredentials(from: r32RetainURL.path)
         let r32ClaimlessAccess = try jwt(["jti": "r32-cl-a", "iat": now + 200, "exp": now + 172_800])
         let r32ClaimlessResp = try JSONSerialization.data(withJSONObject: ["access_token": r32ClaimlessAccess, "refresh_token": "rt-r32-new"])
-        StubURLProtocol.respond(oauth, body: String(decoding: r32ClaimlessResp, as: UTF8.self))
+        StubURLProtocol.respond(oauth, handler: { _ in (200, String(decoding: r32ClaimlessResp, as: UTF8.self)) })
         let r32RetainedRefreshed = try await provider.performOAuthRefresh(r32RetainOrig, refreshToken: "rt-r32-old")
         XCTAssertEqual(r32RetainedRefreshed.rawUserId, "User-Native")
         XCTAssertEqual(r32RetainedRefreshed.jwtUserId, "user-native")
